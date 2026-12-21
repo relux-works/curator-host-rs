@@ -77,7 +77,7 @@ pub fn valid_option_value(value: &str) -> bool {
 }
 
 /// Raw abstract slot and parameter name: `^[a-z][a-z0-9_-]{0,31}$`.
-pub(crate) fn valid_attachment_name(name: &str) -> bool {
+pub fn valid_attachment_name(name: &str) -> bool {
     let bytes = name.as_bytes();
     bytes.len() <= 32
         && bytes.first().is_some_and(u8::is_ascii_lowercase)

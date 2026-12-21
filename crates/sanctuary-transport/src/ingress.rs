@@ -7,9 +7,10 @@ use nix::{
     unistd::Pid,
 };
 use sanctuary_wire::{
-    IngressAck, IngressEvent, IngressStatus, MAX_INGRESS_LINE_BYTES, ResolvedAttachments,
-    ResolvedIngressEntry, sanitize_startup_attachments, validate_ingress_event,
-    validate_resolved_attachments,
+    IngressAck, IngressStatus, MAX_INGRESS_LINE_BYTES, ResolvedAttachments, ResolvedIngressEntry,
+    parse_ingress_event_json, parse_resolved_attachments_json, sanitize_startup_attachments,
+    valid_attachment_name, validate_ingress_event, validate_resolved_attachments_header,
+    validate_resolved_ingress_entries,
 };
 use std::{
     ffi::{OsStr, OsString},
@@ -92,16 +93,17 @@ fn sanctuary_operator_home(sanctuary_home: &Path) -> Option<PathBuf> {
     }
 }
 
-/// Derives the operator user home for `haligward`'s global `--home <DIR>`
-/// (which expects `<DIR>/.haligward/config.json`, NEVER `<DIR>/.haligward`
+/// Derives the operator user home for `curator`'s (compat: `haligward`) global
+/// `--home <DIR>` (which expects `<DIR>/.curator/config.json` or
+/// `<DIR>/.haligward/config.json`, NEVER `<DIR>/.curator` or `<DIR>/.haligward`
 /// itself!).
 ///
 /// Priority:
-/// 1. If `sanctuary_home` ends with `<operator_home>/.haligward/sanctuary` or
-///    `<operator_home>/.archon/sanctuary`, return `<operator_home>` (2 parents
-///    up).
-/// 2. Else if `HALIGWARD_HOME` is an absolute path, strip any trailing
-///    `.haligward` / `.archon` segment so `<x>/.haligward` is never passed as
+/// 1. If `sanctuary_home` ends with `<operator_home>/.curator/host`,
+///    `<operator_home>/.curator/session-host`, `<operator_home>/.haligward/sanctuary`,
+///    or `<operator_home>/.archon/sanctuary`, return `<operator_home>` (2 parents up).
+/// 2. Else if `CURATOR_HOME` / `HALIGWARD_HOME` is an absolute path, strip any trailing
+///    `.curator` / `.haligward` / `.archon` segment so `<x>/.curator` is never passed as
 ///    global `--home`.
 /// 3. Omit global `--home` when the resolved operator home equals `$HOME`.
 pub(crate) fn operator_user_home(
@@ -135,7 +137,7 @@ pub(crate) fn operator_user_home(
     Some(candidate)
 }
 
-/// Builds the exact `haligward` argv for startup attachment resolution:
+/// Builds the exact `curator` (compat: `haligward`) argv for startup attachment resolution:
 /// `[--home <operator_home>] attachment resolve --seat <seat> [--home <sanctuary_home>] --json`.
 pub(crate) fn build_resolve_args(
     sanctuary_home: &Path,
@@ -161,17 +163,209 @@ pub(crate) fn build_resolve_args(
 }
 
 fn clean_log_text(raw: &str, max_chars: usize, redact: &[&str]) -> String {
-    let mut text: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .take(max_chars)
-        .collect();
+    let sanitize = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
+    let text = sanitize(raw);
+    let mut needles: Vec<String> = Vec::new();
+    let mut push_needle = |candidate: String| {
+        if candidate.len() >= 4 && !needles.contains(&candidate) {
+            needles.push(candidate);
+        }
+    };
     for secret in redact {
-        if secret.len() >= 4 {
-            text = text.replace(secret, "<redacted>");
+        push_needle((*secret).to_owned());
+        push_needle(sanitize(secret));
+        if secret.contains(['\n', '\r']) {
+            for segment in secret.split(['\n', '\r']) {
+                push_needle(segment.to_owned());
+                push_needle(sanitize(segment));
+            }
         }
     }
-    text.trim().to_owned()
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    for needle in &needles {
+        let mut cursor = 0;
+        while cursor < text.len() {
+            let Some(rel) = text[cursor..].find(needle.as_str()) else {
+                break;
+            };
+            let start = cursor + rel;
+            spans.push((start, start + needle.len()));
+            let step = text[start..].chars().next().map_or(1, char::len_utf8);
+            cursor = start + step;
+        }
+    }
+    let redacted = if spans.is_empty() {
+        text
+    } else {
+        spans.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(spans.len());
+        for (start, end) in spans {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+                continue;
+            }
+            merged.push((start, end));
+        }
+        let mut out = String::with_capacity(text.len());
+        let mut prev = 0;
+        for (start, end) in merged {
+            out.push_str(&text[prev..start]);
+            out.push_str("<redacted>");
+            prev = end;
+        }
+        out.push_str(&text[prev..]);
+        out
+    };
+    redacted.trim().chars().take(max_chars).collect()
+}
+
+/// Only forwards ambient `CURATOR_HOME` / `HALIGWARD_HOME` when `home_dir` does
+/// not itself identify `<operator_home>/.curator/host`, `.curator/session-host`,
+/// `.haligward/sanctuary`, or `.archon/sanctuary`, so an ambient brand-home env
+/// cannot override global `--home <operator_home>` for `config.json`.
+pub(crate) fn resolve_ambient_home_to_forward<'a>(
+    home_dir: &Path,
+    hw_env: Option<&'a OsStr>,
+) -> Option<&'a OsStr> {
+    if sanctuary_operator_home(home_dir).is_none() {
+        hw_env
+    } else {
+        None
+    }
+}
+
+fn detail_matches_required_attachment_unavailable(detail: &str, expected_seat: &str) -> bool {
+    let prefix = format!("seat {expected_seat}: required attachment '");
+    let Some(rest) = detail.strip_prefix(&prefix) else {
+        return false;
+    };
+    let Some((slot, tail)) = rest.split_once('\'') else {
+        return false;
+    };
+    valid_attachment_name(slot) && (tail == " unavailable" || tail.starts_with(" unavailable: "))
+}
+
+fn json_error_is_required_attachment_refusal(line: &str, expected_seat: &str) -> bool {
+    let trimmed = line.trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+        return false;
+    };
+    if val.get("ok") != Some(&serde_json::Value::Bool(false)) {
+        return false;
+    }
+    let Some(err) = val.get("error").and_then(serde_json::Value::as_object) else {
+        return false;
+    };
+    let code = err.get("code").and_then(serde_json::Value::as_str);
+    let detail = err
+        .get("detail")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    match code {
+        Some("required_attachment_unavailable") => true,
+        Some("evidence_unavailable") => {
+            detail_matches_required_attachment_unavailable(detail, expected_seat)
+        }
+        _ => false,
+    }
+}
+
+fn warn_line_is_required_attachment_unavailable(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    let Some(rest) = trimmed.strip_prefix("[WARN] ") else {
+        return false;
+    };
+    // Parse strictly the structured header tokens before `:` so diagnostic prose
+    // or hints can never override an actual `required=false` field.
+    let header = rest.split_once(':').map_or(rest, |(h, _)| h);
+    let mut slot: Option<&str> = None;
+    let mut status: Option<&str> = None;
+    let mut required: Option<&str> = None;
+    for tok in header.split_whitespace() {
+        let Some((k, v)) = tok.split_once('=') else {
+            return false;
+        };
+        match k {
+            "slot" => {
+                if slot.replace(v).is_some() {
+                    return false;
+                }
+            }
+            "status" => {
+                if status.replace(v).is_some() {
+                    return false;
+                }
+            }
+            "required" => {
+                if required.replace(v).is_some() {
+                    return false;
+                }
+            }
+            "code" => {}
+            _ => return false,
+        }
+    }
+    slot.is_some_and(valid_attachment_name)
+        && status == Some("unavailable")
+        && required == Some("true")
+}
+
+fn legacy_required_attachment_refusal_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    trimmed == "required_attachment_unavailable"
+        || trimmed.starts_with("required_attachment_unavailable:")
+        || trimmed == "error: required_attachment_unavailable"
+        || trimmed.starts_with("error: required_attachment_unavailable:")
+}
+
+/// Detects a confirmed `required: true` attachment refusal on a single output
+/// line emitted by canonical `curator` (`evidence_unavailable` JSON error
+/// envelope for `expected_seat`, or structured `[WARN] slot=... status=unavailable required=true`)
+/// or legacy `haligward` (`required_attachment_unavailable`), while leaving
+/// unrelated CLI/config errors and arbitrary diagnostic prose fail-open.
+pub(crate) fn line_is_required_attachment_refusal(line: &str, expected_seat: &str) -> bool {
+    legacy_required_attachment_refusal_line(line)
+        || json_error_is_required_attachment_refusal(line, expected_seat)
+        || warn_line_is_required_attachment_unavailable(line)
+}
+
+pub(crate) fn bytes_contain_required_attachment_refusal(raw: &[u8], expected_seat: &str) -> bool {
+    String::from_utf8_lossy(raw)
+        .lines()
+        .any(|line| line_is_required_attachment_refusal(line, expected_seat))
+}
+
+/// Streams child stderr line-by-line with bounded O(`MAX_RESOLVE_STDERR`)
+/// memory until EOF so a long optional-warning banner (>16 KiB) can never
+/// truncate or hide a trailing `required: true` attachment refusal.
+async fn scan_resolve_stderr<R: AsyncRead + Unpin>(reader: R, expected_seat: &str) -> bool {
+    let mut buf_reader = BufReader::new(reader);
+    let mut saw_refusal = false;
+    loop {
+        match read_bounded_line(&mut buf_reader, MAX_RESOLVE_STDERR).await {
+            Ok(BoundedLine::Eof) | Err(_) => break,
+            Ok(BoundedLine::TooLong) => {}
+            Ok(BoundedLine::Line(raw)) => {
+                if !saw_refusal {
+                    let trimmed = raw.strip_suffix(b"\r").unwrap_or(&raw);
+                    let line = String::from_utf8_lossy(trimmed);
+                    if line_is_required_attachment_refusal(&line, expected_seat) {
+                        saw_refusal = true;
+                    }
+                }
+            }
+        }
+    }
+    saw_refusal
 }
 
 fn executable_available(bin: &str) -> bool {
@@ -224,7 +418,7 @@ async fn terminate_child_group(child: &mut Child, stdin: Option<ChildStdin>, pgi
     let _ = child.wait().await;
 }
 
-/// Best-effort startup resolution via `<haligward_bin> attachment resolve --seat <seat> --json`.
+/// Best-effort startup resolution via `<curator_bin> attachment resolve --seat <seat> --json`.
 /// Never fails seat boot unless a `required: true` attachment is confirmed unavailable.
 pub(crate) async fn resolve_seat_attachments(
     cfg: &HostConfig,
@@ -284,13 +478,7 @@ pub(crate) async fn resolve_seat_attachments(
     };
     let hw_env = non_empty_env("CURATOR_HOME").or_else(|| non_empty_env("HALIGWARD_HOME"));
     let user_home_env = std::env::var_os("HOME");
-    // Only forward ambient CURATOR_HOME / HALIGWARD_HOME when `cfg.home_dir`
-    // does not itself specify `<operator_home>/.curator/host` or
-    // `<operator_home>/.haligward/sanctuary` (or `.archon/sanctuary`), because
-    // the launcher lets `*_HOME` override global `--home` for `config.json`.
-    if sanctuary_operator_home(&cfg.home_dir).is_none()
-        && let Some(val) = hw_env.as_deref()
-    {
+    if let Some(val) = resolve_ambient_home_to_forward(&cfg.home_dir, hw_env.as_deref()) {
         command.env("CURATOR_HOME", val);
         command.env("HALIGWARD_HOME", val);
     }
@@ -300,6 +488,7 @@ pub(crate) async fn resolve_seat_attachments(
         hw_env.as_deref(),
         user_home_env.as_deref(),
     ));
+    let prior_log_identity = crate::startup_attachments::log_identity(cfg.seat_dir());
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(err) => {
@@ -316,10 +505,11 @@ pub(crate) async fn resolve_seat_attachments(
         .stdout
         .take()
         .map(|out| tokio::spawn(read_capped(out, MAX_RESOLVE_STDOUT)));
+    let expected_seat_for_stderr = cfg.execution.clone();
     let stderr_task = child
         .stderr
         .take()
-        .map(|err| tokio::spawn(read_capped(err, MAX_RESOLVE_STDERR)));
+        .map(|err| tokio::spawn(async move { scan_resolve_stderr(err, &expected_seat_for_stderr).await }));
     let status = match tokio::time::timeout(RESOLVE_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => status,
         Ok(Err(err)) => {
@@ -345,22 +535,34 @@ pub(crate) async fn resolve_seat_attachments(
         Some(t) => t.await.unwrap_or_default(),
         None => Vec::new(),
     };
-    let stderr = match stderr_task {
-        Some(t) => t.await.unwrap_or_default(),
-        None => Vec::new(),
+    let stderr_refused = match stderr_task {
+        Some(t) => t.await.unwrap_or(false),
+        None => false,
     };
-    if stdout.len() > MAX_RESOLVE_STDOUT {
-        host.append_host_log(&format!(
-            "attachment_resolve event=skipped execution={} reason=output_too_large",
-            cfg.execution
-        ));
-        return Ok(None);
-    }
-    if let Ok(mut resolved) = serde_json::from_slice::<ResolvedAttachments>(&stdout) {
+    let apply_fresh_required_log = |fallback: Option<sanctuary_wire::StartupAttachments>| {
+        if let Some(sa) = fallback {
+            host.apply_resolved_startup_attachments(sa);
+            return;
+        }
+        if let Some(summary) = crate::startup_attachments::read_fresh_required_log(
+            cfg.seat_dir(),
+            &cfg.execution,
+            prior_log_identity,
+        ) {
+            host.apply_resolved_startup_attachments(summary);
+        }
+    };
+    let mut valid_resolved = None;
+    if stdout.len() <= MAX_RESOLVE_STDOUT
+        && let Ok(mut resolved) = parse_resolved_attachments_json(&stdout)
+    {
         if let Some(sa) = resolved.startup_attachments.as_mut() {
             sanitize_startup_attachments(sa);
         }
-        if validate_resolved_attachments(&resolved, &cfg.execution).is_ok() {
+        // Stage 1: validate protocol, seat identity, and startup summary first
+        // so confirmed required-attachment failures are enforced fail-closed
+        // even if an ingress[] entry is rejected during Stage 2.
+        if validate_resolved_attachments_header(&resolved, &cfg.execution).is_ok() {
             let required_failed: Vec<&str> = resolved
                 .startup_attachments
                 .as_ref()
@@ -373,9 +575,7 @@ pub(crate) async fn resolve_seat_attachments(
                 })
                 .unwrap_or_default();
             if !required_failed.is_empty() {
-                if let Some(sa) = resolved.startup_attachments.clone() {
-                    host.apply_resolved_startup_attachments(sa);
-                }
+                apply_fresh_required_log(resolved.startup_attachments.clone());
                 let slots = required_failed.join(",");
                 host.append_host_log(&format!(
                     "attachment_resolve event=required_failed execution={} slots={slots}",
@@ -386,32 +586,16 @@ pub(crate) async fn resolve_seat_attachments(
                     format!("required_attachment_unavailable: {slots}"),
                 ));
             }
-            if !status.success() {
-                host.append_host_log(&format!(
-                    "attachment_resolve event=skipped execution={} reason=exit_nonzero code={}",
-                    cfg.execution,
-                    status.code().unwrap_or(-1)
-                ));
-                return Ok(None);
+            // Stage 2: validate host-approved ingress[] admission fail-closed.
+            if validate_resolved_ingress_entries(&resolved).is_ok() {
+                valid_resolved = Some(resolved);
             }
-            let overall = resolved
-                .startup_attachments
-                .as_ref()
-                .map_or("none", |sa| sa.overall_status.as_str());
-            host.append_host_log(&format!(
-                "attachment_resolve event=ok execution={} overall={overall} ingress_count={}",
-                cfg.execution,
-                resolved.ingress.len()
-            ));
-            return Ok(Some(resolved));
         }
     }
     if !status.success() {
-        let combined_out = String::from_utf8_lossy(&stdout);
-        let combined_err = String::from_utf8_lossy(&stderr);
-        if combined_out.contains("required_attachment_unavailable")
-            || combined_err.contains("required_attachment_unavailable")
-        {
+        let stdout_refused = bytes_contain_required_attachment_refusal(&stdout, &cfg.execution);
+        if stderr_refused || stdout_refused {
+            apply_fresh_required_log(None);
             host.append_host_log(&format!(
                 "attachment_resolve event=required_failed execution={} code={}",
                 cfg.execution,
@@ -422,6 +606,33 @@ pub(crate) async fn resolve_seat_attachments(
                 "required_attachment_unavailable",
             ));
         }
+        if valid_resolved.is_some() {
+            host.append_host_log(&format!(
+                "attachment_resolve event=skipped execution={} reason=exit_nonzero code={}",
+                cfg.execution,
+                status.code().unwrap_or(-1)
+            ));
+            return Ok(None);
+        }
+    }
+    if stdout.len() > MAX_RESOLVE_STDOUT {
+        host.append_host_log(&format!(
+            "attachment_resolve event=skipped execution={} reason=output_too_large",
+            cfg.execution
+        ));
+        return Ok(None);
+    }
+    if let Some(resolved) = valid_resolved {
+        let overall = resolved
+            .startup_attachments
+            .as_ref()
+            .map_or("none", |sa| sa.overall_status.as_str());
+        host.append_host_log(&format!(
+            "attachment_resolve event=ok execution={} overall={overall} ingress_count={}",
+            cfg.execution,
+            resolved.ingress.len()
+        ));
+        return Ok(Some(resolved));
     }
     host.append_host_log(&format!(
         "attachment_resolve event=skipped execution={} reason=invalid_output exit={}",
@@ -703,7 +914,7 @@ async fn supervise_bridge(
                     if trimmed.iter().all(u8::is_ascii_whitespace) {
                         continue;
                     }
-                    let ack = match serde_json::from_slice::<IngressEvent>(trimmed) {
+                    let ack = match parse_ingress_event_json(trimmed) {
                         Ok(event) if validate_ingress_event(&event).is_ok() => {
                             let id = event.id.clone();
                             match host
@@ -902,11 +1113,163 @@ mod tests {
     fn clean_log_text_strips_controls_and_redacts_env_values() {
         let out = clean_log_text("err\nline\twith /secret/path!", 64, &["/secret/path"]);
         assert_eq!(out, "err line with <redacted>!");
+
+        // Redaction runs BEFORE truncation so a secret spanning the max_chars
+        // boundary cannot leak a partial prefix into host.log.
+        let boundary = clean_log_text("prefix-1234567890-TOPSECRETVALUE-tail", 26, &["TOPSECRETVALUE"]);
+        assert!(!boundary.contains("TOPSE"), "partial secret leaked: {boundary}");
+        assert!(boundary.contains("<redacte") || boundary.contains("<redacted>"), "{boundary}");
+
+        // Nested and partially overlapping secrets merge into one redacted span with zero fragment leaks.
+        let nested = clean_log_text(
+            "val=my-secret-token!",
+            64,
+            &["secret", "my-secret-token"],
+        );
+        assert_eq!(nested, "val=<redacted>!");
+        let partial_overlap = clean_log_text(
+            "joined=abcd1234efgh!",
+            64,
+            &["abcd1234", "1234efgh"],
+        );
+        assert_eq!(partial_overlap, "joined=<redacted>!");
+
+        // Multiline env value is redacted even when stderr emits only one line at a time.
+        let multiline_line = clean_log_text(
+            "bridge err: second-line-secret!",
+            64,
+            &["first-line-secret\nsecond-line-secret"],
+        );
+        assert_eq!(multiline_line, "bridge err: <redacted>!");
+    }
+
+    #[test]
+    fn resolve_ambient_home_scrubs_brand_home_for_managed_layouts() {
+        let contaminated = Some(OsStr::new("/ambient/contaminated/.curator"));
+        for managed in [
+            "/tmp/op/.curator/host",
+            "/tmp/op/.curator/session-host",
+            "/tmp/op/.haligward/sanctuary",
+            "/tmp/op/.archon/sanctuary",
+        ] {
+            assert_eq!(
+                resolve_ambient_home_to_forward(Path::new(managed), contaminated),
+                None,
+                "must suppress ambient brand home for {managed}"
+            );
+        }
+        assert_eq!(
+            resolve_ambient_home_to_forward(Path::new("/tmp/custom-host"), contaminated),
+            contaminated
+        );
+    }
+
+    #[test]
+    fn required_attachment_refusal_matches_curator_and_legacy_contracts_only() {
+        // Canonical Curator JSON error envelope (exit 3, empty stdout).
+        let curator_err = br#"[WARN] seat s1 attachments unavailable (startup.log: /tmp/startup.log)
+  [WARN] slot=comms status=unavailable required=true code=socket_missing: socket missing
+{"error":{"code":"evidence_unavailable","detail":"seat s1: required attachment 'comms' unavailable: socket_missing","stable_code":1547,"verdict":"Close"},"ok":false}
+"#;
+        assert!(bytes_contain_required_attachment_refusal(curator_err, "s1"));
+
+        // Canonical JSON error envelope alone (without [WARN] line).
+        let envelope_only = br#"{"error":{"code":"evidence_unavailable","detail":"seat s1: required attachment 'comms' unavailable: slot_unbound","stable_code":1547,"verdict":"Close"},"ok":false}"#;
+        assert!(bytes_contain_required_attachment_refusal(envelope_only, "s1"));
+        // Wrong seat in JSON error detail is rejected.
+        assert!(!bytes_contain_required_attachment_refusal(envelope_only, "other-seat"));
+
+        // Canonical [WARN] header line alone (e.g. if trailing JSON envelope was truncated).
+        let warn_only = b"  [WARN] slot=comms status=unavailable required=true code=socket_missing: missing\n";
+        assert!(bytes_contain_required_attachment_refusal(warn_only, "s1"));
+
+        // Legacy explicit anchored lines.
+        assert!(line_is_required_attachment_refusal("required_attachment_unavailable", "s1"));
+        assert!(line_is_required_attachment_refusal("required_attachment_unavailable: comms", "s1"));
+        assert!(line_is_required_attachment_refusal("error: required_attachment_unavailable: comms", "s1"));
+
+        // Negative controls: unrelated evidence_unavailable, prose mentioning required=true
+        // or required_attachment_unavailable, and optional required=false stay fail-open.
+        for non_refusal in [
+            r#"{"error":{"code":"evidence_unavailable","detail":"config.json not found","stable_code":1547,"verdict":"Close"},"ok":false}"#,
+            r#"{"error":{"code":"evidence_unavailable","detail":"hint: required attachment may be unavailable if misconfigured","stable_code":1547,"verdict":"Close"},"ok":false}"#,
+            "  [WARN] slot=comms status=unavailable required=false code=socket_missing: hint required=true",
+            "  [WARN] slot=comms status=degraded required=true code=e2ee_unverified: see required_attachment_unavailable",
+            "  [WARN] slot=comms status=unavailable required=false required=true code=x: duplicate key",
+        ] {
+            assert!(
+                !line_is_required_attachment_refusal(non_refusal, "s1"),
+                "must stay fail-open on non-refusal line: {non_refusal}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn scan_resolve_stderr_detects_refusal_past_16kib_optional_banner() {
+        let mut payload = Vec::new();
+        for i in 0..300 {
+            payload.extend_from_slice(
+                format!(
+                    "  [WARN] slot=opt{i} status=degraded required=false code=slow: {}\n",
+                    "w".repeat(80)
+                )
+                .as_bytes(),
+            );
+        }
+        assert!(payload.len() > MAX_RESOLVE_STDERR);
+        payload.extend_from_slice(
+            br#"{"error":{"code":"evidence_unavailable","detail":"seat s-long: required attachment 'comms' unavailable: socket_missing","stable_code":1547,"verdict":"Close"},"ok":false}"#,
+        );
+        payload.push(b'\n');
+        assert!(scan_resolve_stderr(&payload[..], "s-long").await);
     }
 
     #[test]
     fn resolve_args_pass_operator_home_two_levels_up_and_subcommand_sanctuary_home() {
         let os = |s: &str| OsString::from(s);
+
+        // 0. Canonical isolated `<tmp>/op/.curator/host` layout with different $HOME:
+        //    global `--home` is `<tmp>/op` (2 parents up), subcommand `--home` is host home.
+        let args_curator = build_resolve_args(
+            Path::new("/tmp/dir082/op/.curator/host"),
+            "s0",
+            None,
+            Some(OsStr::new("/home/other")),
+        );
+        assert_eq!(
+            args_curator,
+            vec![
+                os("--home"),
+                os("/tmp/dir082/op"),
+                os("attachment"),
+                os("resolve"),
+                os("--seat"),
+                os("s0"),
+                os("--home"),
+                os("/tmp/dir082/op/.curator/host"),
+                os("--json"),
+            ]
+        );
+
+        // 0b. Canonical production `<HOME>/.curator/host` omits redundant global `--home`.
+        let args_curator_prod = build_resolve_args(
+            Path::new("/home/op/.curator/host"),
+            "lead-a",
+            Some(OsStr::new("/home/op/.curator")),
+            Some(OsStr::new("/home/op")),
+        );
+        assert_eq!(
+            args_curator_prod,
+            vec![
+                os("attachment"),
+                os("resolve"),
+                os("--seat"),
+                os("lead-a"),
+                os("--home"),
+                os("/home/op/.curator/host"),
+                os("--json"),
+            ]
+        );
 
         // 1. Standard isolated `<tmp>/op/.haligward/sanctuary` layout with different $HOME:
         //    global `--home` is `<tmp>/op` (2 parents up), subcommand `--home` is sanctuary home.
@@ -974,9 +1337,11 @@ mod tests {
             ]
         );
 
-        // 4. Negative regression: HALIGWARD_HOME ending in `.haligward` or `.archon`
-        //    must NEVER be emitted as global `--home <x>/.haligward`!
+        // 4. Negative regression: CURATOR_HOME / HALIGWARD_HOME ending in `.curator`,
+        //    `.haligward`, or `.archon` must NEVER be emitted as global `--home <x>/.curator`!
         for (sanctuary, hw_env, user_home) in [
+            ("/tmp/custom-sanctuary", Some("/home/op/.curator"), Some("/home/other")),
+            ("/tmp/dir082/op/.curator/host", Some("/home/other/.curator"), Some("/home/other")),
             ("/tmp/custom-sanctuary", Some("/home/op/.haligward"), Some("/home/other")),
             ("/tmp/custom-sanctuary", Some("/home/op/.archon"), Some("/home/other")),
             ("/tmp/dir082/op/.haligward/sanctuary", Some("/home/other/.haligward"), Some("/home/other")),

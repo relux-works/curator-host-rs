@@ -1,6 +1,6 @@
 {
   "schema_version": 2,
-  "project": "haligward-sanctuary",
+  "project": "curator-host",
   "core_crate": "crates/sanctuary-core",
   "aeneas_lean": "lean/SanctuaryCore/SanctuaryCore.lean",
   "proofs_lean": "lean/SanctuaryCore/Proofs.lean",

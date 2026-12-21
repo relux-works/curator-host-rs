@@ -20,6 +20,10 @@ fn write_exec_script(dir: &Path, name: &str, body: &str) -> Res<PathBuf> {
 }
 
 fn write_launch_spec(seat_dir: &Path, seat: &str) -> Res<()> {
+    write_launch_spec_with_required(seat_dir, seat, false)
+}
+
+fn write_launch_spec_with_required(seat_dir: &Path, seat: &str, required: bool) -> Res<()> {
     use std::os::unix::fs::DirBuilderExt;
     if let Some(parent) = seat_dir.parent() {
         std::fs::DirBuilder::new()
@@ -35,10 +39,10 @@ fn write_launch_spec(seat_dir: &Path, seat: &str) -> Res<()> {
     std::fs::write(
         seat_dir.join("launch.json"),
         serde_json::json!({
-            "version": "1",
+            "version": "launch-spec/v1",
             "seat": seat,
             "harness": "codex",
-            "attachments": [{ "slot": "comms" }]
+            "attachments": [{ "slot": "comms", "required": required }]
         })
         .to_string(),
     )?;
@@ -123,12 +127,13 @@ for _ in sys.stdin:
 
     let fake_hw = write_exec_script(
         home.path(),
-        "fake-haligward.sh",
+        "fake-curator.sh",
         &format!(
             r#"#!/bin/sh
+echo "[WARN] seat ing-headless attachments degraded" >&2
 cat <<'JSON'
 {{
-  "protocol": "haligward-attachments-resolved/v1",
+  "protocol": "curator-attachments-resolved/v1",
   "seat": "ing-headless",
   "startup_attachments": {{
     "ts": "2026-12-06T20:00:00Z",
@@ -431,9 +436,207 @@ async fn resolve_fail_open_on_unavailable_haligward_and_fail_closed_on_required(
     assert!(open_log.contains("attachment_resolve event=skipped execution=ing-open"), "{open_log}");
     stop(open_host).await?;
 
-    // 2. Fail-closed when required: true attachment is unavailable.
+    // 2a. Fail-closed on canonical Curator CLI required-attachment refusal:
+    //     exit 3, empty stdout, writes startup.log, and emits `evidence_unavailable`
+    //     with required-attachment detail + `[WARN] slot=... status=unavailable required=true` on stderr.
+    let mut c_cur_req = cfg(home.path(), "ing-cur-req")?;
+    write_launch_spec_with_required(&c_cur_req.seat_dir, "ing-cur-req", true)?;
+    let fake_cur_req = write_exec_script(
+        home.path(),
+        "fake-curator-req.sh",
+        &format!(
+            r#"#!/bin/sh
+cat > '{startup_log}' <<'LOG'
+{{"ts":"2026-12-21T23:21:09.347279Z","seat":"ing-cur-req","overall_status":"unavailable","attachments":[{{"slot":"comms","provider":"mock-bus","required":true,"status":"unavailable","env_keys":[],"warnings":[],"error":{{"code":"socket_missing","message":"seat socket does not exist","hint":"start daemon"}},"duration_ms":2}}]}}
+LOG
+cat >&2 <<'ERR'
+[WARN] seat ing-cur-req attachments unavailable (startup.log: {startup_log})
+  [WARN] slot=comms status=unavailable required=true code=socket_missing: seat socket does not exist
+{{"error":{{"code":"evidence_unavailable","detail":"seat ing-cur-req: required attachment 'comms' unavailable: socket_missing","stable_code":1547,"verdict":"Close"}},"ok":false}}
+ERR
+exit 3
+"#,
+            startup_log = c_cur_req.seat_dir.join("startup.log").display(),
+        ),
+    )?;
+    c_cur_req.haligward_bin = Some(fake_cur_req.display().to_string());
+    let cur_err = sanctuary_transport::run_host(c_cur_req.clone())
+        .await
+        .err()
+        .ok_or("expected canonical Curator required_attachment_unavailable failure")?;
+    assert_eq!(cur_err.code(), "required_attachment_unavailable");
+    let cur_persisted: sanctuary_wire::State =
+        serde_json::from_slice(&std::fs::read(c_cur_req.state_dir.join("state.json"))?)?;
+    assert_eq!(
+        cur_persisted
+            .startup_attachments
+            .as_ref()
+            .map(|sa| sa.overall_status.as_str()),
+        Some("unavailable")
+    );
+
+    // 2a-long. Regression (P1-01): >24 KiB optional-warning banner on stderr BEFORE the
+    //          required-attachment refusal MUST still fail closed (bounded streaming scan).
+    let mut c_cur_long = cfg(home.path(), "ing-cur-long")?;
+    write_launch_spec_with_required(&c_cur_long.seat_dir, "ing-cur-long", true)?;
+    let fake_cur_long = write_exec_script(
+        home.path(),
+        "fake-curator-long.py",
+        r#"#!/usr/bin/env python3
+import sys
+for i in range(300):
+    sys.stderr.write(f"  [WARN] slot=opt{i} status=degraded required=false code=slow: {'w' * 80}\n")
+sys.stderr.write('{"error":{"code":"evidence_unavailable","detail":"seat ing-cur-long: required attachment \'comms\' unavailable: socket_missing","stable_code":1547,"verdict":"Close"},"ok":false}\n')
+sys.stderr.flush()
+sys.exit(3)
+"#,
+    )?;
+    c_cur_long.haligward_bin = Some(fake_cur_long.display().to_string());
+    let long_err = sanctuary_transport::run_host(c_cur_long)
+        .await
+        .err()
+        .ok_or("expected required_attachment_unavailable after >16 KiB stderr banner")?;
+    assert_eq!(long_err.code(), "required_attachment_unavailable");
+
+    // 2b. Regression: valid canonical JSON on stdout with nonzero exit and no structured
+    //     required_failed MUST still check stderr for required-attachment refusal instead of
+    //     returning Ok(None) early.
+    let mut c_cur_nonzero = cfg(home.path(), "ing-cur-nonzero")?;
+    write_launch_spec_with_required(&c_cur_nonzero.seat_dir, "ing-cur-nonzero", true)?;
+    let fake_cur_nonzero = write_exec_script(
+        home.path(),
+        "fake-curator-nonzero.sh",
+        r#"#!/bin/sh
+cat <<'JSON'
+{"protocol":"curator-attachments-resolved/v1","seat":"ing-cur-nonzero","ingress":[]}
+JSON
+cat >&2 <<'ERR'
+{"error":{"code":"evidence_unavailable","detail":"seat ing-cur-nonzero: required attachment 'comms' unavailable: slot_unbound","stable_code":1547,"verdict":"Close"},"ok":false}
+ERR
+exit 3
+"#,
+    )?;
+    c_cur_nonzero.haligward_bin = Some(fake_cur_nonzero.display().to_string());
+    let nonzero_err = sanctuary_transport::run_host(c_cur_nonzero)
+        .await
+        .err()
+        .ok_or("expected required_attachment_unavailable on nonzero canonical JSON + stderr refusal")?;
+    assert_eq!(nonzero_err.code(), "required_attachment_unavailable");
+
+    // 2b-denylist. Regression (P1-02): structured required-unavailable summary MUST fail closed
+    //              even when another ingress[] entry carries a forbidden env var (e.g. CDPATH);
+    //              conversely, without a required failure, CDPATH still rejects ingress admission.
+    let mut c_req_cdpath = cfg(home.path(), "ing-req-cdpath")?;
+    write_launch_spec_with_required(&c_req_cdpath.seat_dir, "ing-req-cdpath", true)?;
+    let fake_req_cdpath = write_exec_script(
+        home.path(),
+        "fake-req-cdpath.sh",
+        r#"#!/bin/sh
+cat <<'JSON'
+{
+  "protocol": "haligward-attachments-resolved/v1",
+  "seat": "ing-req-cdpath",
+  "startup_attachments": {
+    "ts": "2026-12-21T23:21:09Z",
+    "seat": "ing-req-cdpath",
+    "overall_status": "unavailable",
+    "attachments": [{
+      "slot": "comms",
+      "provider": "mock",
+      "required": true,
+      "status": "unavailable",
+      "error": { "code": "socket_missing", "message": "offline" }
+    }]
+  },
+  "ingress": [{
+    "slot": "other",
+    "provider": "mock",
+    "executable": "/bin/true",
+    "args": [],
+    "env": { "CDPATH": "/tmp" }
+  }]
+}
+JSON
+exit 4
+"#,
+    )?;
+    c_req_cdpath.haligward_bin = Some(fake_req_cdpath.display().to_string());
+    let cdpath_req_err = sanctuary_transport::run_host(c_req_cdpath)
+        .await
+        .err()
+        .ok_or("expected required_attachment_unavailable despite forbidden ingress env")?;
+    assert_eq!(cdpath_req_err.code(), "required_attachment_unavailable");
+
+    let mut c_ok_cdpath = cfg(home.path(), "ing-ok-cdpath")?;
+    write_launch_spec(&c_ok_cdpath.seat_dir, "ing-ok-cdpath")?;
+    let forbidden_cdpath_marker = home.path().join("must-not-spawn-cdpath");
+    let forbidden_cdpath_bridge = write_exec_script(
+        home.path(),
+        "forbidden-cdpath-bridge.sh",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 0\n", forbidden_cdpath_marker.display()),
+    )?;
+    let fake_ok_cdpath = write_exec_script(
+        home.path(),
+        "fake-ok-cdpath.sh",
+        &format!(
+            r#"#!/bin/sh
+cat <<'JSON'
+{{
+  "protocol": "curator-attachments-resolved/v1",
+  "seat": "ing-ok-cdpath",
+  "startup_attachments": {{
+    "ts": "2026-12-21T23:21:09Z",
+    "seat": "ing-ok-cdpath",
+    "overall_status": "ok",
+    "attachments": [{{"slot": "comms", "provider": "mock", "status": "ok"}}]
+  }},
+  "ingress": [{{
+    "slot": "comms",
+    "provider": "mock",
+    "executable": "{bridge}",
+    "args": [],
+    "env": {{ "CDPATH": "/tmp" }}
+  }}]
+}}
+JSON
+"#,
+            bridge = forbidden_cdpath_bridge.display(),
+        ),
+    )?;
+    c_ok_cdpath.haligward_bin = Some(fake_ok_cdpath.display().to_string());
+    let ok_cdpath_host = start(c_ok_cdpath).await?;
+    let ok_cdpath_st = status(&ok_cdpath_host.cfg).await?.state;
+    assert!(ok_cdpath_st.ingress.is_empty());
+    assert!(!forbidden_cdpath_marker.exists());
+    stop(ok_cdpath_host).await?;
+
+    // 2c. Negative control: unrelated `evidence_unavailable` (not a required attachment)
+    //     remains fail-open so a broken/missing config does not block seat startup.
+    let mut c_unrelated = cfg(home.path(), "ing-unrelated-ev")?;
+    write_launch_spec(&c_unrelated.seat_dir, "ing-unrelated-ev")?;
+    let fake_unrelated = write_exec_script(
+        home.path(),
+        "fake-curator-unrelated.sh",
+        r#"#!/bin/sh
+cat >&2 <<'ERR'
+{"error":{"code":"evidence_unavailable","detail":"config.json not found","stable_code":1547,"verdict":"Close"},"ok":false}
+ERR
+exit 3
+"#,
+    )?;
+    c_unrelated.haligward_bin = Some(fake_unrelated.display().to_string());
+    let unrelated_host = start(c_unrelated).await?;
+    assert_eq!(status(&unrelated_host.cfg).await?.code, "ok");
+    let unrelated_log = std::fs::read_to_string(unrelated_host.cfg.state_dir.join("host.log"))?;
+    assert!(
+        unrelated_log.contains("attachment_resolve event=skipped execution=ing-unrelated-ev reason=invalid_output exit=3"),
+        "{unrelated_log}"
+    );
+    stop(unrelated_host).await?;
+
+    // 2d. Compat: fail-closed when legacy structured JSON reports required: true unavailable.
     let mut c_req = cfg(home.path(), "ing-req")?;
-    write_launch_spec(&c_req.seat_dir, "ing-req")?;
+    write_launch_spec_with_required(&c_req.seat_dir, "ing-req", true)?;
     let fake_req = write_exec_script(
         home.path(),
         "fake-hw-req.sh",
@@ -582,6 +785,92 @@ print(json.dumps({{
         ]
     );
     stop(host).await?;
+
+    // Canonical `<op>/.curator/host` layout behaves identically and also blocks
+    // ambient `CURATOR_HOME` / `HALIGWARD_HOME` leakage while accepting
+    // `curator-attachments-resolved/v1`.
+    let curator_op = tmp.path().join("op-curator");
+    let curator_host_home = curator_op.join(".curator").join("host");
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&curator_host_home)?;
+    let mut c_cur = cfg(&curator_host_home, "ing-curator-home")?;
+    write_launch_spec(&c_cur.seat_dir, "ing-curator-home")?;
+    let cur_argv_file = tmp.path().join("argv-curator.json");
+    let checking_curator = write_exec_script(
+        tmp.path(),
+        "check-curator.py",
+        &format!(
+            r#"#!/usr/bin/env python3
+import json, os, sys
+
+argv = sys.argv[1:]
+with open({argv_file:?}, "w") as f:
+    json.dump(argv, f)
+
+assert "CURATOR_HOME" not in os.environ, f"CURATOR_HOME leaked: {{os.environ.get('CURATOR_HOME')}}"
+assert "HALIGWARD_HOME" not in os.environ, f"HALIGWARD_HOME leaked: {{os.environ.get('HALIGWARD_HOME')}}"
+cmd_idx = argv.index("attachment")
+global_args = argv[:cmd_idx]
+sub_args = argv[cmd_idx:]
+if "--home" in global_args:
+    gh = global_args[global_args.index("--home") + 1]
+    assert os.path.basename(gh) not in (".curator", ".haligward", ".archon"), f"bad global --home {{gh}}"
+assert "--home" in sub_args, f"missing subcommand --home: {{sub_args}}"
+assert sub_args[sub_args.index("--home") + 1] == {curator_host_home:?}
+
+print(json.dumps({{
+    "protocol": "curator-attachments-resolved/v1",
+    "seat": "ing-curator-home",
+    "startup_attachments": {{
+        "ts": "2026-12-21T22:56:40Z",
+        "seat": "ing-curator-home",
+        "overall_status": "ok",
+        "attachments": [{{
+            "slot": "comms",
+            "provider": "mock",
+            "required": False,
+            "status": "ok",
+            "env_keys": [],
+            "warnings": [],
+            "error": None,
+            "duration_ms": 1
+        }}]
+    }},
+    "ingress": []
+}}))
+"#,
+            argv_file = cur_argv_file.display().to_string(),
+            curator_host_home = curator_host_home.display().to_string(),
+        ),
+    )?;
+    c_cur.haligward_bin = Some(checking_curator.display().to_string());
+    let host_cur = start(c_cur).await?;
+    let st_cur = status(&host_cur.cfg).await?.state;
+    assert_eq!(
+        st_cur
+            .startup_attachments
+            .as_ref()
+            .map(|sa| sa.overall_status.as_str()),
+        Some("ok")
+    );
+    let recorded_cur: Vec<String> = serde_json::from_str(&std::fs::read_to_string(&cur_argv_file)?)?;
+    assert_eq!(
+        recorded_cur,
+        vec![
+            "--home".to_owned(),
+            curator_op.display().to_string(),
+            "attachment".to_owned(),
+            "resolve".to_owned(),
+            "--seat".to_owned(),
+            "ing-curator-home".to_owned(),
+            "--home".to_owned(),
+            curator_host_home.display().to_string(),
+            "--json".to_owned(),
+        ]
+    );
+    stop(host_cur).await?;
     Ok(())
 }
 
@@ -793,5 +1082,172 @@ JSON
         "missing stream B second interactive item: {sources:?}"
     );
     stop(host_int).await?;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resolve_accepts_canonical_and_legacy_protocols_and_rejects_unknown_fail_closed()
+-> TestResult {
+    let home = tmp_home()?;
+
+    // 1. Positive: canonical `curator-attachments-resolved/v1` (with warnings on stderr)
+    //    AND legacy compat `haligward-attachments-resolved/v1` both resolve and spawn ingress.
+    for (seat, protocol) in [
+        ("proto-curator", "curator-attachments-resolved/v1"),
+        ("proto-legacy", "haligward-attachments-resolved/v1"),
+    ] {
+        let mut c = cfg(home.path(), seat)?;
+        write_launch_spec(&c.seat_dir, seat)?;
+        let bridge = write_exec_script(
+            home.path(),
+            &format!("bridge-{seat}.py"),
+            &format!(
+                r#"#!/usr/bin/env python3
+import json, sys
+sys.stdout.write(json.dumps({{"protocol":"attachment-ingress/v1","id":"evt-{seat}","prompt":"hello from {protocol}","reference":"comms:mock","urgent":False}}) + "\n")
+sys.stdout.flush()
+_ = sys.stdin.readline()
+for _ in sys.stdin:
+    pass
+"#,
+            ),
+        )?;
+        let resolver = write_exec_script(
+            home.path(),
+            &format!("resolver-{seat}.sh"),
+            &format!(
+                r#"#!/bin/sh
+echo "[WARN] seat {seat} attachments degraded" >&2
+cat <<'JSON'
+{{
+  "protocol": "{protocol}",
+  "seat": "{seat}",
+  "startup_attachments": {{
+    "ts": "2026-12-21T22:56:40.337101Z",
+    "seat": "{seat}",
+    "overall_status": "degraded",
+    "attachments": [{{
+      "slot": "comms",
+      "provider": "mock-bus",
+      "required": false,
+      "status": "degraded",
+      "duration_ms": 12,
+      "env_keys": ["BUS_SOCK"],
+      "warnings": [{{"code": "syncing", "message": "sync in progress", "hint": "wait"}}],
+      "error": null
+    }}]
+  }},
+  "ingress": [{{
+    "slot": "comms",
+    "provider": "mock-bus",
+    "executable": "{bridge}",
+    "args": ["attach-watch"],
+    "env": {{"BUS_SOCK": "/tmp/{seat}.sock"}}
+  }}]
+}}
+JSON
+"#,
+                bridge = bridge.display(),
+            ),
+        )?;
+        c.haligward_bin = Some(resolver.display().to_string());
+        let host = start(c).await?;
+        let st = wait_state(&host.cfg, Duration::from_secs(10), |s| {
+            s.ingress
+                .iter()
+                .any(|i| i.slot == "comms" && i.state == "running")
+                && s.records.iter().any(|r| {
+                    r.notice.id == format!("ingress:comms:mock-bus/evt-{seat}")
+                        && r.state == WireRecordState::Applied
+                })
+        })
+        .await?;
+        assert_eq!(
+            st.startup_attachments
+                .as_ref()
+                .map(|sa| sa.overall_status.as_str()),
+            Some("degraded"),
+            "startup_attachments missing for {protocol}"
+        );
+        let log = std::fs::read_to_string(host.cfg.state_dir.join("host.log"))?;
+        assert!(
+            log.contains(&format!(
+                "attachment_resolve event=ok execution={seat} overall=degraded ingress_count=1"
+            )),
+            "unexpected host.log for {protocol}: {log}"
+        );
+        stop(host).await?;
+    }
+
+    // 2. Negative: unknown or empty protocol strings fail closed without spawning any bridge.
+    for (seat, bad_protocol) in [
+        ("proto-unknown", "unknown-attachments-resolved/v1"),
+        ("proto-empty", ""),
+    ] {
+        let mut c = cfg(home.path(), seat)?;
+        write_launch_spec(&c.seat_dir, seat)?;
+        let spawned_marker = home.path().join(format!("must-not-spawn-{seat}"));
+        let forbidden_bridge = write_exec_script(
+            home.path(),
+            &format!("forbidden-bridge-{seat}.sh"),
+            &format!(
+                "#!/bin/sh\ntouch '{}'\nexit 0\n",
+                spawned_marker.display()
+            ),
+        )?;
+        let resolver = write_exec_script(
+            home.path(),
+            &format!("resolver-{seat}.sh"),
+            &format!(
+                r#"#!/bin/sh
+cat <<'JSON'
+{{
+  "protocol": "{bad_protocol}",
+  "seat": "{seat}",
+  "startup_attachments": {{
+    "ts": "2026-12-21T22:56:40Z",
+    "seat": "{seat}",
+    "overall_status": "ok",
+    "attachments": [{{"slot": "comms", "provider": "mock-bus", "status": "ok"}}]
+  }},
+  "ingress": [{{
+    "slot": "comms",
+    "provider": "mock-bus",
+    "executable": "{bridge}",
+    "args": [],
+    "env": {{}}
+  }}]
+}}
+JSON
+"#,
+                bridge = forbidden_bridge.display(),
+            ),
+        )?;
+        c.haligward_bin = Some(resolver.display().to_string());
+        let host = start(c).await?;
+        let st = status(&host.cfg).await?.state;
+        assert!(
+            st.ingress.is_empty(),
+            "bad protocol {bad_protocol:?} must not spawn ingress: {:?}",
+            st.ingress
+        );
+        assert!(
+            st.startup_attachments.is_none(),
+            "bad protocol {bad_protocol:?} must not persist startup_attachments"
+        );
+        assert!(
+            !spawned_marker.exists(),
+            "bad protocol {bad_protocol:?} executed bridge binary"
+        );
+        let log = std::fs::read_to_string(host.cfg.state_dir.join("host.log"))?;
+        assert!(
+            log.contains(&format!(
+                "attachment_resolve event=skipped execution={seat} reason=invalid_output exit=0"
+            )),
+            "expected invalid_output log for {bad_protocol:?}: {log}"
+        );
+        stop(host).await?;
+    }
+
     Ok(())
 }

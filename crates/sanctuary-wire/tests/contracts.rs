@@ -757,6 +757,11 @@ fn startup_attachment_fields_and_json_size_boundaries() -> TestResult {
 #[test]
 fn attachment_ingress_v1_and_resolved_attachments_contracts() -> Result<(), Box<dyn std::error::Error>> {
     use serde_json::json;
+    assert_eq!(ATTACHMENTS_RESOLVED_PROTOCOL, "curator-attachments-resolved/v1");
+    assert_eq!(
+        LEGACY_ATTACHMENTS_RESOLVED_PROTOCOL,
+        "haligward-attachments-resolved/v1"
+    );
     let raw = json!({
         "protocol": ATTACHMENTS_RESOLVED_PROTOCOL,
         "seat": "seat-a",
@@ -778,34 +783,140 @@ fn attachment_ingress_v1_and_resolved_attachments_contracts() -> Result<(), Box<
     validate_resolved_attachments(&resolved, "seat-a")?;
     assert!(validate_resolved_attachments(&resolved, "seat-b").is_err());
 
+    // Legacy compatibility protocol is accepted identically.
+    let mut legacy = raw.clone();
+    legacy["protocol"] = json!(LEGACY_ATTACHMENTS_RESOLVED_PROTOCOL);
+    let legacy_resolved: ResolvedAttachments = serde_json::from_value(legacy)?;
+    validate_resolved_attachments(&legacy_resolved, "seat-a")?;
+    assert!(validate_resolved_attachments(&legacy_resolved, "seat-b").is_err());
+
+    // Live-shaped degraded payload with warnings and null error is accepted.
+    let degraded: ResolvedAttachments = serde_json::from_value(json!({
+        "protocol": "curator-attachments-resolved/v1",
+        "seat": "seat-a",
+        "startup_attachments": {
+            "ts": "2026-12-21T22:56:40.337101Z",
+            "seat": "seat-a",
+            "overall_status": "degraded",
+            "attachments": [{
+                "slot": "comms",
+                "provider": "mock-bus",
+                "required": false,
+                "status": "degraded",
+                "duration_ms": 88,
+                "env_keys": ["BUS_SOCK"],
+                "warnings": [{
+                    "code": "e2ee_unverified",
+                    "message": "device verification incomplete",
+                    "hint": "verify device"
+                }],
+                "error": null
+            }]
+        },
+        "ingress": [{
+            "slot": "comms",
+            "provider": "mock-bus",
+            "executable": "/usr/local/bin/mock-bus",
+            "args": ["attach-watch"],
+            "env": {"BUS_SOCK": "/tmp/seat-a.sock"}
+        }]
+    }))?;
+    validate_resolved_attachments(&degraded, "seat-a")?;
+
+    // Unknown, empty, version-mismatched, padded, or case-altered protocols fail closed.
+    for bad_proto in [
+        "",
+        "   ",
+        "unknown-attachments-resolved/v1",
+        "curator-attachments-resolved/v2",
+        "haligward-attachments-resolved/v2",
+        " curator-attachments-resolved/v1",
+        "curator-attachments-resolved/v1 ",
+        "CURATOR-ATTACHMENTS-RESOLVED/V1",
+        ATTACHMENT_INGRESS_PROTOCOL,
+    ] {
+        let mut bad = raw.clone();
+        bad["protocol"] = json!(bad_proto);
+        let parsed: ResolvedAttachments = serde_json::from_value(bad)?;
+        assert_eq!(
+            validate_resolved_attachments(&parsed, "seat-a"),
+            Err(AttachmentIngressError::InvalidResolvedAttachments),
+            "protocol {bad_proto:?} must be rejected fail-closed"
+        );
+    }
+
     // Unknown field fails closed.
     let mut unknown = raw.clone();
     unknown["extra"] = json!(true);
     assert!(serde_json::from_value::<ResolvedAttachments>(unknown).is_err());
 
-    // Forbidden env keys and non-absolute executable fail closed.
-    for bad_key in ["PATH", "HOME", "LD_PRELOAD", "DYLD_INSERT_LIBRARIES", "HALIGWARD_BIN", "API_TOKEN"] {
+    // Forbidden env keys (including shell/interpreter-control vars) and non-absolute executable fail closed.
+    for bad_key in [
+        "PATH",
+        "HOME",
+        "LD_PRELOAD",
+        "DYLD_INSERT_LIBRARIES",
+        "HALIGWARD_BIN",
+        "CURATOR_HOME",
+        "API_TOKEN",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "ZDOTDIR",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
+    ] {
         let mut bad = raw.clone();
         bad["ingress"][0]["env"] = json!({ bad_key: "x" });
         let parsed: ResolvedAttachments = serde_json::from_value(bad)?;
         assert!(validate_resolved_attachments(&parsed, "seat-a").is_err(), "{bad_key}");
+        // Header validation still succeeds independently of rejected ingress entries so
+        // confirmed required-attachment failures are never masked by ingress denylist rejection.
+        validate_resolved_attachments_header(&parsed, "seat-a")?;
+        assert!(validate_resolved_ingress_entries(&parsed).is_err(), "{bad_key}");
     }
     let mut rel_exec = raw.clone();
     rel_exec["ingress"][0]["executable"] = json!("relative-bin");
     assert!(validate_resolved_attachments(&serde_json::from_value(rel_exec)?, "seat-a").is_err());
 
+    // Strict JSON parsers reject positional arrays (top-level & nested) and recursive duplicate keys.
+    let valid_bytes = serde_json::to_vec(&raw)?;
+    assert_eq!(parse_resolved_attachments_json(&valid_bytes)?, resolved);
+    for bad_json in [
+        br#"["curator-attachments-resolved/v1","seat-a",null,[]]"#.as_slice(),
+        br#"{"protocol":"curator-attachments-resolved/v1","seat":"seat-a","startup_attachments":["2026-12-06T20:00:00Z","seat-a","ok",[]]}"#.as_slice(),
+        br#"{"protocol":"curator-attachments-resolved/v1","seat":"seat-a","ingress":[["comms","bus","/bin/true",[],{}]]}"#.as_slice(),
+        br#"{"protocol":"curator-attachments-resolved/v1","seat":"seat-a","startup_attachments":{"ts":"2026-12-06T20:00:00Z","seat":"seat-a","overall_status":"ok","overall_status":"degraded","attachments":[]}}"#.as_slice(),
+        br#"{"protocol":"curator-attachments-resolved/v1","protocol":"haligward-attachments-resolved/v1","seat":"seat-a"}"#.as_slice(),
+    ] {
+        assert_eq!(
+            parse_resolved_attachments_json(bad_json),
+            Err(AttachmentIngressError::InvalidResolvedAttachments),
+            "accepted malformed resolved JSON: {}",
+            String::from_utf8_lossy(bad_json)
+        );
+    }
+
     // IngressEvent positive + negative boundaries.
-    let ev: IngressEvent = serde_json::from_value(json!({
-        "protocol": ATTACHMENT_INGRESS_PROTOCOL,
-        "id": "$evt!1",
-        "prompt": "hello",
-        "reference": "comms:bus",
-        "urgent": true
-    }))?;
+    let ev_raw = br#"{"protocol":"attachment-ingress/v1","id":"$evt!1","prompt":"hello","reference":"comms:bus","urgent":true}"#;
+    let ev: IngressEvent = parse_ingress_event_json(ev_raw)?;
     validate_ingress_event(&ev)?;
-    assert!(serde_json::from_value::<IngressEvent>(json!({
-        "protocol": ATTACHMENT_INGRESS_PROTOCOL, "id": "a", "prompt": "b", "extra": 1
-    })).is_err());
+    for bad_ev_json in [
+        br#"["attachment-ingress/v1","a","b","r",false]"#.as_slice(),
+        br#"{"protocol":"attachment-ingress/v1","id":"a","id":"b","prompt":"hi"}"#.as_slice(),
+        br#"{"protocol":"attachment-ingress/v1","id":"a","prompt":"b","extra":1}"#.as_slice(),
+    ] {
+        assert_eq!(
+            parse_ingress_event_json(bad_ev_json),
+            Err(AttachmentIngressError::InvalidIngressEvent),
+            "accepted malformed ingress event JSON: {}",
+            String::from_utf8_lossy(bad_ev_json)
+        );
+    }
     for bad in [
         IngressEvent { protocol: "wrong".into(), ..ev.clone() },
         IngressEvent { id: "   ".into(), ..ev.clone() },

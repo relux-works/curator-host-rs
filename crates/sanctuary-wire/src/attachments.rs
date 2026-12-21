@@ -5,7 +5,8 @@ use crate::{
 use std::{collections::HashSet, fmt::Write};
 
 pub const MAX_STARTUP_ATTACHMENTS_BYTES: usize = 16_384;
-pub const ATTACHMENTS_RESOLVED_PROTOCOL: &str = "haligward-attachments-resolved/v1";
+pub const ATTACHMENTS_RESOLVED_PROTOCOL: &str = "curator-attachments-resolved/v1";
+pub const LEGACY_ATTACHMENTS_RESOLVED_PROTOCOL: &str = "haligward-attachments-resolved/v1";
 pub const ATTACHMENT_INGRESS_PROTOCOL: &str = "attachment-ingress/v1";
 pub const MAX_INGRESS_LINE_BYTES: usize = 64 * 1024;
 pub const MAX_INGRESS_ID_BYTES: usize = 128;
@@ -146,9 +147,31 @@ pub fn format_degraded_attachments_banner(seat: &str, sa: &StartupAttachments) -
 /// host-approved slot env bindings must never overwrite loader, home,
 /// Sanctuary control, or secret-bearing variables.
 pub fn is_forbidden_ingress_env_name(name: &str) -> bool {
-    const FORBIDDEN_EXACT: [&str; 14] = [
-        "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "SHELL", "EDITOR", "VISUAL", "PAGER",
-        "BROWSER", "TERMINFO", "TERM", "IFS",
+    const FORBIDDEN_EXACT: [&str; 24] = [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "LANG",
+        "SHELL",
+        "EDITOR",
+        "VISUAL",
+        "PAGER",
+        "BROWSER",
+        "TERMINFO",
+        "TERM",
+        "IFS",
+        "BASH_ENV",
+        "ENV",
+        "CDPATH",
+        "ZDOTDIR",
+        "PYTHONSTARTUP",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "NODE_OPTIONS",
+        "PERL5OPT",
+        "RUBYOPT",
     ];
     const FORBIDDEN_PREFIXES: [&str; 12] = [
         "LD_", "DYLD_", "LC_", "HALIGWARD_", "ARCHON_", "CURATOR_", "CLAUDE_", "CODEX_", "OPENAI_",
@@ -197,13 +220,27 @@ pub fn validate_resolved_ingress_entry(
     Ok(())
 }
 
-pub fn validate_resolved_attachments(
+/// Returns `true` for the canonical `curator-attachments-resolved/v1` protocol
+/// and the legacy `haligward-attachments-resolved/v1` compatibility protocol,
+/// rejecting all other protocol strings fail-closed.
+#[must_use]
+pub fn is_supported_attachments_resolved_protocol(protocol: &str) -> bool {
+    matches!(
+        protocol,
+        ATTACHMENTS_RESOLVED_PROTOCOL | LEGACY_ATTACHMENTS_RESOLVED_PROTOCOL
+    )
+}
+
+/// Validates the protocol version, seat identity, and optional `startup_attachments`
+/// summary independently of `ingress[]` bridge admission so confirmed
+/// `required: true` unavailability is enforced fail-closed even if an ingress
+/// entry fails validation.
+pub fn validate_resolved_attachments_header(
     resolved: &ResolvedAttachments,
     expected_seat: &str,
 ) -> Result<(), AttachmentIngressError> {
-    if resolved.protocol != ATTACHMENTS_RESOLVED_PROTOCOL
+    if !is_supported_attachments_resolved_protocol(&resolved.protocol)
         || (!resolved.seat.is_empty() && resolved.seat != expected_seat)
-        || resolved.ingress.len() > MAX_INGRESS_SLOTS
     {
         return Err(AttachmentIngressError::InvalidResolvedAttachments);
     }
@@ -214,6 +251,16 @@ pub fn validate_resolved_attachments(
             return Err(AttachmentIngressError::InvalidResolvedAttachments);
         }
     }
+    Ok(())
+}
+
+/// Validates every host-approved `ingress[]` entry and slot uniqueness.
+pub fn validate_resolved_ingress_entries(
+    resolved: &ResolvedAttachments,
+) -> Result<(), AttachmentIngressError> {
+    if resolved.ingress.len() > MAX_INGRESS_SLOTS {
+        return Err(AttachmentIngressError::InvalidResolvedAttachments);
+    }
     let mut slots = HashSet::new();
     for entry in &resolved.ingress {
         validate_resolved_ingress_entry(entry)?;
@@ -222,6 +269,104 @@ pub fn validate_resolved_attachments(
         }
     }
     Ok(())
+}
+
+pub fn validate_resolved_attachments(
+    resolved: &ResolvedAttachments,
+    expected_seat: &str,
+) -> Result<(), AttachmentIngressError> {
+    validate_resolved_attachments_header(resolved, expected_seat)?;
+    validate_resolved_ingress_entries(resolved)
+}
+
+fn is_resolved_attachments_object_shape(val: &serde_json::Value) -> bool {
+    let Some(root) = val.as_object() else {
+        return false;
+    };
+    if let Some(sa) = root.get("startup_attachments")
+        && !sa.is_null()
+    {
+        let Some(sa_obj) = sa.as_object() else {
+            return false;
+        };
+        if let Some(atts) = sa_obj.get("attachments")
+            && !atts.is_null()
+        {
+            let Some(arr) = atts.as_array() else {
+                return false;
+            };
+            for att in arr {
+                let Some(att_obj) = att.as_object() else {
+                    return false;
+                };
+                if let Some(err) = att_obj.get("error")
+                    && !err.is_null()
+                    && !err.is_object()
+                {
+                    return false;
+                }
+                if let Some(warns) = att_obj.get("warnings")
+                    && !warns.is_null()
+                {
+                    let Some(w_arr) = warns.as_array() else {
+                        return false;
+                    };
+                    if !w_arr.iter().all(serde_json::Value::is_object) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ingress) = root.get("ingress")
+        && !ingress.is_null()
+    {
+        let Some(arr) = ingress.as_array() else {
+            return false;
+        };
+        for entry in arr {
+            let Some(entry_obj) = entry.as_object() else {
+                return false;
+            };
+            if let Some(env) = entry_obj.get("env")
+                && !env.is_null()
+                && !env.is_object()
+            {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Strictly decodes a `ResolvedAttachments` JSON object, rejecting positional
+/// JSON arrays at every struct level and duplicate keys recursively before
+/// typed deserialization.
+pub fn parse_resolved_attachments_json(
+    raw: &[u8],
+) -> Result<ResolvedAttachments, AttachmentIngressError> {
+    if !raw.trim_ascii_start().starts_with(b"{") {
+        return Err(AttachmentIngressError::InvalidResolvedAttachments);
+    }
+    crate::reject_duplicate_json_keys(raw)
+        .map_err(|_| AttachmentIngressError::InvalidResolvedAttachments)?;
+    let value: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|_| AttachmentIngressError::InvalidResolvedAttachments)?;
+    if !is_resolved_attachments_object_shape(&value) {
+        return Err(AttachmentIngressError::InvalidResolvedAttachments);
+    }
+    serde_json::from_slice(raw).map_err(|_| AttachmentIngressError::InvalidResolvedAttachments)
+}
+
+/// Strictly decodes an `attachment-ingress/v1` JSONL event object, rejecting
+/// positional JSON arrays and duplicate keys before typed deserialization.
+pub fn parse_ingress_event_json(raw: &[u8]) -> Result<IngressEvent, AttachmentIngressError> {
+    if !raw.trim_ascii_start().starts_with(b"{") {
+        return Err(AttachmentIngressError::InvalidIngressEvent);
+    }
+    crate::reject_duplicate_json_keys(raw)
+        .map_err(|_| AttachmentIngressError::InvalidIngressEvent)?;
+    serde_json::from_slice(raw).map_err(|_| AttachmentIngressError::InvalidIngressEvent)
 }
 
 pub fn validate_ingress_event(event: &IngressEvent) -> Result<(), AttachmentIngressError> {

@@ -799,7 +799,8 @@ pub struct IngressStatus {
     pub last_error: String,
 }
 
-/// One host-approved `ingress[]` entry emitted by `haligward attachment resolve`.
+/// One host-approved `ingress[]` entry emitted by `curator attachment resolve`
+/// (legacy compat: `haligward attachment resolve`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResolvedIngressEntry {
@@ -812,8 +813,9 @@ pub struct ResolvedIngressEntry {
     pub env: BTreeMap<String, String>,
 }
 
-/// `haligward-attachments-resolved/v1` payload emitted by
-/// `haligward attachment resolve --seat <seat> --json`.
+/// `curator-attachments-resolved/v1` (legacy compat:
+/// `haligward-attachments-resolved/v1`) payload emitted by
+/// `curator attachment resolve --seat <seat> --json`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ResolvedAttachments {
