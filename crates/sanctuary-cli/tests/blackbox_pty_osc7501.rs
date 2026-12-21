@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 type R<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
-const BIN: &str = env!("CARGO_BIN_EXE_haligward-sanctuary");
+const BIN: &str = env!("CARGO_BIN_EXE_curator-host");
 const OSC: &[u8] = b"\x1b]7501;";
 const CLEAR: &[u8] = b"\x1b]7501;state=clear\x1b\\";
 

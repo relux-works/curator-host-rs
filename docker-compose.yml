@@ -1,24 +1,24 @@
 services:
-  haligward-sanctuary:
+  curator-host:
     build:
       context: .
       dockerfile: Dockerfile
-    container_name: haligward-sanctuary
+    container_name: curator-host
     restart: unless-stopped
     environment:
-      HALIGWARD_SANCTUARY_HOME: /var/lib/haligward-sanctuary
-      HALIGWARD_SANCTUARY_ACCESS: ${HALIGWARD_SANCTUARY_ACCESS:-${CURATOR_SESSION_HOST_ACCESS:-local}}
-      HALIGWARD_SANCTUARY_LISTEN: ${HALIGWARD_SANCTUARY_LISTEN:-${CURATOR_SESSION_HOST_LISTEN:-0.0.0.0:9443}}
-      HALIGWARD_UNSTUCK_CONFIG: ${HALIGWARD_UNSTUCK_CONFIG:-${CURATOR_UNSTUCK_CONFIG:-/var/lib/haligward-sanctuary/unstuck.toml}}
+      CURATOR_HOST_HOME: /var/lib/curator-host
+      CURATOR_HOST_ACCESS: ${CURATOR_HOST_ACCESS:-${HALIGWARD_SANCTUARY_ACCESS:-local}}
+      CURATOR_HOST_LISTEN: ${CURATOR_HOST_LISTEN:-${HALIGWARD_SANCTUARY_LISTEN:-0.0.0.0:9443}}
+      CURATOR_HOST_UNSTUCK_CONFIG: ${CURATOR_HOST_UNSTUCK_CONFIG:-${HALIGWARD_UNSTUCK_CONFIG:-/var/lib/curator-host/unstuck.toml}}
     ports:
       - "9443:9443"
     volumes:
-      - ./data/session-host:/var/lib/haligward-sanctuary
+      - ./data/curator-host:/var/lib/curator-host
       - ./workspaces:/workspaces
     command:
       - "--home"
-      - "/var/lib/haligward-sanctuary"
+      - "/var/lib/curator-host"
       - "--access"
-      - "${HALIGWARD_SANCTUARY_ACCESS:-${CURATOR_SESSION_HOST_ACCESS:-local}}"
+      - "${CURATOR_HOST_ACCESS:-${HALIGWARD_SANCTUARY_ACCESS:-local}}"
       - "--listen"
-      - "${HALIGWARD_SANCTUARY_LISTEN:-${CURATOR_SESSION_HOST_LISTEN:-0.0.0.0:9443}}"
+      - "${CURATOR_HOST_LISTEN:-${HALIGWARD_SANCTUARY_LISTEN:-0.0.0.0:9443}}"

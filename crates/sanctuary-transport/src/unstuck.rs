@@ -253,7 +253,7 @@ pub(crate) fn builtin_rules() -> Vec<UnstuckRule> {
         UnstuckRule {
             notify_supervisor: true,
             match_when_modal: true,
-            suggested_action: "Deterministic content-safety / Prohibited Use block detected (0 retries sent; poisoned last_conversation_id quarantined). Start a fresh conversation with: haligward up <seat> --fresh --attach".into(),
+            suggested_action: "Deterministic content-safety / Prohibited Use block detected (0 retries sent; poisoned last_conversation_id quarantined). Start a fresh conversation with: curator up <seat> --fresh --attach".into(),
             ..rule(
                 CONTENT_SAFETY_RULE_ID,
                 "*",
@@ -517,9 +517,10 @@ fn home_dir() -> Option<PathBuf> {
 
 fn env_config_path() -> Option<PathBuf> {
     for key in [
+        "CURATOR_HOST_UNSTUCK_CONFIG",
+        "CURATOR_UNSTUCK_CONFIG",
         "HALIGWARD_UNSTUCK_CONFIG",
         "ARCHON_UNSTUCK_CONFIG",
-        "CURATOR_UNSTUCK_CONFIG",
     ] {
         if let Some(v) = std::env::var_os(key) {
             let s = v.to_string_lossy().trim().to_owned();
@@ -531,20 +532,22 @@ fn env_config_path() -> Option<PathBuf> {
     None
 }
 
-/// `HALIGWARD_UNSTUCK_CONFIG` > `ARCHON_UNSTUCK_CONFIG` > `CURATOR_UNSTUCK_CONFIG`
-/// > first existing `unstuck.{json,toml}` under the brand homes.
+/// Resolves unstuck config in order: `CURATOR_HOST_UNSTUCK_CONFIG`,
+/// `CURATOR_UNSTUCK_CONFIG`, `HALIGWARD_UNSTUCK_CONFIG`, `ARCHON_UNSTUCK_CONFIG`,
+/// then first existing `unstuck.{json,toml}` under `~/.curator/host` or legacy homes.
 pub(crate) fn default_config_path() -> Option<PathBuf> {
     if let Some(env_path) = env_config_path() {
         return Some(env_path);
     }
     let home = home_dir()?;
     let dirs = [
+        home.join(".curator/host"),
         home.join(".haligward/sanctuary"),
         home.join(".archon/sanctuary"),
         home.join(".curator/session-host"),
+        home.join(".curator"),
         home.join(".haligward"),
         home.join(".archon"),
-        home.join(".curator"),
     ];
     for dir in &dirs {
         for name in ["unstuck.json", "unstuck.toml"] {
@@ -554,7 +557,7 @@ pub(crate) fn default_config_path() -> Option<PathBuf> {
             }
         }
     }
-    Some(home.join(".haligward/sanctuary/unstuck.toml"))
+    Some(home.join(".curator/host/unstuck.toml"))
 }
 
 /// Resolves the effective unstuck/input_guard config path for a host:

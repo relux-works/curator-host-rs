@@ -1622,8 +1622,10 @@ elif p == "early-close":
         "ok"
     );
     let _ = fs::remove_file(&inflight_path);
-    let pre_to_stats: ExecLoopStats =
-        serde_json::from_slice(&fs::read(el_state.join("exec-loop-stats.json"))?)?;
+    let pre_to_stats: ExecLoopStats = serde_json::from_slice(
+        &fs::read(el_state.join("exec-loop-stats.json"))
+            .map_err(|e| format!("read pre_to_stats: {e}"))?,
+    )?;
     let pid_file = home.path().join("grandchild.pids");
     let timeout_script = write_script(
         home.path(),
@@ -1635,7 +1637,7 @@ elif p == "early-close":
     )?;
     let mut to_cfg = el_cfg.clone();
     to_cfg.command = vec![timeout_script.to_string_lossy().into_owned()];
-    to_cfg.turn_timeout = Duration::from_millis(700);
+    to_cfg.turn_timeout = Duration::from_millis(1200);
     let (to_tx, to_rx) = watch::channel(false);
     let to_task = tokio::spawn(run_exec_loop(to_cfg.clone(), to_rx));
     let _ = common::wait_state(&icfg, Duration::from_secs(5), |s| {
@@ -1669,8 +1671,13 @@ elif p == "early-close":
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     let _ = to_tx.send(true);
-    let _ = tokio::time::timeout(Duration::from_secs(5), to_task).await???;
-    let pid_txt = fs::read_to_string(&pid_file)?;
+    let _ = tokio::time::timeout(Duration::from_secs(5), to_task)
+        .await
+        .map_err(|e| format!("to_task timeout: {e}"))?
+        .map_err(|e| format!("to_task join: {e}"))?
+        .map_err(|e| format!("to_task err: {e}"))?;
+    let pid_txt = fs::read_to_string(&pid_file)
+        .map_err(|e| format!("read grandchild.pids ({}): {e}", pid_file.display()))?;
     let gpids: Vec<i32> = pid_txt
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -1698,7 +1705,7 @@ elif p == "early-close":
     let parsed: ExecChildItem = serde_json::from_slice(&serde_json::to_vec(&sample)?)?;
     assert_eq!(parsed, sample);
 
-    let _ = common::stop(ih).await?;
-    let _ = common::stop(sup_h).await?;
+    let _ = common::stop(ih).await.map_err(|e| format!("stop ih: {e}"))?;
+    let _ = common::stop(sup_h).await.map_err(|e| format!("stop sup_h: {e}"))?;
     Ok(())
 }

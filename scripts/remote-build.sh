@@ -6,7 +6,7 @@ set -euo pipefail
 
 REMOTE=""
 REV=""
-OUT_BIN="bin/haligward-sanctuary"
+OUT_BIN="bin/curator-host"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -27,7 +27,7 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     -h|--help)
-      echo "usage: $0 --remote <build-host-alias> [--rev <full-sha>] [--out bin/haligward-sanctuary]"
+      echo "usage: $0 --remote <build-host-alias> [--rev <full-sha>] [--out bin/curator-host]"
       exit 0
       ;;
     *)
@@ -51,7 +51,7 @@ else
   REPO="${BASE%.git}"
 fi
 
-TMP_LOCAL="$(mktemp -d "${TMPDIR:-/tmp}/sanctuary-remote-build.XXXXXX")"
+TMP_LOCAL="$(mktemp -d "${TMPDIR:-/tmp}/curator-host-remote-build.XXXXXX")"
 chmod 0700 "$TMP_LOCAL"
 REMOTE_PARENT=""
 cleanup() {
@@ -77,9 +77,9 @@ else
     done > "$FILE_LIST"
 fi
 
-REMOTE_PARENT="$(ssh "$REMOTE" 'd=$(mktemp -d /tmp/sanctuary-build.XXXXXX) && chmod 0700 "$d" && printf "%s" "$d"')"
+REMOTE_PARENT="$(ssh "$REMOTE" 'd=$(mktemp -d /tmp/curator-host-build.XXXXXX) && chmod 0700 "$d" && printf "%s" "$d"')"
 case "$REMOTE_PARENT" in
-  /tmp/sanctuary-build.*|/private/tmp/sanctuary-build.*) ;;
+  /tmp/curator-host-build.*|/private/tmp/curator-host-build.*) ;;
   *)
     echo "ERROR: unexpected remote staging directory: $REMOTE_PARENT" >&2
     exit 1
@@ -87,7 +87,7 @@ case "$REMOTE_PARENT" in
 esac
 
 REMOTE_STAGE="$REMOTE_PARENT/$REPO"
-REMOTE_ARTIFACT="$REMOTE_PARENT/haligward-sanctuary.out"
+REMOTE_ARTIFACT="$REMOTE_PARENT/curator-host.out"
 ssh "$REMOTE" "mkdir -p '$REMOTE_STAGE'"
 if [ -n "$REV" ]; then
   ssh "$REMOTE" "tar -xf - -C '$REMOTE_STAGE'" < "$TMP_LOCAL/source.tar"
@@ -106,11 +106,11 @@ lock_path = target_dir + '.build.lock'
 with open(lock_path, 'w') as lf:
     fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
     subprocess.run(
-        ['cargo', 'build', '--locked', '--release', '--bin', 'haligward-sanctuary'],
+        ['cargo', 'build', '--locked', '--release', '--bin', 'curator-host'],
         cwd=stage_dir,
         check=True,
     )
-    built = os.path.join(target_dir, 'release', 'haligward-sanctuary')
+    built = os.path.join(target_dir, 'release', 'curator-host')
     shutil.copy2(built, out_artifact)
 PY"
 

@@ -44,6 +44,7 @@ impl Flags {
             let canonical = match name {
                 "session" => "execution",
                 "target-socket" => "notify-socket",
+                "curator-bin" => "haligward-bin",
                 _ => name,
             };
             result

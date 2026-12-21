@@ -9,7 +9,7 @@ use std::{
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
-const BIN: &str = env!("CARGO_BIN_EXE_haligward-sanctuary");
+const BIN: &str = env!("CARGO_BIN_EXE_curator-host");
 
 fn private_home(prefix: &str) -> Result<tempfile::TempDir, Box<dyn std::error::Error>> {
     let dir = tempfile::Builder::new().prefix(prefix).tempdir_in("/tmp")?;

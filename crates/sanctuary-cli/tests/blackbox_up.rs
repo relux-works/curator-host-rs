@@ -17,7 +17,7 @@ use std::{
 };
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
-const BIN: &str = env!("CARGO_BIN_EXE_haligward-sanctuary");
+const BIN: &str = env!("CARGO_BIN_EXE_curator-host");
 
 /// One recorded fake `haligward` start: `(pid, argv, cwd)`.
 type Invocation = (i32, Vec<String>, String);
@@ -1012,7 +1012,7 @@ fn up_reports_quarantine_skipped_for_requested_continuation() -> Res<()> {
             "quarantined_reason":"content_safety_poisoned", "quarantined_at":timestamp,
         })))?;
         let expected_warn = format!(
-            "[WARN] {seat}: skipped --continue/--resume because runtime.json quarantined saved (reason=content_safety_poisoned, at={timestamp}); starting fresh session (--resume new); clear with: haligward up {seat} --fresh --attach"
+            "[WARN] {seat}: skipped --continue/--resume because runtime.json quarantined saved (reason=content_safety_poisoned, at={timestamp}); starting fresh session (--resume new); clear with: curator up {seat} --fresh --attach"
         );
         let human = sb.up(&[seat, "--dry-run", "--json=false", "--haligward-bin", &fake])?;
         assert!(human.status.success(), "{}", text(&human));
@@ -1146,7 +1146,7 @@ fn up_rebuilds_the_launch_after_the_old_host_quarantines_during_stop() -> Res<()
     let stderr = String::from_utf8(out.stderr)?;
     assert!(
         stderr.contains("quarantined late-id")
-            && stderr.contains("haligward up late-quarantine --fresh --attach"),
+            && stderr.contains("curator up late-quarantine --fresh --attach"),
         "expected quarantine warning on stderr: {stderr}"
     );
     let calls = sb.wait_invocations(1)?;

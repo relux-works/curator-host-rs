@@ -139,7 +139,7 @@ async fn unstuck_content_safety_quarantines_and_notifies_without_retrying() -> T
         let cfg = &child.host.cfg;
         let hook = wait_file_nonempty(&child.hook_log, Duration::from_secs(5)).await?;
         assert!(hook.starts_with("intervention_needed|"), "{hook}");
-        assert!(hook.contains(&format!("haligward up {} --fresh --attach", cfg.execution)), "{hook}");
+        assert!(hook.contains(&format!("curator up {} --fresh --attach", cfg.execution)), "{hook}");
         assert!(!hook.contains("<seat>"), "{hook}");
         if matches!(kind, "corrupt" | "symlink") {
             assert!(hook.contains("runtime.json quarantine failed:") && !hook.contains("quarantined)"), "{hook}");
@@ -337,7 +337,7 @@ async fn headless_runner_safety_quarantines_the_seat_and_never_writes_input() ->
     std::fs::write(trigger, b"")?;
     let hook = wait_file_nonempty(&hook_log, Duration::from_secs(5)).await?;
     assert!(hook.starts_with("intervention_needed|") && hook.contains("quarantined"), "{hook}");
-    assert!(hook.contains("haligward up headless --fresh --attach"), "{hook}");
+    assert!(hook.contains("curator up headless --fresh --attach"), "{hook}");
     let updated: RuntimeSnapshot = serde_json::from_slice(&std::fs::read(&seat_runtime)?)?;
     assert!(updated.last_conversation_id.is_empty());
     assert_eq!(updated.quarantined_conversation_id, "observed");

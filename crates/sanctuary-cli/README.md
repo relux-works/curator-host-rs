@@ -1,4 +1,4 @@
-# haligward-sanctuary (Rust CLI)
+# curator-host (Rust CLI)
 
 The binary uses the pinned `sanctuary-transport`, `sanctuary-store`, and
 `sanctuary-wire` APIs. Both Go-style `-execution seat` and `--execution=seat`
@@ -6,9 +6,10 @@ flags are accepted. Boolean values use Go syntax (`--urgent`,
 `--auto-supervisor-hook=false`); durations accept compound Go units.
 
 Commands: `start`, `serve`, `up`, `list`, `doctor`, `guide`, `status`, `inspect`,
-`features`, `wait`, `enqueue`/`send`, `observe`, `stop`, `request`, `rules`, `goal`,
-`hooks`, `reminders`, `model`, `freeze`, `unfreeze`, `switch-mode`, `attach`, and
-internal `__nop-runner`. Run `guide` without an execution for offline usage.
+`features`, `wait`, `drain`, `exec-loop`, `enqueue`/`send`, `observe`, `hold`,
+`release`, `stop`, `request`, `rules`, `goal`, `hooks`, `reminders`, `model`,
+`freeze`, `unfreeze`, `switch-mode`, `attach`, `tls-fingerprint`, `version`, and
+internal `__nop-runner`. Run `guide` or `--help` for usage.
 
 `wait` exits 0 after acknowledged delivery, 124 on timeout, 1 on host failure,
 and 2 on invalid arguments. `doctor` exits 0 when its findings satisfy the
@@ -16,8 +17,9 @@ selected gate, 1 for errors (also warnings under `--strict`), and 2 for invalid
 arguments. Reminder intervals between zero and one second are refused.
 
 Explicit `--home` confines socket resolution to that home. Otherwise the store
-owns home/shared-socket discovery. Compatibility environment variables use
-`HALIGWARD_*`, then `ARCHON_*`, then `CURATOR_*` precedence.
+owns home/shared-socket discovery (`~/.curator/host` by default, override via
+`CURATOR_HOST_HOME`, with zero-downtime fallbacks for `HALIGWARD_*`, `ARCHON_*`,
+and legacy `CURATOR_SESSION_HOST_*`).
 
 Native attach uses safe nix termios with RAII restoration, a cancellable input
 reader, SIGWINCH updates, incremental scroll/detach filters, and bounded DEC 2026

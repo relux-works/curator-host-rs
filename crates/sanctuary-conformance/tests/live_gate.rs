@@ -41,12 +41,46 @@ fn resolve_rust_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let dir = conf_bin
         .parent()
         .ok_or("conformance binary has no parent directory")?;
-    let sibling = dir.join("haligward-sanctuary");
+    let sibling = dir.join("curator-host");
+    let root = workspace_root()?;
+    let cargo = std::env::var_os("CARGO")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("cargo"));
+    let mut cmd = Command::new(cargo);
+    cmd.args([
+        "build",
+        "--quiet",
+        "--package",
+        "sanctuary-cli",
+        "--bin",
+        "curator-host",
+    ])
+    .current_dir(&root);
+    if dir.file_name().and_then(|s| s.to_str()) == Some("release") {
+        cmd.arg("--release");
+    }
+    if let Some(target_dir) = std::env::var_os("CARGO_TARGET_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dir.parent().map(PathBuf::from))
+    {
+        cmd.arg("--target-dir").arg(target_dir);
+    }
+    let build = cmd.output()?;
+    if !build.status.success() {
+        return Err(format!(
+            "failed to build curator-host binary: stdout={} stderr={}",
+            String::from_utf8_lossy(&build.stdout),
+            String::from_utf8_lossy(&build.stderr)
+        )
+        .into());
+    }
     if sibling.is_file() {
         return Ok(sibling);
     }
     Err(format!(
-        "haligward-sanctuary binary not found at {} (prebuild sanctuary-cli or set SANCTUARY_RUST_BIN)",
+        "curator-host binary not found at {} after building sanctuary-cli",
         sibling.display()
     )
     .into())

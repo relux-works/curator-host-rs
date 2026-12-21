@@ -10,7 +10,7 @@ RUST_TEST_WORKER_SHA ?=
 RUST_TEST_TIMEOUT ?= 300
 PROOF_TREE_TIMEOUT ?= 600
 ALLOW_LOCAL_BUILD ?= 0
-STAGED_OUT ?= $(HOME)/.local/bin/haligward-sanctuary.staged
+STAGED_OUT ?= $(HOME)/.local/bin/curator-host.staged
 
 .PHONY: build stage-release build-go-legacy vet-go-legacy test-go-legacy race-go-legacy spec-sync rust-lint rust-test rust-prop rust-security rust-proof rust-verify verify-proof-tree
 
@@ -94,12 +94,12 @@ endef
 build:
 ifneq ($(strip $(RUST_TEST_REMOTE)),)
 	@if [ -n "$(strip $(RUST_TEST_REV))" ]; then \
-		./scripts/remote-build.sh --remote "$(RUST_TEST_REMOTE)" --rev "$(RUST_TEST_REV)" --out bin/haligward-sanctuary; \
+		./scripts/remote-build.sh --remote "$(RUST_TEST_REMOTE)" --rev "$(RUST_TEST_REV)" --out bin/curator-host; \
 	else \
-		./scripts/remote-build.sh --remote "$(RUST_TEST_REMOTE)" --out bin/haligward-sanctuary; \
+		./scripts/remote-build.sh --remote "$(RUST_TEST_REMOTE)" --out bin/curator-host; \
 	fi
 else ifeq ($(ALLOW_LOCAL_BUILD),1)
-	$(CARGO) build --locked --release --bin haligward-sanctuary
+	$(CARGO) build --locked --release --bin curator-host
 else
 	@echo "ERROR: set RUST_TEST_REMOTE=<build-host-alias> to offload release build, or ALLOW_LOCAL_BUILD=1 on the build host itself" >&2
 	@exit 2
@@ -116,11 +116,11 @@ stage-release:
 	$(RUST_TEST) --project . --remote "$(PROOF_TREE_REMOTE)" --rev "$$REV" \
 		--worker-sha256 "$$WORKER_SHA" --timeout "$(PROOF_TREE_TIMEOUT)" --format compact \
 		proof-tree --strict-fspec --strict-shell-seam --compare-attestation lean/proof-attestation.json; \
-	STAGE_DIR="$$(mktemp -d "$${TMPDIR:-/tmp}/sanctuary-stage.XXXXXX")"; \
+	STAGE_DIR="$$(mktemp -d "$${TMPDIR:-/tmp}/curator-host-stage.XXXXXX")"; \
 	chmod 0700 "$$STAGE_DIR"; \
 	trap 'rm -rf -- "$$STAGE_DIR"' EXIT HUP INT TERM; \
-	./scripts/remote-build.sh --remote "$(RUST_TEST_REMOTE)" --rev "$$REV" --out "$$STAGE_DIR/haligward-sanctuary"; \
-	./scripts/stage-release.sh --release-bin "$$STAGE_DIR/haligward-sanctuary" --out "$(STAGED_OUT)"
+	./scripts/remote-build.sh --remote "$(RUST_TEST_REMOTE)" --rev "$$REV" --out "$$STAGE_DIR/curator-host"; \
+	./scripts/stage-release.sh --release-bin "$$STAGE_DIR/curator-host" --out "$(STAGED_OUT)"
 
 # Retired legacy Go targets (retained strictly for historical interop checks).
 build-go-legacy:

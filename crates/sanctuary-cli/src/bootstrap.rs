@@ -44,6 +44,7 @@ pub fn bootstrap(args: &[String]) -> Result<()> {
     let f = host::flags(&args[1..])?;
     let scrub = f.boolean("__detached-child", false)
         && [
+            "CURATOR_HOST_DETACHED",
             "HALIGWARD_SANCTUARY_DETACHED",
             "ARCHON_SANCTUARY_DETACHED",
             "CURATOR_SANCTUARY_DETACHED",
@@ -56,6 +57,7 @@ pub fn bootstrap(args: &[String]) -> Result<()> {
     let mut command = Command::new(std::env::current_exe()?);
     command.args(args);
     for key in [
+        "CURATOR_HOST_DETACHED",
         "HALIGWARD_SANCTUARY_DETACHED",
         "ARCHON_SANCTUARY_DETACHED",
         "CURATOR_SANCTUARY_DETACHED",
@@ -98,8 +100,8 @@ fn resolve_provider(
     if let Some(path) = override_path {
         return Ok((path, Vec::new(), Default::default()));
     }
-    let explicit = first_env(&["HALIGWARD_CONFIG", "ARCHON_CONFIG", "CURATOR_CONFIG"]);
-    let brand_home = first_env(&["HALIGWARD_HOME", "ARCHON_HOME", "CURATOR_HOME"]);
+    let explicit = first_env(&["CURATOR_CONFIG", "HALIGWARD_CONFIG", "ARCHON_CONFIG"]);
+    let brand_home = first_env(&["CURATOR_HOME", "HALIGWARD_HOME", "ARCHON_HOME"]);
     let path = if !explicit.is_empty() {
         PathBuf::from(explicit)
     } else if !brand_home.is_empty() {
@@ -110,11 +112,11 @@ fn resolve_provider(
             return Err(CliError::runtime("runtime_provider_home_required"));
         }
         let home = PathBuf::from(home);
-        [".haligward", ".archon", ".curator"]
+        [".curator", ".haligward", ".archon"]
             .iter()
             .map(|p| home.join(p).join("config.json"))
             .find(|p| p.exists())
-            .unwrap_or_else(|| home.join(".haligward/config.json"))
+            .unwrap_or_else(|| home.join(".curator/config.json"))
     };
     let raw = match std::fs::File::open(path) {
         Ok(file) => {

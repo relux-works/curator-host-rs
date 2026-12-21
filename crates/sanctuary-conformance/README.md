@@ -11,7 +11,7 @@ implementation: core/wire/store library calls, or real subprocess/socket tests.
 cargo run --locked -p sanctuary-conformance -- --suite all
 SANCTUARY_REQUIRE_LIVE=1 cargo run --locked -p sanctuary-conformance -- \
   --suite shell --go-bin /tmp/stage/go-sanctuary \
-  --rust-bin /tmp/stage/haligward-sanctuary --bench
+  --rust-bin /tmp/stage/curator-host --bench
 ```
 
 `--suite` accepts `core`, `shell`, or `all` (default). Vector paths resolve in

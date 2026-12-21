@@ -7722,7 +7722,7 @@ impl Host {
         if m.exhausted || m.notify_supervisor || m.action == unstuck::ACTION_NOTIFY {
             let key = format!("intervention:{}:{}", m.rule_id, m.attempt);
             let detail = if let Some(why) = quarantine_error {
-                format!("runtime.json quarantine failed: {why}; run haligward up {} --fresh --attach", self.cfg.execution)
+                format!("runtime.json quarantine failed: {why}; run curator up {} --fresh --attach", self.cfg.execution)
             } else {
                 let mut detail = format!("rule {} needs intervention", m.rule_id);
                 if !m.suggested_action.is_empty() {
@@ -7765,7 +7765,7 @@ fn command_harness(cmd: &str) -> String {
     let Some(binary) = args.next() else { return String::new() };
     let basename = std::path::Path::new(&binary).file_name()
         .and_then(|name| name.to_str()).unwrap_or_default();
-    if matches!(basename, "haligward" | "archon" | "curator") {
+    if matches!(basename, "curator" | "curator-runtime" | "haligward" | "archon") {
         while let Some(arg) = args.next() {
             if arg == "run" {
                 if let Some(name) = args.find(|arg| !arg.is_empty() && !arg.starts_with('-')) {

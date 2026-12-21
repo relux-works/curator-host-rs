@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-pub(crate) const DEFAULT_RUNTIME_PROVIDER: &str = "haligward-pantheon";
+pub(crate) const DEFAULT_RUNTIME_PROVIDER: &str = "curator-runtime";
 
 fn status_req() -> Request {
     Request {
@@ -532,9 +532,8 @@ fn which(binary: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Explicit `configured` override > `HALIGWARD_RUNTIME_PROVIDER` >
-/// `ARCHON_RUNTIME_PROVIDER` > `CURATOR_RUNTIME_PROVIDER` > `haligward-pantheon`
-/// (`SPEC-009` Section 4).
+/// Explicit `configured` override > `CURATOR_RUNTIME_PROVIDER` >
+/// `HALIGWARD_RUNTIME_PROVIDER` > `ARCHON_RUNTIME_PROVIDER` > `curator-runtime`.
 pub fn resolve_runtime_provider(configured: Option<&str>) -> String {
     resolve_runtime_provider_with(configured, |key| std::env::var(key).ok())
 }
@@ -549,9 +548,9 @@ fn resolve_runtime_provider_with(
         .map(str::to_owned)
         .or_else(|| {
             [
+                "CURATOR_RUNTIME_PROVIDER",
                 "HALIGWARD_RUNTIME_PROVIDER",
                 "ARCHON_RUNTIME_PROVIDER",
-                "CURATOR_RUNTIME_PROVIDER",
             ]
             .into_iter()
             .find_map(|key| env(key).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()))
@@ -603,15 +602,17 @@ pub async fn runtime_provider_call(
 // up
 // ---------------------------------------------------------------------------
 
-/// Environment override for the `haligward` executable used by `up`.
+/// Canonical environment override for the `curator` executable used by `up`.
+pub const CURATOR_BIN_ENV: &str = "CURATOR_BIN";
+/// Compatibility environment override for the launcher executable used by `up`.
 pub const HALIGWARD_BIN_ENV: &str = "HALIGWARD_BIN";
 /// tmux user option tagging a session created by `up` with the canonical
-/// Sanctuary home that owns it.
+/// host home that owns it.
 pub const TMUX_HOME_OPTION: &str = "@sanctuary_home";
 /// Variables a headless runner plan forwards from the `up` process, in this
 /// order; no other ambient variable (tokens, keys, agent state) reaches the
 /// harness.
-pub const RUNNER_PLAN_ENV_ALLOWLIST: [&str; 13] = [
+pub const RUNNER_PLAN_ENV_ALLOWLIST: [&str; 17] = [
     "PATH",
     "HOME",
     "USER",
@@ -619,6 +620,10 @@ pub const RUNNER_PLAN_ENV_ALLOWLIST: [&str; 13] = [
     "TMPDIR",
     "LANG",
     "LC_ALL",
+    "CURATOR_HOME",
+    "CURATOR_HOST_HOME",
+    "CURATOR_CONFIG_DIR",
+    "CURATOR_STATE_DIR",
     "HALIGWARD_HOME",
     "HALIGWARD_SANCTUARY_HOME",
     "HALIGWARD_CONFIG_DIR",
@@ -773,26 +778,32 @@ fn checked_haligward_path(path: &Path, source: &str) -> Result<String, Transport
     checked_haligward_bin(value, source)
 }
 
-/// `haligward` executable for `up`: explicit `--haligward-bin` >
-/// `HALIGWARD_BIN` > `haligward` on `PATH` > `$HOME/.local/bin/haligward`
-/// (when executable) > bare `haligward`. The explicit flag is checked before
-/// the environment is read. A value from any source that is empty, contains
-/// a control character, starts with `-` (or, when discovered, is not UTF-8)
-/// fails closed with `invalid_haligward_bin`.
+/// `curator` (compat: `haligward`) executable for `up`: explicit `--curator-bin`
+/// / `--haligward-bin`, then `CURATOR_BIN`, `HALIGWARD_BIN`, `curator` on `PATH`,
+/// `$HOME/.local/bin/curator`, `haligward` on `PATH`, `$HOME/.local/bin/haligward`,
+/// or bare `curator`. Any explicit or env value that is empty, contains a control
+/// character, starts with `-` (or, when discovered, is not UTF-8) fails closed
+/// with `invalid_haligward_bin`.
 pub fn resolve_haligward_bin(explicit: Option<&str>) -> Result<String, TransportError> {
     if let Some(value) = explicit {
         return checked_haligward_bin(value, "--haligward-bin");
     }
-    let env = match std::env::var(HALIGWARD_BIN_ENV) {
-        Ok(v) => Some(v),
-        Err(std::env::VarError::NotPresent) => None,
+    let env = match std::env::var(CURATOR_BIN_ENV) {
+        Ok(v) => Some((CURATOR_BIN_ENV, v)),
         Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(invalid_bin(format!("{HALIGWARD_BIN_ENV} is not valid UTF-8")));
+            return Err(invalid_bin(format!("{CURATOR_BIN_ENV} is not valid UTF-8")));
         }
+        Err(std::env::VarError::NotPresent) => match std::env::var(HALIGWARD_BIN_ENV) {
+            Ok(v) => Some((HALIGWARD_BIN_ENV, v)),
+            Err(std::env::VarError::NotPresent) => None,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(invalid_bin(format!("{HALIGWARD_BIN_ENV} is not valid UTF-8")));
+            }
+        },
     };
     resolve_haligward_bin_with(
         None,
-        env.as_deref(),
+        env.as_ref().map(|(_, v)| v.as_str()),
         which_executable,
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
     )
@@ -808,18 +819,20 @@ fn resolve_haligward_bin_with(
         return checked_haligward_bin(value, "--haligward-bin");
     }
     if let Some(value) = env {
-        return checked_haligward_bin(value, HALIGWARD_BIN_ENV);
+        return checked_haligward_bin(value, CURATOR_BIN_ENV);
     }
-    if let Some(found) = lookup("haligward") {
-        return checked_haligward_path(&found, "PATH");
-    }
-    if let Some(home) = home.filter(|h| h.is_absolute()) {
-        let local = home.join(".local").join("bin").join("haligward");
-        if is_executable_file(&local) {
-            return checked_haligward_path(&local, "$HOME/.local/bin/haligward");
+    for name in ["curator", "haligward"] {
+        if let Some(found) = lookup(name) {
+            return checked_haligward_path(&found, "PATH");
+        }
+        if let Some(home) = home.filter(|h| h.is_absolute()) {
+            let local = home.join(".local").join("bin").join(name);
+            if is_executable_file(&local) {
+                return checked_haligward_path(&local, "$HOME/.local/bin");
+            }
         }
     }
-    Ok("haligward".to_owned())
+    Ok("curator".to_owned())
 }
 
 /// Name tmux gives a session created with `-s seat`: tmux replaces `.` (and
@@ -1742,6 +1755,7 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
         command
             .args(&launch.sanctuary_args)
             .env("HALIGWARD_SANCTUARY_HOME", &opts.home_dir)
+            .env(CURATOR_BIN_ENV, &haligward_bin)
             .env(HALIGWARD_BIN_ENV, &haligward_bin);
         let started = match run_captured(command, stdin, UP_START_TIMEOUT).await {
             Ok(c) if c.status.success() => Ok(()),
@@ -1785,15 +1799,15 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
 
 pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) -> String {
     let mut b = String::new();
-    b.push_str(&format!("# Sanctuary Session Guide: `{execution}`\n\n"));
+    b.push_str(&format!("# Curator Host Session Guide: `{execution}`\n\n"));
     b.push_str(&format!("- **Home**: `{}`\n", home.display()));
     let Some(s) = state else {
         b.push_str("- **Status**: no live host or state for this execution.\n\n");
-        b.push_str("Start it with `haligward-sanctuary start --execution <id>`.\n\n");
+        b.push_str("Start it with `curator-host start --execution <id>`.\n\n");
         b.push_str("## Delivery\n\n");
-        b.push_str("- Tier 1: `haligward-sanctuary wait` receives queued prompts out-of-band over `host.sock` with atomic ACK.\n");
+        b.push_str("- Tier 1: `curator-host wait` receives queued prompts out-of-band over `host.sock` with atomic ACK.\n");
         b.push_str("- Tier 2: in `interactive` mode, reminders, WakeHooks and nudges wait in `PendingInteractive` until the input box is empty.\n");
-        b.push_str("- Preemption: `haligward-sanctuary enqueue --urgent [--interrupt]` prioritizes urgent notices.\n");
+        b.push_str("- Preemption: `curator-host enqueue --urgent [--interrupt]` prioritizes urgent notices.\n");
         return b;
     };
     let f = s.features.clone().unwrap_or_default();
@@ -1852,9 +1866,9 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
         }
     }
     b.push_str("\n## Delivery\n\n");
-    b.push_str("- Tier 1: `haligward-sanctuary wait` receives queued prompts out-of-band over `host.sock` and must ACK them.\n");
+    b.push_str("- Tier 1: `curator-host wait` receives queued prompts out-of-band over `host.sock` and must ACK them.\n");
     b.push_str("- Tier 2: in `interactive` mode, reminders, WakeHooks and nudges wait in `PendingInteractive` until the input box is empty.\n");
-    b.push_str("- Preemption: `haligward-sanctuary enqueue --urgent [--interrupt]` prioritizes urgent notices.\n");
+    b.push_str("- Preemption: `curator-host enqueue --urgent [--interrupt]` prioritizes urgent notices.\n");
     b.push_str("- Headless: notices are delivered through the runner in monotonic sequence order.\n");
     b
 }
@@ -2284,47 +2298,48 @@ pub(crate) async fn run_supervise_daemon(home: PathBuf, interval: Duration) -> R
 mod tests {
     use super::*;
 
-    // Claim: resolve_runtime_provider_with enforces SPEC-009 precedence:
-    // explicit configured value > HALIGWARD > ARCHON > CURATOR > default,
+    // Claim: resolve_runtime_provider_with enforces canonical precedence:
+    // explicit configured value > CURATOR > HALIGWARD > ARCHON > default (`curator-runtime`),
     // ignoring blank/whitespace entries.
     #[test]
     fn runtime_provider_precedence_matches_spec_009() {
         let all_env = |key: &str| match key {
-            "HALIGWARD_RUNTIME_PROVIDER" => Some("  /env/haligward  ".to_owned()),
+            "CURATOR_RUNTIME_PROVIDER" => Some("  /env/curator  ".to_owned()),
+            "HALIGWARD_RUNTIME_PROVIDER" => Some("/env/haligward".to_owned()),
             "ARCHON_RUNTIME_PROVIDER" => Some("/env/archon".to_owned()),
-            "CURATOR_RUNTIME_PROVIDER" => Some("/env/curator".to_owned()),
             _ => None,
         };
         assert_eq!(
             resolve_runtime_provider_with(Some(" /cli/override "), all_env),
             "/cli/override"
         );
-        assert_eq!(resolve_runtime_provider_with(Some("   "), all_env), "/env/haligward");
-        assert_eq!(resolve_runtime_provider_with(None, all_env), "/env/haligward");
+        assert_eq!(resolve_runtime_provider_with(Some("   "), all_env), "/env/curator");
+        assert_eq!(resolve_runtime_provider_with(None, all_env), "/env/curator");
 
-        let archon_and_curator = |key: &str| match key {
-            "HALIGWARD_RUNTIME_PROVIDER" => Some("  ".to_owned()),
+        let haligward_and_archon = |key: &str| match key {
+            "CURATOR_RUNTIME_PROVIDER" => Some("  ".to_owned()),
+            "HALIGWARD_RUNTIME_PROVIDER" => Some("/env/haligward".to_owned()),
             "ARCHON_RUNTIME_PROVIDER" => Some("/env/archon".to_owned()),
-            "CURATOR_RUNTIME_PROVIDER" => Some("/env/curator".to_owned()),
             _ => None,
         };
         assert_eq!(
-            resolve_runtime_provider_with(None, archon_and_curator),
-            "/env/archon"
+            resolve_runtime_provider_with(None, haligward_and_archon),
+            "/env/haligward"
         );
 
-        let curator_only = |key: &str| match key {
-            "CURATOR_RUNTIME_PROVIDER" => Some("/env/curator".to_owned()),
+        let archon_only = |key: &str| match key {
+            "ARCHON_RUNTIME_PROVIDER" => Some("/env/archon".to_owned()),
             _ => None,
         };
         assert_eq!(
-            resolve_runtime_provider_with(None, curator_only),
-            "/env/curator"
+            resolve_runtime_provider_with(None, archon_only),
+            "/env/archon"
         );
         assert_eq!(
             resolve_runtime_provider_with(None, |_| None),
             DEFAULT_RUNTIME_PROVIDER
         );
+        assert_eq!(DEFAULT_RUNTIME_PROVIDER, "curator-runtime");
     }
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -2494,19 +2509,19 @@ mod tests {
     // closed with invalid_haligward_bin (never falling through to PATH).
     #[test]
     fn haligward_bin_precedence_and_fail_closed() -> TestResult {
-        let found = |_: &str| Some(PathBuf::from("/path/haligward"));
+        let found = |name: &str| Some(PathBuf::from(format!("/path/{name}")));
         let none = |_: &str| None;
         assert_eq!(resolve_haligward_bin_with(Some(" /x/hw "), Some("/env/hw"), found, None)?, "/x/hw");
         assert_eq!(resolve_haligward_bin_with(None, Some("/env/hw"), found, None)?, "/env/hw");
-        assert_eq!(resolve_haligward_bin_with(None, None, found, None)?, "/path/haligward");
+        assert_eq!(resolve_haligward_bin_with(None, None, found, None)?, "/path/curator");
         let home = tempfile::tempdir()?;
         let local = home.path().join(".local/bin");
         std::fs::create_dir_all(&local)?;
-        let bin = local.join("haligward");
+        let bin = local.join("curator");
         std::fs::write(&bin, "#!/bin/sh\n")?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o600))?;
-        assert_eq!(resolve_haligward_bin_with(None, None, none, Some(home.path()))?, "haligward");
+        assert_eq!(resolve_haligward_bin_with(None, None, none, Some(home.path()))?, "curator");
         std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
         assert_eq!(resolve_haligward_bin_with(None, None, none, Some(home.path()))?, bin.display().to_string());
         for bad in ["", "   ", "-x", "--haligward", "/x/a\nb", "/x/\u{7f}", "/x/hw\n", "\t/x/hw", " -x"] {
@@ -2518,7 +2533,7 @@ mod tests {
             }
         }
         // A discovered candidate is validated like an explicit value.
-        for bad in ["/p\nq/haligward", "-p/haligward"] {
+        for bad in ["/p\nq/curator", "-p/curator"] {
             let lookup = |_: &str| Some(PathBuf::from(bad));
             let err = resolve_haligward_bin_with(None, None, lookup, None).err().ok_or(format!("accepted PATH {bad:?}"))?;
             assert_eq!(err.code(), "invalid_haligward_bin", "{bad:?}");
@@ -2526,7 +2541,7 @@ mod tests {
         let odd_home = tempfile::tempdir()?;
         let odd = odd_home.path().join("bad\u{1b}dir");
         std::fs::create_dir_all(odd.join(".local/bin"))?;
-        let odd_bin = odd.join(".local/bin/haligward");
+        let odd_bin = odd.join(".local/bin/curator");
         std::fs::write(&odd_bin, "#!/bin/sh\n")?;
         std::fs::set_permissions(&odd_bin, std::fs::Permissions::from_mode(0o700))?;
         let err = resolve_haligward_bin_with(None, None, none, Some(&odd)).err().ok_or("accepted control home")?;

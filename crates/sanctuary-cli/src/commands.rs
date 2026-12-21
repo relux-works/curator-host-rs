@@ -194,6 +194,10 @@ pub async fn run(args: &[String]) -> Result<u8> {
         "freeze" | "unfreeze" => freeze(command, args).await,
         "status" | "observe" | "enqueue" | "send" | "hold" | "release" | "stop"
         | "switch-mode" | "goal" | "hooks" | "reminders" | "model" => rpc(command, args).await,
+        "version" | "--version" | "-version" | "-V" => {
+            println!("curator-host {}", env!("CARGO_PKG_VERSION"));
+            Ok(0)
+        }
         "help" | "--help" | "-help" | "-h" => {
             if command == "help"
                 && let Some((target, rest)) = args.split_first()
@@ -409,7 +413,7 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
         "Tier 2: when no wait subscriber is connected, interactive delivery uses an atomic paste after the empty-input draft guard (deferred for 15s after attached human input)."
     };
     let mut text = format!(
-        "Sanctuary session: {execution}\nMode: {mode}; interactive backend: {backend}; interactive delivery: {delivery}; access: {access}\n\nhaligward-sanctuary guide --execution {execution}\nhaligward-sanctuary status --execution {execution}\nhaligward-sanctuary inspect --execution {execution}\n\nTier 1: haligward-sanctuary wait --execution {execution} --timeout 30m --format json\nWait delivers and ACKs notices out of band. Exit 0: delivery; 124: timeout; 1: host error; 2: invalid arguments.\n{tier2_line}\nUse enqueue/send --prompt TEXT; --urgent prioritizes the notice, and --interrupt implies urgent and preempts the active turn.\n"
+        "Curator Host session: {execution}\nMode: {mode}; interactive backend: {backend}; interactive delivery: {delivery}; access: {access}\n\ncurator-host guide --execution {execution}\ncurator-host status --execution {execution}\ncurator-host inspect --execution {execution}\n\nTier 1: curator-host wait --execution {execution} --timeout 30m --format json\nWait delivers and ACKs notices out of band. Exit 0: delivery; 124: timeout; 1: host error; 2: invalid arguments.\n{tier2_line}\nUse enqueue/send --prompt TEXT; --urgent prioritizes the notice, and --interrupt implies urgent and preempts the active turn.\n"
     );
     if let Some(summary) = &s.startup_attachments
         && validate_startup_attachments(summary).is_ok()
@@ -422,7 +426,7 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
     if access == WireAccessMode::Locked {
         text.push_str("External attach, prompts, and goals are locked; use the injected self-token for authorized self goals.\n");
     }
-    text.push_str("\nCommands: start serve up list doctor guide status inspect features wait drain exec-loop enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach tls-fingerprint\nRemote: --remote HOST:PORT --identity KEY pins the host key via --server-key KEY|FILE or known_hosts (`tls-fingerprint` prints it).\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
+    text.push_str("\nCommands: start serve up list doctor guide status inspect features wait drain exec-loop enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach tls-fingerprint version\nRemote: --remote HOST:PORT --identity KEY pins the host key via --server-key KEY|FILE or known_hosts (`tls-fingerprint` prints it).\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
     if let Some(goal) = &s.goal {
         let total = goal.steps.len().max(1);
         let step_num = usize::try_from(goal.current_index)
@@ -520,9 +524,9 @@ async fn doctor(args: &[String]) -> Result<u8> {
 pub(crate) fn provider(f: &Flags) -> Option<String> {
     f.optional("runtime-provider").or_else(|| {
         let env = first_env(&[
+            "CURATOR_RUNTIME_PROVIDER",
             "HALIGWARD_RUNTIME_PROVIDER",
             "ARCHON_RUNTIME_PROVIDER",
-            "CURATOR_RUNTIME_PROVIDER",
         ]);
         (!env.is_empty()).then_some(env)
     })
@@ -628,6 +632,7 @@ const UP_VALUE_FLAGS: &[&str] = &[
     "backend",
     "timeout",
     "runtime-provider",
+    "curator-bin",
     "haligward-bin",
 ];
 
@@ -757,7 +762,7 @@ async fn up(args: &[String]) -> Result<u8> {
     let json = up_json_requested(args);
     let f = match Flags::parse(
         args,
-        "home seat tag backend timeout runtime-provider haligward-bin",
+        "home seat tag backend timeout runtime-provider curator-bin haligward-bin",
         "all restart fresh reset-resume dry-run json",
     ) {
         Ok(flags) => flags,
@@ -809,7 +814,7 @@ async fn up(args: &[String]) -> Result<u8> {
     } else {
         if results.is_empty() {
             println!(
-                "haligward-sanctuary up: no declarative seats found under {}/sessions/*/launch.json",
+                "curator-host up: no declarative seats found under {}/sessions/*/launch.json",
                 home_dir.display()
             );
         }
@@ -1416,7 +1421,7 @@ fn warn_quarantine_skipped(seat: &str, skip: &transport::QuarantineSkipped) {
         skip.quarantined_at.trim()
     };
     eprintln!(
-        "[WARN] {seat}: skipped --continue/--resume because runtime.json quarantined {conv} (reason={reason}, at={at}); starting fresh session (--resume new); clear with: haligward up {seat} --fresh --attach"
+        "[WARN] {seat}: skipped --continue/--resume because runtime.json quarantined {conv} (reason={reason}, at={at}); starting fresh session (--resume new); clear with: curator up {seat} --fresh --attach"
     );
 }
 

@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stages a verified release `haligward-sanctuary` binary to a dedicated staging
+# Stages a verified release `curator-host` binary to a dedicated staging
 # destination with ad-hoc codesigning (macOS) and an atomic `.sha256` receipt,
 # refusing fail-closed if the destination collides with the live operator path.
 
 RELEASE_BIN=""
 OUT_PATH=""
-LIVE_BIN="${HOME}/.local/bin/haligward-sanctuary"
+LIVE_BIN="${HOME}/.local/bin/curator-host"
+LEGACY_LIVE_BIN="${HOME}/.local/bin/haligward-sanctuary"
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -47,19 +48,22 @@ fi
 OUT_DIR="$(dirname "$OUT_PATH")"
 mkdir -p "$OUT_DIR"
 
-python3 - "$OUT_PATH" "$LIVE_BIN" <<'PY'
+python3 - "$OUT_PATH" "$LIVE_BIN" "$LEGACY_LIVE_BIN" <<'PY'
 import os, pathlib, sys
 out_p = pathlib.Path(sys.argv[1])
-live_p = pathlib.Path(sys.argv[2])
 out_real = out_p.parent.resolve() / out_p.name
-live_real = live_p.parent.resolve() / live_p.name if live_p.parent.exists() else live_p
-if out_real == live_real:
-    sys.stderr.write(f"ERROR: staging destination must not overwrite live binary: {live_real}\n")
-    sys.exit(2)
-if out_p.exists() and live_p.exists():
-    if os.path.samefile(out_p, live_p):
-        sys.stderr.write(f"ERROR: staging destination resolves to live binary inode: {live_p}\n")
+for raw_live in sys.argv[2:]:
+    if not raw_live:
+        continue
+    live_p = pathlib.Path(raw_live)
+    live_real = live_p.parent.resolve() / live_p.name if live_p.parent.exists() else live_p
+    if out_real == live_real:
+        sys.stderr.write(f"ERROR: staging destination must not overwrite live binary: {live_real}\n")
         sys.exit(2)
+    if out_p.exists() and live_p.exists():
+        if os.path.samefile(out_p, live_p):
+            sys.stderr.write(f"ERROR: staging destination resolves to live binary inode: {live_p}\n")
+            sys.exit(2)
 PY
 
 FILE_DESC="$(file "$RELEASE_BIN")"

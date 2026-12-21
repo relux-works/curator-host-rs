@@ -8,7 +8,7 @@ fn binary_args_config_and_env_are_isolated() -> Result<(), Box<dyn std::error::E
         .prefix("scli-")
         .tempdir_in("/tmp")?;
     let invoke = |args: &[&str]| {
-        let mut c = Command::new(env!("CARGO_BIN_EXE_haligward-sanctuary"));
+        let mut c = Command::new(env!("CARGO_BIN_EXE_curator-host"));
         c.env_clear()
             .env("PATH", "/usr/bin:/bin")
             .env("HOME", home.path())
@@ -60,7 +60,7 @@ fn provider_bridge_executes_literal_argv() -> Result<(), Box<dyn std::error::Err
     std::fs::set_permissions(&provider, std::fs::Permissions::from_mode(0o700))?;
     let context = serde_json::json!({"executable":provider,"prefix":[],"env":{},"native_release":"literal-$(false)","permission_policy":"yolo"});
     let bridge = root.path().join("sanctuary-provider-bridge");
-    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_haligward-sanctuary"), &bridge)?;
+    std::os::unix::fs::symlink(env!("CARGO_BIN_EXE_curator-host"), &bridge)?;
     std::fs::write(root.path().join("context.json"), context.to_string())?;
     let output = Command::new(&bridge)
         .env_clear()
@@ -100,7 +100,7 @@ fn cli_wait_default_zero_timeout_delivers_acks_and_exits_zero()
     let home = tempfile::Builder::new()
         .prefix("scli-wait-")
         .tempdir_in("/tmp")?;
-    let bin = env!("CARGO_BIN_EXE_haligward-sanctuary");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
     let base_cmd = || {
         let mut c = Command::new(bin);
         c.env_clear()
@@ -308,7 +308,7 @@ fn cli_attach_osc7501_modes_emission_and_clear() -> Result<(), Box<dyn std::erro
         .prefix("scli-osc-")
         .tempdir_in("/tmp")?;
     let home_str = home.path().to_str().ok_or("utf8 home")?;
-    let bin = env!("CARGO_BIN_EXE_haligward-sanctuary");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
     let base_cmd = || {
         let mut c = Command::new(bin);
         c.env_clear()
@@ -720,7 +720,7 @@ fn cli_hold_and_release_fence_commands() -> Result<(), Box<dyn std::error::Error
     let home = tempfile::Builder::new()
         .prefix("sfence-")
         .tempdir_in("/tmp")?;
-    let bin = env!("CARGO_BIN_EXE_haligward-sanctuary");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
     let home_str = home.path().to_str().ok_or("non-utf8 tempdir")?;
     let invoke = |args: &[&str]| {
         Command::new(bin)
@@ -850,7 +850,7 @@ fn cli_wait_drains_large_queue_and_near_max_notice_without_frame_overflow()
     let home = tempfile::Builder::new()
         .prefix("scli-wait-batch-")
         .tempdir_in("/tmp")?;
-    let bin = env!("CARGO_BIN_EXE_haligward-sanctuary");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
     let base_cmd = || {
         let mut c = Command::new(bin);
         c.env_clear()
@@ -1082,7 +1082,7 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
     let stage_dir = tempfile::Builder::new()
         .prefix("sanctuary-stage-010-")
         .tempdir_in("/tmp")?;
-    let live_sentinel = stage_dir.path().join("haligward-sanctuary");
+    let live_sentinel = stage_dir.path().join("curator-host");
     std::fs::write(&live_sentinel, b"live-binary-sentinel-untouched")?;
 
     let (staged, receipt_path, expected_override) = if let Some(env_bin) =
@@ -1095,7 +1095,7 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
             .filter(|s| !s.is_empty());
         (p, receipt, exp)
     } else {
-        // Always run incremental `cargo build --release --bin haligward-sanctuary`
+        // Always run incremental `cargo build --release --bin curator-host`
         // so the staged artifact is guaranteed to reflect the current workspace
         // sources rather than a stale cached binary, then invoke `scripts/stage-release.sh`
         // (test itself NEVER signs anything).
@@ -1104,7 +1104,7 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
             .map(PathBuf::from)
             .unwrap_or_else(|| repo_root.join("target"));
         let build = Command::new("cargo")
-            .args(["build", "--release", "--bin", "haligward-sanctuary"])
+            .args(["build", "--release", "--bin", "curator-host"])
             .current_dir(&repo_root)
             .output()?;
         assert!(
@@ -1112,7 +1112,7 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
             "release build failed: {}",
             String::from_utf8_lossy(&build.stderr)
         );
-        let release_bin = target_dir.join("release/haligward-sanctuary");
+        let release_bin = target_dir.join("release/curator-host");
         assert!(
             release_bin.is_file(),
             "release binary missing at {}",
@@ -1139,7 +1139,7 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
             "failed staging mutated live sentinel"
         );
 
-        let staged_out = stage_dir.path().join("haligward-sanctuary.staged");
+        let staged_out = stage_dir.path().join("curator-host.staged");
         let stage = Command::new(&stage_script)
             .arg("--release-bin")
             .arg(&release_bin)
@@ -1165,7 +1165,7 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         receipt_path.display()
     );
 
-    // Verify destination is strictly distinct from live sentinel & `~/.local/bin/haligward-sanctuary`.
+    // Verify destination is strictly distinct from live sentinel & `~/.local/bin/{curator-host,haligward-sanctuary}`.
     let staged_meta = std::fs::metadata(&staged)?;
     let live_meta = std::fs::metadata(&live_sentinel)?;
     assert_ne!(
@@ -1174,18 +1174,20 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         "staged artifact shares inode with live sentinel"
     );
     if let Some(home) = std::env::var_os("HOME") {
-        let live_op = PathBuf::from(home).join(".local/bin/haligward-sanctuary");
-        assert_ne!(
-            std::fs::canonicalize(&staged)?,
-            live_op,
-            "staged artifact must not point at live ~/.local/bin/haligward-sanctuary"
-        );
-        if let Ok(op_meta) = std::fs::metadata(&live_op) {
+        for live_name in [".local/bin/curator-host", ".local/bin/haligward-sanctuary"] {
+            let live_op = PathBuf::from(&home).join(live_name);
             assert_ne!(
-                (staged_meta.dev(), staged_meta.ino()),
-                (op_meta.dev(), op_meta.ino()),
-                "staged artifact shares inode with live operator binary"
+                std::fs::canonicalize(&staged)?,
+                live_op,
+                "staged artifact must not point at live ~/{live_name}"
             );
+            if let Ok(op_meta) = std::fs::metadata(&live_op) {
+                assert_ne!(
+                    (staged_meta.dev(), staged_meta.ino()),
+                    (op_meta.dev(), op_meta.ino()),
+                    "staged artifact shares inode with live operator binary ~/{live_name}"
+                );
+            }
         }
     }
 
@@ -1236,7 +1238,7 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
 
     // Negative control 2: tampering a byte inside the code segment of a copy
     // breaks BOTH digest match and macOS `codesign --verify`.
-    let tampered = stage_dir.path().join("haligward-sanctuary.tampered");
+    let tampered = stage_dir.path().join("curator-host.tampered");
     let mut bytes = std::fs::read(&staged)?;
     let mid = bytes.len() / 3;
     if let Some(slot) = bytes.get_mut(mid) {
@@ -1266,6 +1268,14 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         "staged release binary --help failed: {}",
         String::from_utf8_lossy(&help.stderr)
     );
+    let version = Command::new(&staged).arg("--version").output()?;
+    assert!(
+        version.status.success()
+            && String::from_utf8_lossy(&version.stdout).starts_with("curator-host "),
+        "staged release binary --version failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&version.stdout),
+        String::from_utf8_lossy(&version.stderr)
+    );
     assert_eq!(
         std::fs::read(&live_sentinel)?,
         b"live-binary-sentinel-untouched",
@@ -1292,7 +1302,7 @@ fn separate_daemon_process_orderly_stop_flushes_wait_stream_shutdown()
     let ws = tmp.path().join("ws");
     std::fs::create_dir_all(&home)?;
     std::fs::create_dir_all(&ws)?;
-    let bin = env!("CARGO_BIN_EXE_haligward-sanctuary");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
     let seat = "stream-stop-proc";
 
     let start_out = Command::new(bin)

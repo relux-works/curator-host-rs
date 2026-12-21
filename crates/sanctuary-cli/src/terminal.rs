@@ -362,7 +362,7 @@ impl AttachInputGuard {
             match self.engine.evaluate(&self.harness, &text) {
                 Some(m) if m.action == sanctuary_transport::INPUT_GUARD_ACTION_BLOCK => {
                     out.warnings.push(format!(
-                        "[haligward-sanctuary] input_guard blocked paste ({}): {}",
+                        "[curator-host] input_guard blocked paste ({}): {}",
                         m.rule_id, m.message
                     ));
                     if trailing_ctrl_c {
@@ -373,7 +373,7 @@ impl AttachInputGuard {
                 matched => {
                     if let Some(m) = matched {
                         out.warnings.push(format!(
-                            "[haligward-sanctuary] input_guard warning on paste ({}): {}",
+                            "[curator-host] input_guard warning on paste ({}): {}",
                             m.rule_id, m.message
                         ));
                     }
@@ -449,14 +449,14 @@ impl AttachInputGuard {
                             Some(m) if m.action == sanctuary_transport::INPUT_GUARD_ACTION_BLOCK => {
                                 self.reset_line();
                                 out.warnings.push(format!(
-                                    "[haligward-sanctuary] input_guard blocked paste ({}): {}",
+                                    "[curator-host] input_guard blocked paste ({}): {}",
                                     m.rule_id, m.message
                                 ));
                             }
                             matched => {
                                 if let Some(m) = matched {
                                     out.warnings.push(format!(
-                                        "[haligward-sanctuary] input_guard warning on paste ({}): {}",
+                                        "[curator-host] input_guard warning on paste ({}): {}",
                                         m.rule_id, m.message
                                     ));
                                 }
@@ -535,7 +535,7 @@ impl AttachInputGuard {
                                 self.held = Some((line, now));
                                 let secs = hold_window.as_secs().max(1);
                                 out.warnings.push(format!(
-                                    "[haligward-sanctuary] input_guard hold ({}): {} — press Enter again within {secs}s to submit, or edit/Ctrl-C to cancel.",
+                                    "[curator-host] input_guard hold ({}): {} — press Enter again within {secs}s to submit, or edit/Ctrl-C to cancel.",
                                     m.rule_id, m.message
                                 ));
                             }
@@ -1264,22 +1264,22 @@ pub(crate) fn format_attach_disconnect(
 ) -> String {
     match outcome {
         Ok(AttachExitReason::Detached) => {
-            format!("[haligward-sanctuary] Detached from {execution} (session still running).")
+            format!("[curator-host] Detached from {execution} (session still running).")
         }
         Ok(AttachExitReason::RemoteExit) => format!(
-            "[haligward-sanctuary] Attach disconnected from {execution}: session exited or host shut down (exit)."
+            "[curator-host] Attach disconnected from {execution}: session exited or host shut down (exit)."
         ),
         Ok(AttachExitReason::RemoteDetach) => format!(
-            "[haligward-sanctuary] Attach disconnected from {execution}: host detached session (detach)."
+            "[curator-host] Attach disconnected from {execution}: host detached session (detach)."
         ),
         Ok(AttachExitReason::RemoteEof) => format!(
-            "[haligward-sanctuary] Attach disconnected from {execution}: host closed attach stream (eof)."
+            "[curator-host] Attach disconnected from {execution}: host closed attach stream (eof)."
         ),
         Ok(AttachExitReason::Signal(sig)) => format!(
-            "[haligward-sanctuary] Attach disconnected from {execution}: terminated by {sig}."
+            "[curator-host] Attach disconnected from {execution}: terminated by {sig}."
         ),
         Err(err) => {
-            format!("[haligward-sanctuary] Attach disconnected from {execution}: {err}")
+            format!("[curator-host] Attach disconnected from {execution}: {err}")
         }
     }
 }
@@ -1316,7 +1316,7 @@ pub async fn attach(
     let mut term = signal(SignalKind::terminate())?;
     let mut hup = signal(SignalKind::hangup())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
-    eprintln!("[haligward-sanctuary] Attached to {execution} (backend=native, detach={chord})");
+    eprintln!("[curator-host] Attached to {execution} (backend=native, detach={chord})");
     let raw = RawTerminal::enter(mode == WireScrollMode::Passthrough)?;
     let stdout_is_tty = std::io::stdout().is_terminal();
     let mut osc = Osc7501Emitter::for_stdout(osc_mode);

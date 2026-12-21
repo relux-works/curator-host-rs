@@ -6,7 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const DEFAULT_SHARED_RUN_DIR: &str = "/opt/haligward/run";
+pub const DEFAULT_SHARED_RUN_DIR: &str = "/opt/curator/run";
+pub const LEGACY_SHARED_RUN_DIR: &str = "/opt/haligward/run";
 
 pub fn default_home_dir() -> PathBuf {
     default_home_dir_with(|key| std::env::var_os(key), &std::env::temp_dir())
@@ -19,6 +20,7 @@ pub fn default_home_dir_with(
     temporary_root: &Path,
 ) -> PathBuf {
     for key in [
+        "CURATOR_HOST_HOME",
         "HALIGWARD_SANCTUARY_HOME",
         "ARCHON_SANCTUARY_HOME",
         "CURATOR_SESSION_HOST_HOME",
@@ -34,23 +36,25 @@ pub fn default_home_dir_with(
         }
     }
     let Some(home) = env("HOME").filter(|value| !value.is_empty()) else {
-        return temporary_root.join("haligward-sanctuary");
+        return temporary_root.join("curator-host");
     };
     let home = PathBuf::from(home);
+    let curator_host = home.join(".curator/host");
     let haligward = home.join(".haligward/sanctuary");
     let archon = home.join(".archon/sanctuary");
-    let curator = home.join(".curator/session-host");
-    // First existing directory wins; legacy locations keep priority so no
-    // existing installation moves. With none present, the historical default
-    // is kept for backward compatibility.
-    if haligward.exists() {
+    let legacy_curator = home.join(".curator/session-host");
+    // Canonical `~/.curator/host` wins when present or on fresh installs;
+    // existing legacy homes stay active automatically until migrated.
+    if curator_host.exists() {
+        curator_host
+    } else if haligward.exists() {
         haligward
     } else if archon.exists() {
         archon
-    } else if curator.exists() {
-        curator
+    } else if legacy_curator.exists() {
+        legacy_curator
     } else {
-        haligward
+        curator_host
     }
 }
 
@@ -140,7 +144,12 @@ pub fn resolve_existing_host_socket(
     home_dir: Option<&Path>,
     execution: &str,
 ) -> Result<PathBuf, StoreError> {
-    resolve_existing_host_socket_in(home_dir, execution, Path::new(DEFAULT_SHARED_RUN_DIR))
+    let primary =
+        resolve_existing_host_socket_in(home_dir, execution, Path::new(DEFAULT_SHARED_RUN_DIR))?;
+    if primary.exists() || execution.is_empty() {
+        return Ok(primary);
+    }
+    resolve_existing_host_socket_in(home_dir, execution, Path::new(LEGACY_SHARED_RUN_DIR))
 }
 
 /// Explicit shared root for isolated deployments and tests. This resolves only;

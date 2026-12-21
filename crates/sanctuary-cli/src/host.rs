@@ -17,7 +17,7 @@ use std::{
 pub(crate) fn flags(args: &[String]) -> Result<Flags> {
     let flags = Flags::parse(
         args,
-        "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend interactive-delivery scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider haligward-bin startup-attachments",
+        "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend interactive-delivery scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider curator-bin haligward-bin startup-attachments",
         "auto-supervisor-hook detach fresh resume-stopped __detached-child",
     )?;
     flags.no_positionals()?;

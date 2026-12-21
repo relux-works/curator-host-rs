@@ -461,7 +461,7 @@ fn paths_home_precedence_and_shared_socket_fallback() -> TestResult {
     };
     assert_eq!(
         default_home_dir_with(environment, home),
-        home.join(".haligward/sanctuary")
+        home.join(".curator/host")
     );
     fs::create_dir_all(home.join(".archon/sanctuary"))?;
     assert_eq!(
@@ -473,7 +473,13 @@ fn paths_home_precedence_and_shared_socket_fallback() -> TestResult {
         default_home_dir_with(environment, home),
         home.join(".haligward/sanctuary")
     );
+    fs::create_dir_all(home.join(".curator/host"))?;
+    assert_eq!(
+        default_home_dir_with(environment, home),
+        home.join(".curator/host")
+    );
     for (first, rest) in [
+        ("CURATOR_HOST_HOME", "HALIGWARD_SANCTUARY_HOME"),
         ("HALIGWARD_SANCTUARY_HOME", "ARCHON_SANCTUARY_HOME"),
         ("ARCHON_SANCTUARY_HOME", "CURATOR_SESSION_HOST_HOME"),
         ("CURATOR_SESSION_HOST_HOME", "HOME"),
@@ -526,7 +532,7 @@ fn paths_home_precedence_and_shared_socket_fallback() -> TestResult {
     );
     assert_eq!(
         shared_run_socket_path("s")?,
-        Some(Path::new("/opt/haligward/run/s/host.sock").to_owned())
+        Some(Path::new("/opt/curator/run/s/host.sock").to_owned())
     );
     Ok(())
 }
@@ -553,7 +559,7 @@ fn curator_session_host_home_override_needs_no_legacy_env() -> TestResult {
     };
     assert_eq!(
         default_home_dir_with(blank, home),
-        home.join(".haligward/sanctuary")
+        home.join(".curator/host")
     );
     assert!(!neutral.exists(), "resolution must not create directories");
     // Session paths derive from the neutral home through the same resolver.
@@ -573,17 +579,17 @@ fn curator_session_host_fallback_yields_to_legacy_homes() -> TestResult {
         "HOME" => Some(home.as_os_str().to_owned()),
         _ => None,
     };
-    // Nothing exists: historical default is unchanged.
+    // Nothing exists: canonical default is ~/.curator/host.
     assert_eq!(
         default_home_dir_with(environment, home),
-        home.join(".haligward/sanctuary")
+        home.join(".curator/host")
     );
     fs::create_dir_all(home.join(".curator/session-host"))?;
     assert_eq!(
         default_home_dir_with(environment, home),
         home.join(".curator/session-host")
     );
-    // A bare ~/.curator (no session-host subdirectory) must not trigger it.
+    // A bare ~/.curator (no host or session-host subdirectory) must not trigger legacy fallback.
     let bare = tempfile::tempdir()?;
     fs::create_dir_all(bare.path().join(".curator"))?;
     let bare_env = |key: &str| match key {
@@ -592,7 +598,7 @@ fn curator_session_host_fallback_yields_to_legacy_homes() -> TestResult {
     };
     assert_eq!(
         default_home_dir_with(bare_env, bare.path()),
-        bare.path().join(".haligward/sanctuary")
+        bare.path().join(".curator/host")
     );
     fs::create_dir_all(home.join(".archon/sanctuary"))?;
     assert_eq!(
@@ -604,10 +610,15 @@ fn curator_session_host_fallback_yields_to_legacy_homes() -> TestResult {
         default_home_dir_with(environment, home),
         home.join(".haligward/sanctuary")
     );
-    // An explicit env override still beats every existing directory.
+    fs::create_dir_all(home.join(".curator/host"))?;
+    assert_eq!(
+        default_home_dir_with(environment, home),
+        home.join(".curator/host")
+    );
+    // An explicit CURATOR_HOST_HOME override still beats every existing directory.
     let explicit = |key: &str| match key {
         "HOME" => Some(home.as_os_str().to_owned()),
-        "CURATOR_SESSION_HOST_HOME" => Some(home.join("explicit").into_os_string()),
+        "CURATOR_HOST_HOME" => Some(home.join("explicit").into_os_string()),
         _ => None,
     };
     assert_eq!(default_home_dir_with(explicit, home), home.join("explicit"));

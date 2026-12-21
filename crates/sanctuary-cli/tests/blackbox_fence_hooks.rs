@@ -11,7 +11,7 @@ use std::{
 };
 
 type Res<T> = Result<T, Box<dyn std::error::Error>>;
-const BIN: &str = env!("CARGO_BIN_EXE_haligward-sanctuary");
+const BIN: &str = env!("CARGO_BIN_EXE_curator-host");
 const RUNNER_PATH: &str = "PATH=/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin";
 
 // Runner that spawns a real descendant BEFORE acking `*SLOW*`, keeping it alive
@@ -722,7 +722,7 @@ fn dir176_guide_active_step_compact_goal_output_and_help_ux() -> Res<()> {
         .output()?;
     assert!(help_env.status.success());
     let help_env_out = String::from_utf8(help_env.stdout)?;
-    assert!(help_env_out.contains("Sanctuary session: env-seat-42\n"), "{help_env_out}");
+    assert!(help_env_out.contains("Curator Host session: env-seat-42\n"), "{help_env_out}");
     assert!(help_env_out.contains("--execution env-seat-42"), "{help_env_out}");
 
     let help_default = Command::new(BIN)
@@ -731,7 +731,15 @@ fn dir176_guide_active_step_compact_goal_output_and_help_ux() -> Res<()> {
         .arg("--help")
         .output()?;
     assert!(help_default.status.success());
-    assert!(String::from_utf8(help_default.stdout)?.contains("Sanctuary session: default\n"));
+    assert!(String::from_utf8(help_default.stdout)?.contains("Curator Host session: default\n"));
+
+    let ver = Command::new(BIN)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .arg("--version")
+        .output()?;
+    assert!(ver.status.success());
+    assert!(String::from_utf8(ver.stdout)?.starts_with("curator-host "));
 
     // Subcommand `-h` and `--help` exit 0 with concise usage.
     for args in [
@@ -763,7 +771,7 @@ fn dir176_guide_active_step_compact_goal_output_and_help_ux() -> Res<()> {
             String::from_utf8_lossy(&out.stderr)
         );
         let stdout = String::from_utf8(out.stdout)?;
-        assert!(stdout.contains("Usage: haligward-sanctuary "), "{args:?}: {stdout}");
+        assert!(stdout.contains("Usage: curator-host "), "{args:?}: {stdout}");
     }
 
     // Negative controls: unknown flags and unknown subcommands STILL fail closed with exit 2.

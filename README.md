@@ -1,11 +1,15 @@
-# Haligward Sanctuary (`haligward-sanctuary`)
+# Curator Host (`curator-host-rs`)
 
-Haligward Sanctuary is the session host formerly named Archon Sanctuary. The
-canonical command is `haligward-sanctuary`; `archon-sanctuary`,
-`curator-session-host` and `swarma-session-host` build the same CLI. Environment
-variables resolve as `HALIGWARD_*`, `ARCHON_*`, then `CURATOR_*`, and an existing
-`~/.archon/sanctuary` home stays in use until `~/.haligward/sanctuary` exists.
-See the [operating skill](agents/skills/haligward-sanctuary/SKILL.md).
+Curator Host (`github.com/relux-works/curator-host-rs`) is the authoritative
+Rust + Lean 4 verified supervised agent session host (formerly Haligward
+Sanctuary). The canonical installed CLI binary is **`curator-host`** (no `-rs`
+suffix). Default home is `~/.curator/host`, overridable via `--home` or
+`CURATOR_HOST_HOME` (with zero-downtime compatibility fallbacks for
+`HALIGWARD_SANCTUARY_HOME`, `ARCHON_SANCTUARY_HOME`, `CURATOR_SESSION_HOST_HOME`,
+and existing legacy home directories). Sibling Curator CLIs (`curator`,
+`curator-runtime`, `curator-configurator`, `curator-lease`) integrate strictly
+across abstract CLI/UDS boundaries.
+See the [operating skill](agents/skills/curator-host/SKILL.md).
 
 A small, pluggable host for agent sessions on macOS. The host manages input
 intent, receipts and controller ownership; a separate runner owns one child

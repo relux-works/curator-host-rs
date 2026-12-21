@@ -66,15 +66,24 @@ pub(crate) fn next_backoff(
 fn is_config_tier_dir(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(OsStr::to_str),
-        Some(".haligward" | ".archon")
+        Some(".curator" | ".haligward" | ".archon")
     )
 }
 
 fn sanctuary_operator_home(sanctuary_home: &Path) -> Option<PathBuf> {
-    if sanctuary_home.file_name() == Some(OsStr::new("sanctuary")) {
+    let leaf = sanctuary_home.file_name().and_then(OsStr::to_str);
+    let parent_name = sanctuary_home
+        .parent()
+        .and_then(Path::file_name)
+        .and_then(OsStr::to_str);
+    let matched = matches!(
+        (parent_name, leaf),
+        (Some(".curator"), Some("host" | "session-host"))
+            | (Some(".haligward" | ".archon"), Some("sanctuary"))
+    );
+    if matched {
         sanctuary_home
             .parent()
-            .filter(|tier| is_config_tier_dir(tier))
             .and_then(Path::parent)
             .filter(|op| op.is_absolute())
             .map(Path::to_path_buf)
@@ -266,18 +275,20 @@ pub(crate) async fn resolve_seat_attachments(
         }
     }
     if !cfg.home_dir.as_os_str().is_empty() {
+        command.env("CURATOR_HOST_HOME", &cfg.home_dir);
         command.env("HALIGWARD_SANCTUARY_HOME", &cfg.home_dir);
         command.env("ARCHON_SANCTUARY_HOME", &cfg.home_dir);
     }
-    let hw_env = std::env::var_os("HALIGWARD_HOME");
+    let hw_env = std::env::var_os("CURATOR_HOME").or_else(|| std::env::var_os("HALIGWARD_HOME"));
     let user_home_env = std::env::var_os("HOME");
-    // Only forward ambient HALIGWARD_HOME when `cfg.home_dir` does not itself
-    // specify `<operator_home>/.haligward/sanctuary` (or `.archon/sanctuary`),
-    // because real `haligward` lets `HALIGWARD_HOME` override global `--home`
-    // when locating `config.json`.
+    // Only forward ambient CURATOR_HOME / HALIGWARD_HOME when `cfg.home_dir`
+    // does not itself specify `<operator_home>/.curator/host` or
+    // `<operator_home>/.haligward/sanctuary` (or `.archon/sanctuary`), because
+    // the launcher lets `*_HOME` override global `--home` for `config.json`.
     if sanctuary_operator_home(&cfg.home_dir).is_none()
         && let Some(val) = hw_env.as_deref()
     {
+        command.env("CURATOR_HOME", val);
         command.env("HALIGWARD_HOME", val);
     }
     command.args(build_resolve_args(

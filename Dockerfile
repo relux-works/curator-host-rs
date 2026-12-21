@@ -1,14 +1,11 @@
 # syntax=docker/dockerfile:1
-FROM golang:1.25-bookworm AS builder
+FROM rust:1.86-bookworm AS builder
 
 WORKDIR /src
-COPY go.mod go.sum ./
-RUN go mod download
-COPY . .
-
-ENV CGO_ENABLED=1
-RUN go build -trimpath -ldflags="-s -w" -o /out/haligward-sanctuary ./cmd/haligward-sanctuary && \
-    go build -trimpath -ldflags="-s -w" -o /out/swarma-session-runner ./cmd/swarma-session-runner
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo build --locked --release --bin curator-host && \
+    cp target/release/curator-host /out/curator-host
 
 FROM debian:bookworm-slim
 
@@ -19,24 +16,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     tmux \
     && rm -rf /var/lib/apt/lists/*
 
-RUN groupadd -r haligward && useradd -r -g haligward -d /var/lib/haligward-sanctuary -m -s /bin/sh haligward && \
-    mkdir -p /var/lib/haligward-sanctuary/sessions /workspaces && \
-    chown -R haligward:haligward /var/lib/haligward-sanctuary /workspaces && \
-    chmod 0700 /var/lib/haligward-sanctuary
+RUN groupadd -r curator && useradd -r -g curator -d /var/lib/curator-host -m -s /bin/sh curator && \
+    mkdir -p /var/lib/curator-host/sessions /workspaces && \
+    chown -R curator:curator /var/lib/curator-host /workspaces && \
+    chmod 0700 /var/lib/curator-host
 
-COPY --from=builder /out/haligward-sanctuary /usr/local/bin/haligward-sanctuary
-COPY --from=builder /out/swarma-session-runner /usr/local/bin/swarma-session-runner
-RUN for alias in archon-sanctuary curator-session-host swarma-session-host; do \
-      ln -s haligward-sanctuary "/usr/local/bin/$alias"; \
-    done
+COPY --from=builder /out/curator-host /usr/local/bin/curator-host
 
-USER haligward
+USER curator
 WORKDIR /workspaces
 
-ENV HALIGWARD_SANCTUARY_HOME=/var/lib/haligward-sanctuary
-ENV HALIGWARD_UNSTUCK_CONFIG=/var/lib/haligward-sanctuary/unstuck.toml
+ENV CURATOR_HOST_HOME=/var/lib/curator-host
+ENV CURATOR_HOST_UNSTUCK_CONFIG=/var/lib/curator-host/unstuck.toml
 
-VOLUME ["/var/lib/haligward-sanctuary", "/workspaces"]
+VOLUME ["/var/lib/curator-host", "/workspaces"]
 EXPOSE 9443
 
-ENTRYPOINT ["haligward-sanctuary", "serve"]
+ENTRYPOINT ["curator-host", "serve"]

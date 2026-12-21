@@ -90,9 +90,10 @@ fn go_durations_are_exact_and_bounded() -> Result<()> {
 #[test]
 fn compat_precedence_ignores_empty_values() {
     let values = [
-        ("HALIGWARD_SESSION_EXECUTION", "  "),
-        ("ARCHON_SESSION_EXECUTION", " old "),
-        ("CURATOR_SESSION_EXECUTION", "older"),
+        ("CURATOR_HOST_EXECUTION", "  "),
+        ("CURATOR_SESSION_EXECUTION", " current "),
+        ("HALIGWARD_SESSION_EXECUTION", "compat"),
+        ("ARCHON_SESSION_EXECUTION", "older"),
     ];
     let lookup = |key: &str| {
         values
@@ -100,17 +101,17 @@ fn compat_precedence_ignores_empty_values() {
             .find(|(k, _)| *k == key)
             .map(|(_, v)| v.to_string())
     };
-    assert_eq!(first_env_with(EXECUTION_ENV, lookup), "old");
+    assert_eq!(first_env_with(EXECUTION_ENV, lookup), "current");
     assert_eq!(
-        first_env_with(EXECUTION_ENV, |_| Some("current".into())),
-        "current"
+        first_env_with(EXECUTION_ENV, |_| Some("top".into())),
+        "top"
     );
     assert_eq!(first_env_with(EXECUTION_ENV, |_| None), "");
     assert_eq!(
         first_env_with(SELF_TOKEN_ENV, |key| key
-            .starts_with("CURATOR")
-            .then(|| "legacy-token".into())),
-        "legacy-token"
+            .starts_with("HALIGWARD")
+            .then(|| "compat-token".into())),
+        "compat-token"
     );
 }
 #[test]
@@ -1006,6 +1007,14 @@ fn dir176_compact_goal_response_fallback_guide_and_help_dispatch() {
     // 3. Env execution label precedence.
     assert_eq!(default_execution_label_with(|_| None), "default");
     assert_eq!(
+        default_execution_label_with(|k| match k {
+            "CURATOR_HOST_EXECUTION" => Some("curator-seat".into()),
+            "HALIGWARD_SESSION_EXECUTION" => Some("compat-seat".into()),
+            _ => None,
+        }),
+        "curator-seat"
+    );
+    assert_eq!(
         default_execution_label_with(|k| (k == "HALIGWARD_SESSION_EXECUTION").then(|| "cto".into())),
         "cto"
     );
@@ -1028,7 +1037,7 @@ fn dir176_compact_goal_response_fallback_guide_and_help_dispatch() {
 
     // 5. Subcommand help coverage across all required commands + negative controls.
     for (cmd, args_slice, needle) in [
-        ("goal", &["--help"][..], "haligward-sanctuary goal <subcommand>"),
+        ("goal", &["--help"][..], "curator-host goal <subcommand>"),
         ("goal", &["-h"][..], "advance"),
         ("goal", &["set", "--help"][..], "--step"),
         ("goal", &["status", "-h"][..], "compact JSON"),
