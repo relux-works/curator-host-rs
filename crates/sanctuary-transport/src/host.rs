@@ -1775,14 +1775,10 @@ fn render_hook_message(hook: &WakeHook, event: &str, execution: &str, detail: &s
 }
 
 fn self_token_from_env() -> Option<Zeroizing<String>> {
-    [
-        "HALIGWARD_SESSION_SELF_TOKEN",
-        "ARCHON_SESSION_SELF_TOKEN",
-        "CURATOR_SESSION_SELF_TOKEN",
-    ]
-    .iter()
-    .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
-    .map(|v| Zeroizing::new(v.trim().to_owned()))
+    sanctuary_store::SELF_TOKEN_ENV_VARS
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+        .map(|v| Zeroizing::new(v.trim().to_owned()))
 }
 
 async fn run_check(cmd: &str, workdir: &std::path::Path) -> (bool, String) {
@@ -2515,6 +2511,9 @@ impl Host {
             }
             _ => Vec::new(),
         };
+        let child_home = (!self.cfg.home_dir.as_os_str().is_empty())
+            .then(|| self.cfg.home_dir.to_string_lossy().into_owned());
+        let child_token = self.self_token.as_ref().map(|t| t.as_str().to_owned());
         let interactive = match backend {
             WireInteractiveBackend::Native => {
                 if command.is_empty() {
@@ -2522,19 +2521,27 @@ impl Host {
                 }
                 let mut env: Vec<(String, String)> = std::env::vars()
                     .filter(|(k, _)| {
-                        !matches!(
-                            k.as_str(),
-                            "HALIGWARD_SANCTUARY_DETACHED"
-                                | "ARCHON_SANCTUARY_DETACHED"
-                                | "CURATOR_SANCTUARY_DETACHED"
-                        )
+                        let key = k.as_str();
+                        !sanctuary_store::DETACHED_ENV_VARS.contains(&key)
+                            && !sanctuary_store::EXECUTION_ENV_VARS.contains(&key)
+                            && !(child_home.is_some()
+                                && sanctuary_store::HOME_ENV_VARS.contains(&key))
+                            && !(child_token.is_some()
+                                && sanctuary_store::SELF_TOKEN_ENV_VARS.contains(&key))
                     })
                     .collect();
-                for prefix in ["HALIGWARD", "ARCHON", "CURATOR"] {
-                    env.push((
-                        format!("{prefix}_SESSION_EXECUTION"),
-                        self.cfg.execution.clone(),
-                    ));
+                for key in sanctuary_store::EXECUTION_ENV_VARS {
+                    env.push((key.to_owned(), self.cfg.execution.clone()));
+                }
+                if let Some(home) = &child_home {
+                    for key in sanctuary_store::HOME_ENV_VARS {
+                        env.push((key.to_owned(), home.clone()));
+                    }
+                }
+                if let Some(token) = &child_token {
+                    for key in sanctuary_store::SELF_TOKEN_ENV_VARS {
+                        env.push((key.to_owned(), token.clone()));
+                    }
                 }
                 env.push(("TERM".to_owned(), "xterm-256color".to_owned()));
                 let log_path = self.host_log_path();
@@ -2576,11 +2583,37 @@ impl Host {
                 let tmux = TmuxBackend {
                     session: tmux_session,
                 };
+                let mut tmux_public_env = Vec::new();
+                for key in sanctuary_store::EXECUTION_ENV_VARS {
+                    tmux_public_env.push((key.to_owned(), self.cfg.execution.clone()));
+                }
+                if let Some(home) = &child_home {
+                    for key in sanctuary_store::HOME_ENV_VARS {
+                        tmux_public_env.push((key.to_owned(), home.clone()));
+                    }
+                }
+                let mut tmux_secret_env = Vec::new();
+                if let Some(token) = &child_token {
+                    for key in sanctuary_store::SELF_TOKEN_ENV_VARS {
+                        tmux_secret_env.push((key.to_owned(), token.clone()));
+                    }
+                }
                 if !tmux.is_alive().await {
                     if command.is_empty() {
                         return Err(coded("tmux_session_missing"));
                     }
-                    tmux.start(&self.cfg.workspace, &command).await?;
+                    tmux.start(&self.cfg.workspace, &command, &tmux_public_env, &tmux_secret_env)
+                        .await?;
+                } else {
+                    // Existing tmux session (e.g. bootstrapped by `up`): apply the
+                    // same confidential self-token & detach-scrub contract via
+                    // private `0600` `source-file` without exposing secrets in argv.
+                    crate::tmux::scrub_detached_env(&tmux.session).await;
+                    let _ = crate::tmux::apply_secret_env_via_source_file(
+                        &tmux.session,
+                        &tmux_secret_env,
+                    )
+                    .await;
                 }
                 if let Some(pid) = tmux.process_pid().await {
                     let started_at = self.runner_started_at_for(pid).await;
@@ -6196,22 +6229,33 @@ impl Host {
     ) -> Result<(), HookAttemptError> {
         let is_starvation = key.starts_with("queue_starvation:");
         if !hook.target_execution.is_empty() || !hook.target_socket.is_empty() {
-            let socket = if hook.target_socket.is_empty() {
-                sanctuary_store::resolve_existing_host_socket(
+            let (socket, status_res) = if hook.target_socket.is_empty() {
+                let candidates = sanctuary_store::candidate_host_sockets(
                     Some(&self.cfg.home_dir),
                     &hook.target_execution,
                 )
-                .map_err(|e| HookAttemptError::Failed(e.as_code().to_owned()))?
+                .map_err(|e| HookAttemptError::Failed(e.as_code().to_owned()))?;
+                match crate::ipc::probe_host_socket_candidates(
+                    &candidates,
+                    &hook.target_execution,
+                    Duration::from_secs(3),
+                )
+                .await
+                {
+                    Ok((sock, status)) => (sock, Ok(status)),
+                    Err(e) => (PathBuf::new(), Err(e)),
+                }
             } else {
-                PathBuf::from(&hook.target_socket)
+                let sock = PathBuf::from(&hook.target_socket);
+                let client = ControlClient::unix(sock.clone(), Duration::from_secs(3));
+                let res = client
+                    .request(&Request {
+                        op: "status".to_owned(),
+                        ..Request::default()
+                    })
+                    .await;
+                (sock, res)
             };
-            let client = ControlClient::unix(socket, Duration::from_secs(3));
-            let status_res = client
-                .request(&Request {
-                    op: "status".to_owned(),
-                    ..Request::default()
-                })
-                .await;
             // Revalidate matching starvation episode immediately after awaiting
             // `status`, before handling either success or failure, so a cleared
             // episode never records a stale `last_delivery_error` or sends an
@@ -6223,6 +6267,12 @@ impl Host {
             if status.code != "ok" {
                 return Err(HookAttemptError::Failed(status.code));
             }
+            if !hook.target_execution.is_empty()
+                && status.state.execution != hook.target_execution
+            {
+                return Err(HookAttemptError::Failed("execution_mismatch".to_owned()));
+            }
+            let client = ControlClient::unix(socket, Duration::from_secs(3));
             let id = if is_starvation {
                 starvation_notice_id
                     .filter(|s| !s.is_empty())
@@ -6271,6 +6321,9 @@ impl Host {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .kill_on_drop(true);
+            for key in sanctuary_store::DETACHED_ENV_VARS {
+                command.env_remove(key);
+            }
             return match tokio::time::timeout(Duration::from_secs(5), command.status()).await {
                 Ok(Ok(st)) if st.success() => Ok(()),
                 Ok(Ok(st)) => Err(HookAttemptError::Failed(format!(

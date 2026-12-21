@@ -17,13 +17,68 @@ use std::{
 };
 use tokio::net::UnixStream;
 
-const DETACHED_ENV: [&str; 3] = [
-    "HALIGWARD_SANCTUARY_DETACHED",
-    "ARCHON_SANCTUARY_DETACHED",
-    "CURATOR_SANCTUARY_DETACHED",
-];
 const LOG_TAIL: usize = 2048;
 const POLL: Duration = Duration::from_millis(50);
+
+/// Creates any missing directory components down to `dir` with mode `0700` so
+/// fresh homes and session trees satisfy private-directory checks even under
+/// permissive process umasks (`022`). Pre-existing ancestor directories are
+/// left untouched.
+pub(crate) fn create_private_dir_tree(dir: &Path) -> Result<(), TransportError> {
+    if dir.exists() {
+        return Ok(());
+    }
+    let mut missing = Vec::new();
+    let mut cur = dir;
+    while !cur.exists() {
+        missing.push(cur.to_path_buf());
+        match cur.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(parent) => cur = parent,
+            None => break,
+        }
+    }
+    for component in missing.into_iter().rev() {
+        match DirBuilder::new().mode(0o700).create(&component) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Checks every alternate default `$HOME` migration root for an already-live
+/// instance of `execution` (both default `host.sock` liveness AND held
+/// `host.lock`, which also detects hosts whose socket was relocated via
+/// `--socket`). Must run BEFORE creating detached logs or opening `SessionStore`.
+pub(crate) async fn check_alternate_home_conflict(
+    active_home: &Path,
+    execution: &str,
+    own_socket: &Path,
+) -> Result<(), TransportError> {
+    for alt_home in sanctuary_store::alternate_default_home_roots(active_home) {
+        let Ok(alt_paths) =
+            sanctuary_store::resolve_session_paths(Some(&alt_home), execution, None, None, None)
+        else {
+            continue;
+        };
+        let sock_live = alt_paths.host_socket != own_socket
+            && ipc::probe_socket(&alt_paths.host_socket).await.ok() == Some(SocketProbe::Live);
+        let lock_held = sanctuary_store::is_lock_held(&alt_paths.state_dir).unwrap_or(false);
+        if sock_live || lock_held {
+            return Err(TransportError::coded(
+                "host_already_active",
+                format!(
+                    "execution {:?} is already live under alternate home {} ({})",
+                    execution,
+                    alt_home.display(),
+                    alt_paths.host_socket.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Marks every open descriptor `>= 3` close-on-exec so no caller pipe or
 /// socket survives into the daemon. Enumerates `/dev/fd` (Darwin) or
@@ -88,24 +143,24 @@ pub(crate) async fn spawn_detached(cfg: DetachConfig) -> Result<DetachReceipt, T
         .filter(|p| !p.as_os_str().is_empty())
         .map(Path::to_path_buf)
         .ok_or_else(|| TransportError::coded("daemon_start_failed", "invalid log path"))?;
-    if !log_dir.exists() {
-        if let Some(parent) = log_dir.parent().filter(|p| !p.as_os_str().is_empty()) {
-            std::fs::create_dir_all(parent)?;
-        }
-        match DirBuilder::new().mode(0o700).create(&log_dir) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(e.into()),
-        }
+    // Before creating ANY directory or `host.log` inside a fresh canonical root,
+    // check both our own socket and any alternate migration root for a live host
+    // so a refused startup never pollutes `~/.curator/host`.
+    if let Some(sessions_dir) = log_dir.parent().filter(|p| p.file_name().is_some_and(|n| n == "sessions"))
+        && let Some(home_dir) = sessions_dir.parent()
+        && let Some(exec) = log_dir.file_name().and_then(|n| n.to_str())
+    {
+        check_alternate_home_conflict(home_dir, exec, &cfg.socket_path).await?;
     }
     // An already-live listener would answer the readiness probe on behalf of
-    // an unrelated daemon; refuse before spawning anything (HS-RSHELL-006).
+    // an unrelated daemon; refuse before creating directories or spawning (HS-RSHELL-006).
     if ipc::probe_socket(&cfg.socket_path).await.ok() == Some(SocketProbe::Live) {
         return Err(TransportError::coded(
             "host_already_active",
             format!("{} is already accepting connections", cfg.socket_path.display()),
         ));
     }
+    create_private_dir_tree(&log_dir)?;
     mark_inherited_fds_cloexec()?;
     let mut args = cfg.args.clone();
     let plan_file = match cfg.stdin_plan.as_deref() {
@@ -136,7 +191,7 @@ pub(crate) async fn spawn_detached(cfg: DetachConfig) -> Result<DetachReceipt, T
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
     command.envs(cfg.extra_env.iter().map(|(k, v)| (k.as_str(), v.as_str())));
-    for key in DETACHED_ENV {
+    for key in sanctuary_store::DETACHED_ENV_VARS {
         command.env_remove(key);
     }
     // No process_group(): the child must stay a non-leader so its own

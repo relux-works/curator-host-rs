@@ -1084,6 +1084,13 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         .tempdir_in("/tmp")?;
     let live_sentinel = stage_dir.path().join("curator-host");
     std::fs::write(&live_sentinel, b"live-binary-sentinel-untouched")?;
+    let fake_home = stage_dir.path().join("fake-home");
+    let fake_local_bin = fake_home.join(".local/bin");
+    std::fs::create_dir_all(&fake_local_bin)?;
+    let fake_canonical_live = fake_local_bin.join("curator-host");
+    let fake_legacy_live = fake_local_bin.join("haligward-sanctuary");
+    std::fs::write(&fake_canonical_live, b"fake-canonical-live-untouched")?;
+    std::fs::write(&fake_legacy_live, b"fake-legacy-live-untouched")?;
 
     let (staged, receipt_path, expected_override) = if let Some(env_bin) =
         std::env::var_os("SANCTUARY_STAGED_BIN").filter(|s| !s.is_empty())
@@ -1095,58 +1102,81 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
             .filter(|s| !s.is_empty());
         (p, receipt, exp)
     } else {
-        // Always run incremental `cargo build --release --bin curator-host`
-        // so the staged artifact is guaranteed to reflect the current workspace
-        // sources rather than a stale cached binary, then invoke `scripts/stage-release.sh`
-        // (test itself NEVER signs anything).
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
+        // Always run locked `cargo build --release` inside an invocation-private
+        // `--target-dir` and consume Cargo's exact reported `executable` artifact
+        // so no concurrent writer can race or replace the verified binary.
+        let cargo = std::env::var_os("CARGO")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .unwrap_or_else(|| repo_root.join("target"));
-        let build = Command::new("cargo")
-            .args(["build", "--release", "--bin", "curator-host"])
-            .current_dir(&repo_root)
-            .output()?;
+            .unwrap_or_else(|| PathBuf::from("cargo"));
+        let isolated_target = stage_dir.path().join("cargo-target");
+        let mut build_cmd = Command::new(cargo);
+        build_cmd
+            .args([
+                "build",
+                "--locked",
+                "--release",
+                "--package",
+                "sanctuary-cli",
+                "--bin",
+                "curator-host",
+                "--message-format=json-render-diagnostics",
+            ])
+            .arg("--target-dir")
+            .arg(&isolated_target)
+            // Keep isolated test compilation well below libtest's 60s slow-test
+            // banner while still building a fresh locked release Mach-O arm64 binary.
+            .env("CARGO_INCREMENTAL", "0")
+            .env("CARGO_PROFILE_RELEASE_LTO", "off")
+            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "1")
+            .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
+            .current_dir(&repo_root);
+        if std::env::var_os("NEXTEST").is_some() {
+            build_cmd.args(["-j", "4"]);
+        }
+        let build = build_cmd.output()?;
         assert!(
             build.status.success(),
             "release build failed: {}",
             String::from_utf8_lossy(&build.stderr)
         );
-        let release_bin = target_dir.join("release/curator-host");
+        let build_stdout = String::from_utf8(build.stdout)?;
+        let mut release_bin: Option<PathBuf> = None;
+        for line in build_stdout.lines() {
+            if !line.starts_with('{') {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(line) else {
+                continue;
+            };
+            let is_target_bin = msg.get("reason").and_then(|v| v.as_str())
+                == Some("compiler-artifact")
+                && msg.pointer("/target/name").and_then(|v| v.as_str()) == Some("curator-host")
+                && msg
+                    .pointer("/target/kind")
+                    .and_then(|v| v.as_array())
+                    .is_some_and(|kinds| kinds.iter().any(|k| k.as_str() == Some("bin")));
+            if is_target_bin
+                && let Some(exe) = msg.get("executable").and_then(|v| v.as_str())
+            {
+                release_bin = Some(PathBuf::from(exe));
+            }
+        }
+        let release_bin = release_bin.ok_or("cargo did not report a built curator-host executable")?;
         assert!(
             release_bin.is_file(),
             "release binary missing at {}",
             release_bin.display()
         );
 
-        // Negative control 1: staging script MUST fail closed if asked to overwrite
-        // the live destination path.
-        let collide = Command::new(&stage_script)
-            .arg("--release-bin")
-            .arg(&release_bin)
-            .arg("--out")
-            .arg(&live_sentinel)
-            .arg("--live-bin")
-            .arg(&live_sentinel)
-            .output()?;
-        assert!(
-            !collide.status.success(),
-            "stage-release.sh must fail closed when targeting the live binary path"
-        );
-        assert_eq!(
-            std::fs::read(&live_sentinel)?,
-            b"live-binary-sentinel-untouched",
-            "failed staging mutated live sentinel"
-        );
-
         let staged_out = stage_dir.path().join("curator-host.staged");
+        // Stage WITHOUT `--live-bin` to exercise Bash 3.2 `set -u` empty-array safety too.
         let stage = Command::new(&stage_script)
+            .env("HOME", &fake_home)
             .arg("--release-bin")
             .arg(&release_bin)
             .arg("--out")
             .arg(&staged_out)
-            .arg("--live-bin")
-            .arg(&live_sentinel)
             .output()?;
         assert!(
             stage.status.success(),
@@ -1157,6 +1187,58 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         let receipt = PathBuf::from(format!("{}.sha256", staged_out.display()));
         (staged_out, receipt, None)
     };
+
+    // Negative controls (run unconditionally, even when SANCTUARY_STAGED_BIN is supplied):
+    // `--live-bin` MUST only ADD a protected path and NEVER replace protection of
+    // canonical `$HOME/.local/bin/curator-host` or legacy `$HOME/.local/bin/haligward-sanctuary`.
+    for (target, expected_bytes, label) in [
+        (&live_sentinel, b"live-binary-sentinel-untouched".as_slice(), "sentinel"),
+        (&fake_canonical_live, b"fake-canonical-live-untouched".as_slice(), "canonical live"),
+        (&fake_legacy_live, b"fake-legacy-live-untouched".as_slice(), "legacy live"),
+    ] {
+        let collide = Command::new(&stage_script)
+            .env("HOME", &fake_home)
+            .arg("--release-bin")
+            .arg(&staged)
+            .arg("--out")
+            .arg(target)
+            .arg("--live-bin")
+            .arg(&live_sentinel)
+            .output()?;
+        assert!(
+            !collide.status.success(),
+            "stage-release.sh must fail closed when targeting {label} path ({})",
+            target.display()
+        );
+        assert_eq!(
+            std::fs::read(target)?,
+            expected_bytes,
+            "failed staging mutated {label} file"
+        );
+    }
+    // Receipt-collision negative control: staging MUST refuse when `<out>.sha256`
+    // would overwrite any protected live path!
+    let receipt_out = stage_dir.path().join("receipt-collide");
+    let protected_receipt = stage_dir.path().join("receipt-collide.sha256");
+    std::fs::write(&protected_receipt, b"protected-receipt-sentinel")?;
+    let receipt_collide = Command::new(&stage_script)
+        .env("HOME", &fake_home)
+        .arg("--release-bin")
+        .arg(&staged)
+        .arg("--out")
+        .arg(&receipt_out)
+        .arg("--live-bin")
+        .arg(&protected_receipt)
+        .output()?;
+    assert!(
+        !receipt_collide.status.success(),
+        "stage-release.sh must fail closed when .sha256 receipt collides with a protected path"
+    );
+    assert_eq!(
+        std::fs::read(&protected_receipt)?,
+        b"protected-receipt-sentinel",
+        "failed staging mutated protected receipt sentinel"
+    );
 
     assert!(staged.is_file(), "staged release artifact missing: {}", staged.display());
     assert!(
@@ -1246,6 +1328,11 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
     }
     std::fs::write(&tampered, &bytes)?;
     let tampered_sha = Command::new("shasum").args(["-a", "256"]).arg(&tampered).output()?;
+    assert!(
+        tampered_sha.status.success(),
+        "shasum failed on tampered copy: {}",
+        String::from_utf8_lossy(&tampered_sha.stderr)
+    );
     let tampered_hex = String::from_utf8(tampered_sha.stdout)?;
     assert_ne!(
         tampered_hex.split_whitespace().next().unwrap_or(""),
@@ -1261,14 +1348,28 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         "tampered binary unexpectedly passed codesign --verify"
     );
 
-    // Live execution smoke on the staged artifact itself (isolated env).
-    let help = Command::new(&staged).arg("--help").output()?;
+    // Live execution smoke on the staged artifact itself (strictly cleared env).
+    let iso_home = stage_dir.path().join("smoke-home");
+    std::fs::create_dir_all(&iso_home)?;
+    let help = Command::new(&staged)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &iso_home)
+        .env("CURATOR_HOST_HOME", &iso_home)
+        .arg("--help")
+        .output()?;
     assert!(
         help.status.success(),
         "staged release binary --help failed: {}",
         String::from_utf8_lossy(&help.stderr)
     );
-    let version = Command::new(&staged).arg("--version").output()?;
+    let version = Command::new(&staged)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &iso_home)
+        .env("CURATOR_HOST_HOME", &iso_home)
+        .arg("--version")
+        .output()?;
     assert!(
         version.status.success()
             && String::from_utf8_lossy(&version.stdout).starts_with("curator-host "),
@@ -1403,5 +1504,774 @@ fn separate_daemon_process_orderly_stop_flushes_wait_stream_shutdown()
         !stderr.contains("stream_disconnected"),
         "orderly daemon stop misclassified as disconnect: {stderr}"
     );
+    Ok(())
+}
+
+// Gate-2 Regression 1 (Rows 5, 6, 15): with an active legacy home
+// (`~/.haligward/sanctuary/sessions/lead`) and no `~/.curator/host`,
+// `rules add` writes into the active legacy home without creating `~/.curator/host`
+// AND preserves existing `unstuck.toml` format when `--home` is passed.
+#[test]
+fn gate2_rules_add_against_active_legacy_home_avoids_split_brain()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::Builder::new()
+        .prefix("gate2-rules-")
+        .tempdir_in("/tmp")?;
+    let fake_home = tmp.path();
+    let legacy = fake_home.join(".haligward/sanctuary");
+    std::fs::create_dir_all(legacy.join("sessions/lead"))?;
+    let canonical = fake_home.join(".curator/host");
+
+    let bin = env!("CARGO_BIN_EXE_curator-host");
+    let add = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fake_home)
+        .args([
+            "rules",
+            "add",
+            "--id",
+            "legacy-rule-1",
+            "--match",
+            "need-help",
+            "--action",
+            "notify_supervisor",
+        ])
+        .output()?;
+    assert!(
+        add.status.success(),
+        "rules add failed: stderr={}",
+        String::from_utf8_lossy(&add.stderr)
+    );
+    assert!(
+        !canonical.exists(),
+        "rules add must NOT create empty ~/.curator/host while legacy home is active"
+    );
+    let legacy_toml = legacy.join("unstuck.toml");
+    assert!(
+        legacy_toml.is_file(),
+        "expected rules add to write {}",
+        legacy_toml.display()
+    );
+
+    // Second write with explicit `--home` must update existing `unstuck.toml`,
+    // NOT create a competing `unstuck.json`.
+    let add2 = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fake_home)
+        .args([
+            "rules",
+            "add",
+            "--home",
+            &legacy.to_string_lossy(),
+            "--id",
+            "legacy-rule-2",
+            "--match",
+            "need-help-2",
+            "--action",
+            "notify_supervisor",
+        ])
+        .output()?;
+    assert!(
+        add2.status.success(),
+        "second rules add failed: stderr={}",
+        String::from_utf8_lossy(&add2.stderr)
+    );
+    assert!(
+        !legacy.join("unstuck.json").exists(),
+        "rules add --home created unstuck.json despite existing unstuck.toml"
+    );
+    let body = std::fs::read_to_string(&legacy_toml)?;
+    assert!(
+        body.contains("legacy-rule-1") && body.contains("legacy-rule-2"),
+        "expected both rules in unstuck.toml: {body}"
+    );
+
+    // Row 7 regression: when a custom home has no local unstuck config yet and
+    // an active fallback config holds `[input_guard]`, the first `rules add` in
+    // the custom home preserves the fallback `input_guard` rules!
+    let fallback_with_guard = format!(
+        "{body}\n[input_guard]\nenabled = true\n\n[[input_guard.rules]]\nid = \"guard-keep\"\nharness = \"*\"\nmatch = \"danger\"\naction = \"block\"\n"
+    );
+    std::fs::write(&legacy_toml, fallback_with_guard)?;
+    let custom_home = tmp.path().join("custom-home");
+    let add_custom = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fake_home)
+        .args([
+            "rules",
+            "add",
+            "--home",
+            &custom_home.to_string_lossy(),
+            "--id",
+            "custom-rule-1",
+            "--match",
+            "custom-pat",
+            "--action",
+            "notify_supervisor",
+        ])
+        .output()?;
+    assert!(
+        add_custom.status.success(),
+        "custom rules add failed: stderr={}",
+        String::from_utf8_lossy(&add_custom.stderr)
+    );
+    let custom_body = std::fs::read_to_string(custom_home.join("unstuck.toml"))?;
+    assert!(
+        custom_body.contains("custom-rule-1") && custom_body.contains("guard-keep"),
+        "first local rules add dropped inherited fallback input_guard: {custom_body}"
+    );
+    Ok(())
+}
+
+// Gate-2 Regression 2 (Row 7): CLI and daemon agree on `CURATOR_HOST_SELF_TOKEN`
+// for locked sessions with `agent_self_goals`, and reject mismatched tokens.
+#[test]
+fn gate2_curator_host_self_token_matches_on_locked_session()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::Builder::new()
+        .prefix("gate2-selftok-")
+        .tempdir_in("/tmp")?;
+    let home = tmp.path().join("home");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
+    let seat = "locked-self";
+
+    let start = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_SELF_TOKEN", "secret-token-42")
+        .args([
+            "start",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--access",
+            "locked",
+            "--workspace",
+            &tmp.path().to_string_lossy(),
+            "--cmd",
+            "/bin/sleep 30",
+            "--auto-supervisor-hook=false",
+            "--detach",
+        ])
+        .output()?;
+    assert!(
+        start.status.success(),
+        "locked start failed: stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    // Verify Row 16 too: fresh detached startup created `home` at 0700 (not 0755).
+    use std::os::unix::fs::PermissionsExt;
+    let home_mode = std::fs::metadata(&home)?.permissions().mode() & 0o7777;
+    assert_eq!(
+        home_mode, 0o700,
+        "fresh detached home mode must be 0700, got {:o}",
+        home_mode
+    );
+
+    // Matching CURATOR_HOST_SELF_TOKEN succeeds on locked session.
+    let ok_goal = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_SELF_TOKEN", "secret-token-42")
+        .args([
+            "goal",
+            "set",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+            "--objective",
+            "self-authorized",
+        ])
+        .output()?;
+    assert!(
+        ok_goal.status.success(),
+        "goal set with matching CURATOR_HOST_SELF_TOKEN failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_goal.stdout),
+        String::from_utf8_lossy(&ok_goal.stderr)
+    );
+
+    // Negative control: wrong CURATOR_HOST_SELF_TOKEN fails closed with access_locked.
+    let bad_goal = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_SELF_TOKEN", "wrong-token")
+        .args([
+            "goal",
+            "set",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+            "--objective",
+            "should-fail",
+        ])
+        .output()?;
+    assert!(
+        !bad_goal.status.success(),
+        "goal set with wrong token unexpectedly succeeded"
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_goal.stdout),
+        String::from_utf8_lossy(&bad_goal.stderr)
+    );
+    assert!(
+        combined.contains("access_locked"),
+        "expected access_locked refusal, got: {combined}"
+    );
+
+    let _ = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "stop",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+        ])
+        .output();
+    Ok(())
+}
+
+// Gate-2 Regression 3 (Rows 9, 10, 17): native PTY child receives updated
+// `CURATOR_HOST_EXECUTION` & `CURATOR_HOST_HOME` (overriding stale parent env)
+// and has `CURATOR_HOST_DETACHED` scrubbed.
+#[test]
+fn gate2_native_pty_propagates_canonical_execution_home_and_scrubs_detached()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+    let tmp = tempfile::Builder::new()
+        .prefix("gate2-ptyenv-")
+        .tempdir_in("/tmp")?;
+    let home = tmp.path().join("real-home");
+    let out_file = tmp.path().join("child-env.txt");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
+    let seat = "child-worker";
+
+    let cmd = format!(
+        "/bin/sh -c 'printf \"EXEC=%s\\nHOME=%s\\nDET=%s\\n\" \"$CURATOR_HOST_EXECUTION\" \"$CURATOR_HOST_HOME\" \"${{CURATOR_HOST_DETACHED:-}}\" > {}; sleep 10'",
+        out_file.display()
+    );
+    let start = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_EXECUTION", "stale-parent-lead")
+        .env("CURATOR_HOST_HOME", "/tmp/stale-wrong-home")
+        .env("CURATOR_HOST_DETACHED", "1")
+        .args([
+            "start",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--workspace",
+            &tmp.path().to_string_lossy(),
+            "--cmd",
+            &cmd,
+            "--auto-supervisor-hook=false",
+            "--detach",
+        ])
+        .output()?;
+    assert!(
+        start.status.success(),
+        "start failed: stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let body = loop {
+        if let Ok(text) = std::fs::read_to_string(&out_file)
+            && text.contains("DET=")
+        {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child did not write env file within 5s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "stop",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+        ])
+        .output();
+
+    assert!(
+        body.contains(&format!("EXEC={seat}\n")),
+        "child inherited stale CURATOR_HOST_EXECUTION: {body}"
+    );
+    assert!(
+        body.contains(&format!("HOME={}\n", home.display())),
+        "child inherited stale CURATOR_HOST_HOME: {body}"
+    );
+    assert!(
+        body.contains("DET=\n"),
+        "child inherited CURATOR_HOST_DETACHED: {body}"
+    );
+    Ok(())
+}
+
+// Gate-2 Regression 4 (Rows 12, 13): explicit `--execution` mismatch against a
+// socket serving a different execution fails closed with `execution_mismatch`,
+// and `probe_host_socket_candidates` skips stale sockets to reach a live peer.
+#[test]
+fn gate2_execution_mismatch_fails_closed_and_stale_socket_falls_through()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::net::UnixListener;
+    use std::time::Duration;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("gate2-sock-")
+        .tempdir_in("/tmp")?;
+    let home = tmp.path().join("home");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
+    let real_seat = "real-seat";
+
+    let start = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "start",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            real_seat,
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--workspace",
+            &tmp.path().to_string_lossy(),
+            "--cmd",
+            "/bin/sleep 30",
+            "--auto-supervisor-hook=false",
+            "--detach",
+        ])
+        .output()?;
+    assert!(
+        start.status.success(),
+        "start failed: stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+    let real_sock = home.join("sessions").join(real_seat).join("host.sock");
+
+    // Negative control (Row 13): targeting `real_sock` while requesting `wrong-seat`
+    // MUST fail closed with `execution_mismatch` rather than mutating `real-seat`.
+    let mismatch = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "send",
+            "--socket",
+            &real_sock.to_string_lossy(),
+            "--execution",
+            "wrong-seat",
+            "--prompt",
+            "must-not-deliver",
+        ])
+        .output()?;
+    assert!(
+        !mismatch.status.success(),
+        "send with mismatched execution unexpectedly succeeded"
+    );
+    let err_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&mismatch.stdout),
+        String::from_utf8_lossy(&mismatch.stderr)
+    );
+    assert!(
+        err_text.contains("execution_mismatch"),
+        "expected execution_mismatch, got: {err_text}"
+    );
+
+    // Row 17: explicit read-only `status --socket <real_sock> --execution wrong-seat`
+    // MUST also fail closed with `execution_mismatch`.
+    let status_mismatch = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "status",
+            "--socket",
+            &real_sock.to_string_lossy(),
+            "--execution",
+            "wrong-seat",
+        ])
+        .output()?;
+    assert!(
+        !status_mismatch.status.success(),
+        "status with mismatched explicit --execution unexpectedly succeeded"
+    );
+    let st_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&status_mismatch.stdout),
+        String::from_utf8_lossy(&status_mismatch.stderr)
+    );
+    assert!(
+        st_err.contains("execution_mismatch"),
+        "expected execution_mismatch on status, got: {st_err}"
+    );
+
+    // Row 12: create a confirmed-stale socket file (bound then dropped) ahead of
+    // `real_sock` and verify `probe_host_socket_candidates` skips the stale socket
+    // and connects cleanly to `real_sock`, while refusing mismatched execution.
+    let stale_sock = tmp.path().join("stale.sock");
+    {
+        let _listener = UnixListener::bind(&stale_sock)?;
+    }
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let (picked, resp) = rt.block_on(sanctuary_transport::probe_host_socket_candidates(
+        &[stale_sock.clone(), real_sock.clone()],
+        real_seat,
+        Duration::from_secs(2),
+    ))?;
+    assert_eq!(picked, real_sock);
+    assert_eq!(resp.state.execution, real_seat);
+    let wrong = rt.block_on(sanctuary_transport::probe_host_socket_candidates(
+        &[stale_sock, real_sock],
+        "wrong-seat",
+        Duration::from_secs(2),
+    ));
+    assert!(
+        wrong.as_ref().is_err_and(|e| e.code() == "execution_mismatch"),
+        "expected execution_mismatch from probe_host_socket_candidates, got: {wrong:?}"
+    );
+
+    let _ = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "stop",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            real_seat,
+        ])
+        .output();
+    Ok(())
+}
+
+// Gate-2 Regression 5 (Row 11): `up --restart --fresh` with an unusable explicit
+// `CURATOR_BIN` fails closed BEFORE stopping the healthy live seat or wiping `runtime.json`.
+#[test]
+fn gate2_up_restart_bad_curator_bin_preserves_live_seat_and_runtime()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::Builder::new()
+        .prefix("gate2-up-preflight-")
+        .tempdir_in("/tmp")?;
+    let home = tmp.path().join("home");
+    let seat = "healthy-seat";
+    let seat_dir = home.join("sessions").join(seat);
+    std::fs::create_dir_all(&seat_dir)?;
+    std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(home.join("sessions"), std::fs::Permissions::from_mode(0o700))?;
+    std::fs::set_permissions(&seat_dir, std::fs::Permissions::from_mode(0o700))?;
+
+    let launch_json = serde_json::json!({
+        "version": "launch-spec/v1",
+        "seat": seat,
+        "harness": "antigravity",
+        "mode": "interactive",
+        "backend": "native",
+        "cwd": tmp.path().to_string_lossy(),
+        "resume": "continue",
+        "model": "default",
+        "effort": "high"
+    });
+    let launch_path = seat_dir.join("launch.json");
+    std::fs::write(&launch_path, serde_json::to_vec_pretty(&launch_json)?)?;
+    std::fs::set_permissions(&launch_path, std::fs::Permissions::from_mode(0o600))?;
+
+    let runtime_path = seat_dir.join("runtime.json");
+    std::fs::write(
+        &runtime_path,
+        br#"{"version":"seat-runtime/v1","seat":"healthy-seat","last_conversation_id":"conv-keep-me"}"#,
+    )?;
+    std::fs::set_permissions(&runtime_path, std::fs::Permissions::from_mode(0o600))?;
+
+    let bin = env!("CARGO_BIN_EXE_curator-host");
+    let start = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "start",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--workspace",
+            &tmp.path().to_string_lossy(),
+            "--cmd",
+            "/bin/sleep 30",
+            "--auto-supervisor-hook=false",
+            "--detach",
+        ])
+        .output()?;
+    assert!(
+        start.status.success(),
+        "initial start failed: stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    // Attempt `up --restart --fresh` with a nonexistent CURATOR_BIN: MUST fail
+    // closed with `invalid_haligward_bin`, leaving the live seat running and
+    // `runtime.json` untouched!
+    let up = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_BIN", "/tmp/nonexistent-curator-bin-gate2")
+        .args([
+            "up",
+            "--home",
+            &home.to_string_lossy(),
+            "--restart",
+            "--fresh",
+            "--json",
+            seat,
+        ])
+        .output()?;
+    assert!(
+        !up.status.success(),
+        "up --restart with nonexistent CURATOR_BIN unexpectedly succeeded"
+    );
+    let up_text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&up.stdout),
+        String::from_utf8_lossy(&up.stderr)
+    );
+    assert!(
+        up_text.contains("invalid_haligward_bin"),
+        "expected invalid_haligward_bin refusal, got: {up_text}"
+    );
+
+    // Live seat MUST still be alive and responding to `status`!
+    let st = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "status",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+        ])
+        .output()?;
+    assert!(
+        st.status.success(),
+        "healthy live seat was stopped despite invalid CURATOR_BIN: stderr={}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    let runtime_after = std::fs::read_to_string(&runtime_path)?;
+    assert!(
+        runtime_after.contains("conv-keep-me"),
+        "runtime.json was cleared despite invalid CURATOR_BIN: {runtime_after}"
+    );
+
+    // Row 10 regression: relative `CURATOR_BIN=./curator` exists in caller's cwd
+    // (`caller_dir`) but NOT inside `launch.json.cwd` (`tmp.path()`). Preflight
+    // MUST check under `launch.json.cwd` and fail closed WITHOUT stopping the live seat!
+    let caller_dir = tmp.path().join("caller-cwd");
+    std::fs::create_dir_all(&caller_dir)?;
+    let caller_bin = caller_dir.join("curator");
+    std::fs::write(&caller_bin, "#!/bin/sh\nexit 0\n")?;
+    std::fs::set_permissions(&caller_bin, std::fs::Permissions::from_mode(0o700))?;
+    let rel_up = Command::new(bin)
+        .current_dir(&caller_dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_BIN", "./curator")
+        .args([
+            "up",
+            "--home",
+            &home.to_string_lossy(),
+            "--restart",
+            "--fresh",
+            "--json",
+            seat,
+        ])
+        .output()?;
+    assert!(
+        !rel_up.status.success(),
+        "relative CURATOR_BIN missing from launch.json.cwd unexpectedly passed preflight"
+    );
+    let rel_st = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "status",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+        ])
+        .output()?;
+    assert!(
+        rel_st.status.success(),
+        "live seat was stopped despite relative CURATOR_BIN missing in launch cwd"
+    );
+
+    let _ = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "stop",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+        ])
+        .output();
+    Ok(())
+}
+
+// Gate-2 Round-2 Regression (Rows 5 & 6): refusing a duplicate detached start
+// in `~/.curator/host` while `~/.haligward/sanctuary` holds a live host for the
+// same execution MUST fail closed BEFORE creating `sessions/<exec>/host.log`,
+// keeping the active legacy root authoritative.
+#[test]
+fn gate2_refused_detached_cross_root_start_does_not_pollute_canonical_home()
+-> Result<(), Box<dyn std::error::Error>> {
+    let tmp = tempfile::Builder::new()
+        .prefix("gate2-xroot-")
+        .tempdir_in("/tmp")?;
+    let fake_home = tmp.path();
+    let legacy = fake_home.join(".haligward/sanctuary");
+    let canonical = fake_home.join(".curator/host");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
+    let seat = "dup-seat";
+
+    let start_legacy = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fake_home)
+        .args([
+            "start",
+            "--home",
+            &legacy.to_string_lossy(),
+            "--execution",
+            seat,
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--workspace",
+            &fake_home.to_string_lossy(),
+            "--cmd",
+            "/bin/sleep 30",
+            "--auto-supervisor-hook=false",
+            "--detach",
+        ])
+        .output()?;
+    assert!(
+        start_legacy.status.success(),
+        "legacy start failed: stderr={}",
+        String::from_utf8_lossy(&start_legacy.stderr)
+    );
+
+    let start_dup = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fake_home)
+        .args([
+            "start",
+            "--home",
+            &canonical.to_string_lossy(),
+            "--execution",
+            seat,
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--workspace",
+            &fake_home.to_string_lossy(),
+            "--cmd",
+            "/bin/sleep 30",
+            "--auto-supervisor-hook=false",
+            "--detach",
+        ])
+        .output()?;
+    assert!(
+        !start_dup.status.success(),
+        "duplicate cross-root start unexpectedly succeeded"
+    );
+    let dup_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&start_dup.stdout),
+        String::from_utf8_lossy(&start_dup.stderr)
+    );
+    assert!(
+        dup_err.contains("host_already_active"),
+        "expected host_already_active refusal, got: {dup_err}"
+    );
+    assert!(
+        !canonical.join("sessions").join(seat).join("host.log").exists(),
+        "refused cross-root detached start created host.log under canonical home"
+    );
+    assert_eq!(
+        sanctuary_store::default_home_dir_with(
+            |k| (k == "HOME").then(|| fake_home.as_os_str().to_owned()),
+            fake_home,
+        ),
+        legacy,
+        "legacy home must stay authoritative after refused canonical duplicate start"
+    );
+
+    let _ = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", fake_home)
+        .args([
+            "stop",
+            "--home",
+            &legacy.to_string_lossy(),
+            "--execution",
+            seat,
+        ])
+        .output();
     Ok(())
 }

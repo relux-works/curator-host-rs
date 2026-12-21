@@ -14,7 +14,7 @@
 
 ### 0423 — Rust CLI and conformance harness verification
 - MILESTONE: `crates/sanctuary-cli/` implements the requested command/flag surface, native terminal filters, and pinned transport/store integration; `crates/sanctuary-conformance/` implements vector execution, isolated bidirectional process fixtures, and Go/Rust benchmark reporting.
-- VALIDATION: `rust-test --remote work-mac lint`, `test`, and `security` each exited 0. Executable conformance: CORE-V01..V18 and SHELL-V01..V02 passed; eight process vectors explicitly skipped with backend tags.
+- VALIDATION: `rust-test --remote <build-host> lint`, `test`, and `security` each exited 0. Executable conformance: CORE-V01..V18 and SHELL-V01..V02 passed; eight process vectors explicitly skipped with backend tags.
 - LIMIT: Transport remains stubbed in this worktree. Live SHELL-V03..V10 and benchmark measurements require the merged binaries and were not run.
 - SCOPE: CLI/conformance, lockfile reconciliation, and `.cargo/config.toml` forcing test TMPDIR to `/tmp`; protected Rust crates, Go, Lean, and live operator sessions unchanged.
 

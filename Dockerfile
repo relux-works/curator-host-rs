@@ -1,10 +1,11 @@
 # syntax=docker/dockerfile:1
-FROM rust:1.86-bookworm AS builder
+FROM rust:1.88-bookworm AS builder
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo build --locked --release --bin curator-host && \
+RUN mkdir -p /out && \
+    cargo build --locked --release --bin curator-host && \
     cp target/release/curator-host /out/curator-host
 
 FROM debian:bookworm-slim
@@ -30,6 +31,10 @@ ENV CURATOR_HOST_HOME=/var/lib/curator-host
 ENV CURATOR_HOST_UNSTUCK_CONFIG=/var/lib/curator-host/unstuck.toml
 
 VOLUME ["/var/lib/curator-host", "/workspaces"]
-EXPOSE 9443
 
+# Default entrypoint runs the local supervisor daemon (`serve` without
+# `--execution`). Bind-mounted `/var/lib/curator-host` MUST be owned by the
+# container `curator` UID with mode `0700`. For a per-execution mutual-TLS
+# listener, pass `--execution <id> --adapter json-fixture --access remote --listen 0.0.0.0:9443`
+# with TLS keys in `/var/lib/curator-host`.
 ENTRYPOINT ["curator-host", "serve"]

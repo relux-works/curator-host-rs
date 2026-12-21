@@ -468,16 +468,44 @@ fn paths_home_precedence_and_shared_socket_fallback() -> TestResult {
         default_home_dir_with(environment, home),
         home.join(".archon/sanctuary")
     );
-    fs::create_dir_all(home.join(".haligward/sanctuary"))?;
+    fs::create_dir_all(home.join(".haligward/sanctuary/sessions/live-seat"))?;
+    put(
+        &home.join(".haligward/sanctuary/sessions/live-seat/state.json"),
+        b"{}",
+        0o600,
+    )?;
     assert_eq!(
         default_home_dir_with(environment, home),
         home.join(".haligward/sanctuary")
     );
-    fs::create_dir_all(home.join(".curator/host"))?;
+    // An empty canonical `~/.curator/host` (or one holding only an unstuck file
+    // or failed-startup `sessions/live-seat/host.log`) MUST NOT shadow an active
+    // legacy home with meaningful session state!
+    fs::create_dir_all(home.join(".curator/host/sessions/live-seat"))?;
+    put(&home.join(".curator/host/unstuck.toml"), b"", 0o600)?;
+    put(
+        &home.join(".curator/host/sessions/live-seat/host.log"),
+        b"failed\n",
+        0o600,
+    )?;
+    assert_eq!(
+        default_home_dir_with(environment, home),
+        home.join(".haligward/sanctuary")
+    );
+    // Once canonical `~/.curator/host` holds meaningful migrated state, it wins.
+    fs::create_dir_all(home.join(".curator/host/sessions/migrated-seat"))?;
+    put(
+        &home.join(".curator/host/sessions/migrated-seat/state.json"),
+        b"{}",
+        0o600,
+    )?;
     assert_eq!(
         default_home_dir_with(environment, home),
         home.join(".curator/host")
     );
+    let alternates = alternate_default_home_roots_with(&home.join(".curator/host"), Some(home.as_os_str()));
+    assert!(alternates.contains(&home.join(".haligward/sanctuary")));
+    assert!(alternates.contains(&home.join(".archon/sanctuary")));
     for (first, rest) in [
         ("CURATOR_HOST_HOME", "HALIGWARD_SANCTUARY_HOME"),
         ("HALIGWARD_SANCTUARY_HOME", "ARCHON_SANCTUARY_HOME"),
@@ -605,16 +633,44 @@ fn curator_session_host_fallback_yields_to_legacy_homes() -> TestResult {
         default_home_dir_with(environment, home),
         home.join(".archon/sanctuary")
     );
-    fs::create_dir_all(home.join(".haligward/sanctuary"))?;
+    fs::create_dir_all(home.join(".haligward/sanctuary/sessions/live-seat"))?;
+    put(
+        &home.join(".haligward/sanctuary/sessions/live-seat/state.json"),
+        b"{}",
+        0o600,
+    )?;
     assert_eq!(
         default_home_dir_with(environment, home),
         home.join(".haligward/sanctuary")
     );
-    fs::create_dir_all(home.join(".curator/host"))?;
+    // An empty canonical `~/.curator/host` (or one holding only an unstuck file
+    // or failed-startup `sessions/live-seat/host.log`) MUST NOT shadow an active
+    // legacy home with meaningful session state!
+    fs::create_dir_all(home.join(".curator/host/sessions/live-seat"))?;
+    put(&home.join(".curator/host/unstuck.toml"), b"", 0o600)?;
+    put(
+        &home.join(".curator/host/sessions/live-seat/host.log"),
+        b"failed\n",
+        0o600,
+    )?;
+    assert_eq!(
+        default_home_dir_with(environment, home),
+        home.join(".haligward/sanctuary")
+    );
+    // Once canonical `~/.curator/host` holds meaningful migrated state, it wins.
+    fs::create_dir_all(home.join(".curator/host/sessions/migrated-seat"))?;
+    put(
+        &home.join(".curator/host/sessions/migrated-seat/state.json"),
+        b"{}",
+        0o600,
+    )?;
     assert_eq!(
         default_home_dir_with(environment, home),
         home.join(".curator/host")
     );
+    let alternates = alternate_default_home_roots_with(&home.join(".curator/host"), Some(home.as_os_str()));
+    assert!(alternates.contains(&home.join(".haligward/sanctuary")));
+    assert!(alternates.contains(&home.join(".archon/sanctuary")));
     // An explicit CURATOR_HOST_HOME override still beats every existing directory.
     let explicit = |key: &str| match key {
         "HOME" => Some(home.as_os_str().to_owned()),
@@ -622,6 +678,30 @@ fn curator_session_host_fallback_yields_to_legacy_homes() -> TestResult {
         _ => None,
     };
     assert_eq!(default_home_dir_with(explicit, home), home.join("explicit"));
+    // Ordered shared socket candidates list local, canonical shared, then legacy shared.
+    let shared_a = home.join("shared-a");
+    let shared_b = home.join("shared-b");
+    let cands = candidate_host_sockets_in(Some(home), "lead", &[&shared_a, &shared_b])?;
+    assert_eq!(
+        cands,
+        vec![
+            home.join("sessions/lead/host.sock"),
+            shared_a.join("lead/host.sock"),
+            shared_b.join("lead/host.sock"),
+        ]
+    );
+    // Symlinked cutover bridge (`~/.haligward/sanctuary -> ~/.curator/host`)
+    // resolves cleanly with zero conflicting alternate roots.
+    let bridge = tempfile::tempdir()?;
+    let b_canon = bridge.path().join(".curator/host");
+    fs::create_dir_all(b_canon.join("sessions/bridged"))?;
+    put(&b_canon.join("sessions/bridged/state.json"), b"{}", 0o600)?;
+    fs::create_dir_all(bridge.path().join(".haligward"))?;
+    std::os::unix::fs::symlink(&b_canon, bridge.path().join(".haligward/sanctuary"))?;
+    assert!(
+        alternate_default_home_roots_with(&b_canon, Some(bridge.path().as_os_str())).is_empty(),
+        "symlinked legacy->canonical cutover must not be flagged as a conflicting root"
+    );
     Ok(())
 }
 

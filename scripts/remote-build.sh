@@ -95,23 +95,45 @@ else
   rsync -az --from0 --files-from="$FILE_LIST" "$ROOT/" "$REMOTE:$REMOTE_STAGE/"
 fi
 
-# Serialize access to the shared remote Cargo target directory with an exclusive
-# kernel flock held through copying the produced binary into our invocation-private
-# `$REMOTE_ARTIFACT`, so concurrent builds of different commits can never swap artifacts.
-ssh "$REMOTE" "export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin\" CARGO_TARGET_DIR=\"\$HOME/.cache/rust-test/target/$REPO\"; python3 - \"\$CARGO_TARGET_DIR\" '$REMOTE_STAGE' '$REMOTE_ARTIFACT' <<'PY'
-import fcntl, os, shutil, subprocess, sys
+# Build strictly inside an invocation-private target directory under `$REMOTE_PARENT`
+# (0700) so no concurrent Cargo writer on the build host can ever replace or race
+# the produced binary between build and artifact capture.
+REMOTE_TARGET="$REMOTE_PARENT/target"
+ssh "$REMOTE" "export PATH=\"\$HOME/.cargo/bin:/opt/homebrew/opt/rustup/bin:\$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin\"; python3 - '$REMOTE_TARGET' '$REMOTE_STAGE' '$REMOTE_ARTIFACT' <<'PY'
+import json, os, shutil, subprocess, sys
 target_dir, stage_dir, out_artifact = sys.argv[1:4]
 os.makedirs(target_dir, mode=0o700, exist_ok=True)
-lock_path = target_dir + '.build.lock'
-with open(lock_path, 'w') as lf:
-    fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-    subprocess.run(
-        ['cargo', 'build', '--locked', '--release', '--bin', 'curator-host'],
-        cwd=stage_dir,
-        check=True,
-    )
-    built = os.path.join(target_dir, 'release', 'curator-host')
-    shutil.copy2(built, out_artifact)
+proc = subprocess.run(
+    [
+        'cargo', 'build', '--locked', '--release',
+        '--target-dir', target_dir,
+        '--package', 'sanctuary-cli', '--bin', 'curator-host',
+        '--message-format=json-render-diagnostics',
+    ],
+    cwd=stage_dir,
+    stdout=subprocess.PIPE,
+    text=True,
+    check=True,
+)
+built = None
+for line in proc.stdout.splitlines():
+    if not line.startswith('{'):
+        continue
+    try:
+        msg = json.loads(line)
+    except json.JSONDecodeError:
+        continue
+    if (
+        msg.get('reason') == 'compiler-artifact'
+        and msg.get('target', {}).get('name') == 'curator-host'
+        and 'bin' in msg.get('target', {}).get('kind', [])
+        and msg.get('executable')
+    ):
+        built = msg['executable']
+if not built or not os.path.isfile(built):
+    sys.stderr.write('ERROR: cargo did not report a built curator-host executable artifact\n')
+    sys.exit(1)
+shutil.copy2(built, out_artifact)
 PY"
 
 mkdir -p "$(dirname "$OUT_BIN")"

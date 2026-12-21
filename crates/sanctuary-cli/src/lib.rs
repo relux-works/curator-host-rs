@@ -68,15 +68,5 @@ pub fn first_env_with(keys: &[&str], lookup: impl Fn(&str) -> Option<String>) ->
         .find(|s| !s.is_empty())
         .unwrap_or_default()
 }
-pub const EXECUTION_ENV: &[&str] = &[
-    "CURATOR_HOST_EXECUTION",
-    "CURATOR_SESSION_EXECUTION",
-    "HALIGWARD_SESSION_EXECUTION",
-    "ARCHON_SESSION_EXECUTION",
-];
-pub const SELF_TOKEN_ENV: &[&str] = &[
-    "CURATOR_HOST_SELF_TOKEN",
-    "CURATOR_SESSION_SELF_TOKEN",
-    "HALIGWARD_SESSION_SELF_TOKEN",
-    "ARCHON_SESSION_SELF_TOKEN",
-];
+pub const EXECUTION_ENV: &[&str] = &sanctuary_store::EXECUTION_ENV_VARS;
+pub const SELF_TOKEN_ENV: &[&str] = &sanctuary_store::SELF_TOKEN_ENV_VARS;

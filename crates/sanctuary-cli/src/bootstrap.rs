@@ -43,25 +43,15 @@ pub fn bootstrap(args: &[String]) -> Result<()> {
     }
     let f = host::flags(&args[1..])?;
     let scrub = f.boolean("__detached-child", false)
-        && [
-            "CURATOR_HOST_DETACHED",
-            "HALIGWARD_SANCTUARY_DETACHED",
-            "ARCHON_SANCTUARY_DETACHED",
-            "CURATOR_SANCTUARY_DETACHED",
-        ]
-        .iter()
-        .any(|key| std::env::var_os(key).is_some());
+        && sanctuary_store::DETACHED_ENV_VARS
+            .iter()
+            .any(|key| std::env::var_os(key).is_some());
     if !scrub {
         return Ok(());
     }
     let mut command = Command::new(std::env::current_exe()?);
     command.args(args);
-    for key in [
-        "CURATOR_HOST_DETACHED",
-        "HALIGWARD_SANCTUARY_DETACHED",
-        "ARCHON_SANCTUARY_DETACHED",
-        "CURATOR_SANCTUARY_DETACHED",
-    ] {
+    for key in sanctuary_store::DETACHED_ENV_VARS {
         command.env_remove(key);
     }
     Err(command.exec().into())
@@ -128,7 +118,11 @@ fn resolve_provider(
             raw
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(("haligward-pantheon".into(), Vec::new(), Default::default()));
+            return Ok((
+                sanctuary_transport::DEFAULT_RUNTIME_PROVIDER.into(),
+                Vec::new(),
+                Default::default(),
+            ));
         }
         Err(e) => return Err(e.into()),
     };
@@ -140,7 +134,7 @@ fn resolve_provider(
     let executable = cfg["executable"]
         .as_str()
         .filter(|s| !s.is_empty())
-        .unwrap_or("haligward-pantheon")
+        .unwrap_or(sanctuary_transport::DEFAULT_RUNTIME_PROVIDER)
         .to_owned();
     let prefix = if cfg["args"].is_null() {
         Vec::new()

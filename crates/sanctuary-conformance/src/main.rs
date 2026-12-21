@@ -35,38 +35,80 @@ fn run() -> Result<bool> {
         }
     }
     if shell_selected {
-        for v in load_suite(
+        let vectors = load_suite(
             &dir,
             "CONF-007",
             "CONF-007-rust-shell-interop.json",
             11,
             "SHELL",
         )?
-        .vectors
-        {
-            if v.id == "SHELL-V01" || v.id == "SHELL-V02" {
-                let result = if v.id == "SHELL-V01" {
-                    shell::wire_parity()
-                } else {
-                    shell::store_durability()
-                };
-                report(&v.id, Backend::Live, result, &mut counts);
-            } else if executable(opts.rust.as_deref())
-                && (v.id != "SHELL-V10" || executable(opts.go.as_deref()))
-            {
-                let result = live::run_vector(&v.id, opts.rust.as_deref(), opts.go.as_deref());
-                report(&v.id, Backend::Live, result, &mut counts);
-            } else {
-                println!(
-                    "{}",
-                    vector_line(
-                        &v.id,
-                        Backend::Mock,
-                        "SKIP",
-                        "live binaries unavailable; no mock assertion executed"
-                    )
-                );
-                counts[1][2] += 1;
+        .vectors;
+        // `SHELL-V06` intentionally opens a non-CLOEXEC pipe FD in this process
+        // to test inherited-FD scrubbing; run it sequentially before spawning
+        // the remaining live vectors in parallel so sibling children can never
+        // inherit its write FD.
+        let mut v06_result: Option<Result<()>> = None;
+        if executable(opts.rust.as_deref()) && vectors.iter().any(|v| v.id == "SHELL-V06") {
+            v06_result = Some(live::run_vector(
+                "SHELL-V06",
+                opts.rust.as_deref(),
+                opts.go.as_deref(),
+            ));
+        }
+        let outcomes: Vec<(&str, Option<Result<()>>)> = std::thread::scope(|scope| {
+            let mut v06_slot = v06_result;
+            let handles: Vec<_> = vectors
+                .iter()
+                .map(|v| {
+                    let id = v.id.as_str();
+                    if id == "SHELL-V01" || id == "SHELL-V02" {
+                        let res = if id == "SHELL-V01" {
+                            shell::wire_parity()
+                        } else {
+                            shell::store_durability()
+                        };
+                        (id, None, Some(res))
+                    } else if id == "SHELL-V06" {
+                        (id, None, v06_slot.take())
+                    } else if executable(opts.rust.as_deref())
+                        && (id != "SHELL-V10" || executable(opts.go.as_deref()))
+                    {
+                        let rust = opts.rust.as_deref();
+                        let go = opts.go.as_deref();
+                        let h = scope.spawn(move || live::run_vector(id, rust, go));
+                        (id, Some(h), None)
+                    } else {
+                        (id, None, None)
+                    }
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|(id, handle, inline)| match (handle, inline) {
+                    (Some(h), _) => match h.join() {
+                        Ok(res) => (id, Some(res)),
+                        Err(_) => (id, Some(Err(anyhow::anyhow!("vector thread panicked")))),
+                    },
+                    (None, Some(res)) => (id, Some(res)),
+                    (None, None) => (id, None),
+                })
+                .collect()
+        });
+        for (id, outcome) in outcomes {
+            match outcome {
+                Some(result) => report(id, Backend::Live, result, &mut counts),
+                None => {
+                    println!(
+                        "{}",
+                        vector_line(
+                            id,
+                            Backend::Mock,
+                            "SKIP",
+                            "live binaries unavailable; no mock assertion executed"
+                        )
+                    );
+                    counts[1][2] += 1;
+                }
             }
         }
     }

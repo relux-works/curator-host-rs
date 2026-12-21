@@ -100,6 +100,54 @@ async fn status(client: &ControlClient) -> Result<Response> {
     }
     Ok(response)
 }
+fn requested_execution_for_check(f: &Flags) -> Option<String> {
+    if f.has("execution") {
+        let exec = execution(f);
+        return (!exec.is_empty()).then_some(exec);
+    }
+    if f.optional("socket").is_none() {
+        let exec = execution(f);
+        return (!exec.is_empty()).then_some(exec);
+    }
+    None
+}
+fn verify_requested_execution(f: &Flags, st: &State) -> Result<()> {
+    if let Some(expected) = requested_execution_for_check(f)
+        && st.execution != expected
+    {
+        return Err(CliError::runtime(format!(
+            "execution_mismatch: socket serves {:?}, expected {:?}",
+            st.execution, expected
+        )));
+    }
+    Ok(())
+}
+async fn resolve_client_and_status(
+    f: &Flags,
+    duration: Duration,
+) -> Result<(ControlClient, Option<Response>)> {
+    if f.optional("remote").is_some() || f.optional("socket").is_some() {
+        return Ok((client(f, duration)?, None));
+    }
+    let exec = execution(f);
+    if exec.is_empty() {
+        return Err(CliError::args(
+            "invalid_request: execution or socket required",
+        ));
+    }
+    let (sock, resp) =
+        transport::probe_host_socket(Some(&home(f)), &exec, f.has("home"), duration).await?;
+    Ok((ControlClient::unix(sock, duration), Some(resp)))
+}
+async fn resolved_status(f: &Flags, duration: Duration) -> Result<(ControlClient, Response)> {
+    let (client, cached) = resolve_client_and_status(f, duration).await?;
+    let resp = match cached {
+        Some(resp) => resp,
+        None => status(&client).await?,
+    };
+    verify_requested_execution(f, &resp.state)?;
+    Ok((client, resp))
+}
 fn subcommand(args: &[String]) -> Result<(&str, &[String])> {
     let (sub, rest) = args
         .split_first()
@@ -171,7 +219,7 @@ pub async fn run(args: &[String]) -> Result<u8> {
         }
         "inspect" => {
             let f = parse(args, REMOTE, "")?;
-            let response = status(&client(&f, timeout(&f, "5s", false)?)?).await?;
+            let (_, response) = resolved_status(&f, timeout(&f, "5s", false)?).await?;
             emit(&inspection(
                 &response,
                 &store::load_global_config(home(&f))?.features,
@@ -300,16 +348,6 @@ fn parse_feature_bool(raw: &str) -> Result<bool> {
         _ => parse_bool(raw),
     }
 }
-fn rules_config_in_home(home_dir: &std::path::Path, prefer_existing: bool) -> PathBuf {
-    let json = home_dir.join("unstuck.json");
-    let toml = home_dir.join("unstuck.toml");
-    if prefer_existing && !json.exists() && toml.exists() {
-        toml
-    } else {
-        json
-    }
-}
-
 fn rules(args: &[String]) -> Result<u8> {
     let (sub, args) = subcommand(args)?;
     let (extra, boolean) = match sub {
@@ -322,10 +360,12 @@ fn rules(args: &[String]) -> Result<u8> {
         _ => return Err(CliError::args("unknown_rules_subcommand")),
     };
     let f = parse(args, &format!("config home {extra}"), boolean)?;
-    let path = f
-        .optional("config")
-        .map(PathBuf::from)
-        .or_else(|| f.has("home").then(|| rules_config_in_home(&home(&f), sub != "add")));
+    let explicit_cfg = f.optional("config").map(PathBuf::from);
+    let path = transport::resolve_unstuck_config_for_home(
+        explicit_cfg.as_deref(),
+        &home(&f),
+        sub == "add",
+    );
     match sub {
         "list" => {
             let rules = transport::load_unstuck_rules(path.as_deref())?;
@@ -334,7 +374,11 @@ fn rules(args: &[String]) -> Result<u8> {
         }
         "add" => {
             let rule = rule_from_flags(&f)?;
-            transport::add_unstuck_rule(path.as_deref(), rule.clone())?;
+            transport::add_unstuck_rule_for_home(
+                explicit_cfg.as_deref(),
+                &home(&f),
+                rule.clone(),
+            )?;
             emit(&json!({"code":"ok","rule":rule_json(&rule)?}))?;
         }
         "test" => {
@@ -455,7 +499,7 @@ async fn guide(args: &[String]) -> Result<u8> {
     let state = if execution.is_empty() && f.optional("socket").is_none() {
         None
     } else {
-        Some(status(&client(&f, timeout)?).await?.state)
+        Some(resolved_status(&f, timeout).await?.1.state)
     };
     let execution = if execution.is_empty() {
         "default"
@@ -495,7 +539,7 @@ async fn doctor(args: &[String]) -> Result<u8> {
         println!("{}", to_go_json_pretty(&report)?);
     } else {
         println!(
-            "Sanctuary Doctor: {} (home={} sessions={} active={} errors={} warnings={})",
+            "Curator Host Doctor: {} (home={} sessions={} active={} errors={} warnings={})",
             if report.error_count > 0 {
                 "UNHEALTHY"
             } else if report.warn_count > 0 {
@@ -907,6 +951,7 @@ pub(crate) fn wait_output(result: WaitResult, format: &str) -> Result<(u8, Strin
 }
 const DEFAULT_WAIT_IO_TIMEOUT: Duration = Duration::from_secs(5);
 
+#[cfg(test)]
 pub(crate) fn wait_client_and_deadline(f: &Flags) -> Result<(ControlClient, Duration)> {
     let deadline = timeout(f, "0", true)?;
     let client = client(f, DEFAULT_WAIT_IO_TIMEOUT)?;
@@ -926,7 +971,7 @@ async fn drain(args: &[String]) -> Result<u8> {
     if !["json", "text"].contains(&format.as_str()) {
         return Err(CliError::args("invalid_wait_format"));
     }
-    let client = client(&f, timeout(&f, "5s", false)?)?;
+    let (client, _) = resolve_client_and_status(&f, timeout(&f, "5s", false)?).await?;
     match client.drain_begin(&execution(&f)).await? {
         Ok(offer) => {
             let (code, text) = wait_output(
@@ -965,7 +1010,8 @@ async fn wait(args: &[String]) -> Result<u8> {
     if !["json", "text"].contains(&format.as_str()) {
         return Err(CliError::args("invalid_wait_format"));
     }
-    let (client, deadline) = wait_client_and_deadline(&f)?;
+    let deadline = timeout(&f, "0", true)?;
+    let (client, _) = resolve_client_and_status(&f, DEFAULT_WAIT_IO_TIMEOUT).await?;
     if f.boolean("stream", false) || f.boolean("subscribe", false) {
         let mut stream = client.wait_stream(&execution(&f), deadline).await?;
         if format == "json" {
@@ -1273,9 +1319,13 @@ async fn rpc(command: &str, args: &[String]) -> Result<u8> {
     if timeout > Duration::from_secs(60) {
         return Err(CliError::args("invalid_timeout"));
     }
-    let client = client(&f, timeout)?;
+    let (client, cached_status) = resolve_client_and_status(&f, timeout).await?;
     if !matches!(req.op.as_str(), "status" | "observe") {
-        let st = status(&client).await?.state;
+        let st = match cached_status {
+            Some(resp) => resp.state,
+            None => status(&client).await?.state,
+        };
+        verify_requested_execution(&f, &st)?;
         req.execution = st.execution;
         req.epoch = st.epoch;
         if let Some(hook) = &mut req.hook
@@ -1305,6 +1355,9 @@ async fn rpc(command: &str, args: &[String]) -> Result<u8> {
         }
     }
     let response = client.request(&req).await?;
+    if response.code == "ok" && matches!(req.op.as_str(), "status" | "observe") {
+        verify_requested_execution(&f, &response.state)?;
+    }
     if matches!(req.op.as_str(), "goal.status" | "goal.advance") {
         emit(&compact_goal_response(&response, &req.execution))?;
     } else {
@@ -1384,8 +1437,8 @@ async fn freeze(command: &str, args: &[String]) -> Result<u8> {
                 .is_some_and(|s| s != "ok"),
         ));
     }
-    let client = client(&f, deadline)?;
-    let st = status(&client).await?.state;
+    let (client, st_resp) = resolved_status(&f, deadline).await?;
+    let st = st_resp.state;
     let response = client
         .request(&Request {
             op: command.into(),
@@ -1442,8 +1495,8 @@ async fn attach(args: &[String]) -> Result<u8> {
         .map(|v| enum_flag::<terminal::Osc7501Mode>(&v, "invalid_osc7501_mode"))
         .transpose()?
         .unwrap_or_default();
-    let client = client(&f, timeout(&f, "5s", false)?)?;
-    let s = status(&client).await?.state;
+    let (client, st_resp) = resolved_status(&f, timeout(&f, "5s", false)?).await?;
+    let s = st_resp.state;
     warn_startup_attachments(&s.execution, s.startup_attachments.as_ref());
     if s.access_mode == Some(WireAccessMode::Locked)
         || s.features.as_ref().is_some_and(|f| !f.external_attach)
@@ -1483,9 +1536,7 @@ async fn attach(args: &[String]) -> Result<u8> {
                 s.interactive_detach_key
             }
         });
-        let unstuck_cfg = f
-            .has("home")
-            .then(|| rules_config_in_home(&home(&f), true));
+        let unstuck_cfg = transport::resolve_unstuck_config_for_home(None, &home(&f), false);
         terminal::attach(&client, &s.execution, scroll, &key, osc_mode, unstuck_cfg.as_deref()).await?;
     }
     Ok(0)
@@ -1552,7 +1603,17 @@ async fn exec_loop_cmd(args: &[String]) -> Result<u8> {
     } else if f.has("home") {
         transport::resolve_exec_loop_socket(None, &home_dir, &exec)?
     } else {
-        store::resolve_existing_host_socket(Some(&home_dir), &exec)?
+        transport::probe_exec_loop_socket(Some(&home_dir), &exec, false, io_timeout)
+            .await
+            .map(|(sock, _)| sock)
+            .or_else(|e| {
+                if e.code() == "host_unavailable" {
+                    store::resolve_existing_host_socket(Some(&home_dir), &exec)
+                        .map_err(transport::TransportError::from)
+                } else {
+                    Err(e)
+                }
+            })?
     };
     store::validate_socket_path(&socket_path).map_err(|e| CliError::args(e.to_string()))?;
     let cfg = transport::ExecLoopConfig {

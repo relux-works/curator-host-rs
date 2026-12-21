@@ -41,8 +41,8 @@ curator-host rules list | add | test
 ## 3. Supervised Workers, WakeHooks & Reminders
 
 ```bash
-curator-host start --execution <id> --mode interactive --interactive-backend native --cmd "zsh" --workspace . --detach
-curator-host up [seat | --all] [--dry-run] [--fresh] [--restart]
+curator-host start --execution <id> --mode interactive --interactive-backend native --cmd "zsh" --workspace "$PWD" --detach
+curator-host up <seat> | --all | --tag <tag> [--dry-run] [--fresh] [--restart]
 curator-host goal set|status|advance|complete|clear
 curator-host hooks add|subscribe-supervisor|list|remove|clear
 curator-host reminders add --execution <id> --id <id> [--every 4h|--after 15m|--on quiescent] --prompt "<message>"
@@ -58,6 +58,6 @@ curator-host freeze|unfreeze --all [--except <id>] | --execution <id>
 ## 4. Native PTY UX & Compatibility
 
 - Attach prints `[curator-host] Attached to <id> (backend=native, detach=...)` and `[curator-host] Detached from <id> (session still running).` on detach; resize follows `SIGWINCH`.
-- Default home resolves in order: explicit `--home`, `CURATOR_HOST_HOME`, `HALIGWARD_SANCTUARY_HOME`, `ARCHON_SANCTUARY_HOME`, `CURATOR_SESSION_HOST_HOME`, then existing `~/.curator/host`, `~/.haligward/sanctuary`, `~/.archon/sanctuary`, `~/.curator/session-host`, defaulting to `~/.curator/host`.
-- Unstuck rules resolve: `--unstuck-config`, `CURATOR_HOST_UNSTUCK_CONFIG`, `CURATOR_UNSTUCK_CONFIG`, `HALIGWARD_UNSTUCK_CONFIG`, `ARCHON_UNSTUCK_CONFIG`, then first existing `unstuck.{json,toml}` under `~/.curator/host` or legacy homes.
-- Execution/self-token env precedence: `CURATOR_HOST_*` > `CURATOR_SESSION_*` > `HALIGWARD_SESSION_*` > `ARCHON_SESSION_*`.
+- Default home resolves in order: explicit `--home`, `CURATOR_HOST_HOME`, `HALIGWARD_SANCTUARY_HOME`, `ARCHON_SANCTUARY_HOME`, `CURATOR_SESSION_HOST_HOME`, then active persisted state under `~/.curator/host` or legacy homes (`~/.haligward/sanctuary`, `~/.archon/sanctuary`, `~/.curator/session-host`), defaulting to `~/.curator/host` on fresh installs.
+- Unstuck rules resolve: `--unstuck-config`, `CURATOR_HOST_UNSTUCK_CONFIG`, `CURATOR_UNSTUCK_CONFIG`, `HALIGWARD_UNSTUCK_CONFIG`, `ARCHON_UNSTUCK_CONFIG`, then existing `unstuck.{json,toml}` under the effective session home (default write target `<effective_home>/unstuck.toml`).
+- Execution/self-token env precedence: `CURATOR_HOST_*` > `HALIGWARD_SESSION_*` > `ARCHON_SESSION_*` > `CURATOR_SESSION_*`.

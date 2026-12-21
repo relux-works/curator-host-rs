@@ -89,28 +89,55 @@ fn go_durations_are_exact_and_bounded() -> Result<()> {
 }
 #[test]
 fn compat_precedence_ignores_empty_values() {
-    let values = [
+    // Canonical override wins when non-empty.
+    assert_eq!(
+        first_env_with(EXECUTION_ENV, |key| match key {
+            "CURATOR_HOST_EXECUTION" => Some(" canonical ".into()),
+            "HALIGWARD_SESSION_EXECUTION" => Some("legacy-hw".into()),
+            "ARCHON_SESSION_EXECUTION" => Some("legacy-archon".into()),
+            "CURATOR_SESSION_EXECUTION" => Some("legacy-curator".into()),
+            _ => None,
+        }),
+        "canonical"
+    );
+    // When canonical override is blank, pinned HS-RSHELL-008 legacy order
+    // (HALIGWARD > ARCHON > CURATOR_SESSION) is strictly preserved.
+    let legacy_values = [
         ("CURATOR_HOST_EXECUTION", "  "),
-        ("CURATOR_SESSION_EXECUTION", " current "),
-        ("HALIGWARD_SESSION_EXECUTION", "compat"),
-        ("ARCHON_SESSION_EXECUTION", "older"),
+        ("CURATOR_SESSION_EXECUTION", "legacy-curator"),
+        ("HALIGWARD_SESSION_EXECUTION", " legacy-hw "),
+        ("ARCHON_SESSION_EXECUTION", "legacy-archon"),
     ];
     let lookup = |key: &str| {
-        values
+        legacy_values
             .iter()
             .find(|(k, _)| *k == key)
             .map(|(_, v)| v.to_string())
     };
-    assert_eq!(first_env_with(EXECUTION_ENV, lookup), "current");
+    assert_eq!(first_env_with(EXECUTION_ENV, lookup), "legacy-hw");
     assert_eq!(
-        first_env_with(EXECUTION_ENV, |_| Some("top".into())),
-        "top"
+        first_env_with(EXECUTION_ENV, |key| match key {
+            "ARCHON_SESSION_EXECUTION" => Some("legacy-archon".into()),
+            "CURATOR_SESSION_EXECUTION" => Some("legacy-curator".into()),
+            _ => None,
+        }),
+        "legacy-archon"
     );
     assert_eq!(first_env_with(EXECUTION_ENV, |_| None), "");
     assert_eq!(
-        first_env_with(SELF_TOKEN_ENV, |key| key
-            .starts_with("HALIGWARD")
-            .then(|| "compat-token".into())),
+        first_env_with(SELF_TOKEN_ENV, |key| match key {
+            "CURATOR_HOST_SELF_TOKEN" => Some("canonical-tok".into()),
+            "HALIGWARD_SESSION_SELF_TOKEN" => Some("compat-tok".into()),
+            _ => None,
+        }),
+        "canonical-tok"
+    );
+    assert_eq!(
+        first_env_with(SELF_TOKEN_ENV, |key| match key {
+            "HALIGWARD_SESSION_SELF_TOKEN" => Some("compat-token".into()),
+            "CURATOR_SESSION_SELF_TOKEN" => Some("legacy-curator-token".into()),
+            _ => None,
+        }),
         "compat-token"
     );
 }

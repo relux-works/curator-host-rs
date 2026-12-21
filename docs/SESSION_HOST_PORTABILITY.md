@@ -23,10 +23,8 @@ Workspace members: `sanctuary-core`, `sanctuary-core-tests`, `sanctuary-wire`,
 - No crate depends on any `haligward*` crate. Every path dependency is another
   `sanctuary-*` workspace member; all other dependencies are third-party
   crates (`tokio`, `serde`, `nix`, `rustix`, `rustls`, ...).
-- The only `haligward` string in any `Cargo.toml` is the **name of the CLI
-  binary**: `crates/sanctuary-cli/Cargo.toml` declares
-  `[[bin]] name = "haligward-sanctuary"`. It is a file name, not a dependency.
-  See [Known limitations](#known-limitations) for how to expose a neutral name.
+- `crates/sanctuary-cli/Cargo.toml` declares the clean canonical CLI binary
+  `[[bin]] name = "curator-host"` (no `-rs` suffix).
 - The workspace forbids `unsafe` (`unsafe_code = "forbid"`) and denies
   `unwrap`, `expect` and `panic` through clippy lints.
 
@@ -62,15 +60,15 @@ are listed highest precedence first, as implemented.
 
 | Seam | Default | Override |
 |---|---|---|
-| Session home (`store::default_home_dir`) | `~/.haligward/sanctuary` (when nothing exists) | `--home`, then env, then directory probing; see section 2. |
-| Runtime provider executable (`DEFAULT_RUNTIME_PROVIDER` in `sanctuary-transport/src/ops.rs`) | `haligward-pantheon` | `--runtime-provider <path>` > `HALIGWARD_RUNTIME_PROVIDER` > `ARCHON_RUNTIME_PROVIDER` > `CURATOR_RUNTIME_PROVIDER` (`doctor --check-clis`). The `--native-release`/`--codex-policy` driver bridge in `bootstrap.rs` additionally reads `providers.runtime_provider.executable` from JSON config. |
-| Provider config file (`bootstrap.rs`, driver bridge only) | first existing of `~/.haligward/config.json`, `~/.archon/config.json`, `~/.curator/config.json` | env `HALIGWARD_CONFIG` / `ARCHON_CONFIG` / `CURATOR_CONFIG` (file), or `HALIGWARD_HOME` / `ARCHON_HOME` / `CURATOR_HOME` (directory holding `config.json`). A missing file selects the default executable name; `"enabled": false` disables the provider. |
-| Shared run directory (`DEFAULT_SHARED_RUN_DIR`) | `/opt/haligward/run` | Read-only fallback when resolving an existing `host.sock` absent from the local home. Passing `--socket` or `--home` bypasses it for CLI client RPCs. Note: execution-only WakeHooks (`--notify-execution` without `--notify-socket`) and `doctor` WakeHook checks also probe `/opt/haligward/run` as read-only fallback; isolated neutral deployments should pass explicit `--notify-socket`. The host never creates `/opt/haligward/run`. |
-| Self-token and execution env (`EXECUTION_ENV`, `SELF_TOKEN_ENV`) | `HALIGWARD_SESSION_*` | `ARCHON_SESSION_*` and `CURATOR_SESSION_*` are accepted; first non-blank wins in that order. `--execution` always beats the environment. |
-| Detach marker | `HALIGWARD_SANCTUARY_DETACHED` | `ARCHON_` and `CURATOR_` spellings are scrubbed from the daemon environment alongside it. |
-| Unstuck config | `~/.haligward/sanctuary/unstuck.toml` | `--unstuck-config`; env `HALIGWARD_UNSTUCK_CONFIG` / `ARCHON_UNSTUCK_CONFIG` / `CURATOR_UNSTUCK_CONFIG`; otherwise the first existing `unstuck.json` or `unstuck.toml` under `~/.haligward/sanctuary`, `~/.archon/sanctuary`, `~/.curator/session-host`, `~/.haligward`, `~/.archon`, or `~/.curator`. |
+| Session home (`store::default_home_dir`) | `~/.curator/host` (active legacy homes stay authoritative until migrated) | `--home`, then `CURATOR_HOST_HOME` > `HALIGWARD_SANCTUARY_HOME` > `ARCHON_SANCTUARY_HOME` > `CURATOR_SESSION_HOST_HOME`, then active persisted home probing; see section 2. |
+| Runtime provider executable (`DEFAULT_RUNTIME_PROVIDER` in `sanctuary-transport/src/ops.rs`) | `curator-runtime` | `--runtime-provider <path>` > `CURATOR_RUNTIME_PROVIDER` > `HALIGWARD_RUNTIME_PROVIDER` > `ARCHON_RUNTIME_PROVIDER` (`doctor --check-clis` and driver bridge). The `--native-release`/`--codex-policy` driver bridge in `bootstrap.rs` additionally reads `providers.runtime_provider.executable` from JSON config. |
+| Provider config file (`bootstrap.rs`, driver bridge only) | first existing of `~/.curator/config.json`, `~/.haligward/config.json`, `~/.archon/config.json` | env `CURATOR_CONFIG` / `HALIGWARD_CONFIG` / `ARCHON_CONFIG` (file), or `CURATOR_HOME` / `HALIGWARD_HOME` / `ARCHON_HOME` (directory holding `config.json`). A missing file selects `curator-runtime`; `"enabled": false` disables the provider. |
+| Shared run directory (`DEFAULT_SHARED_RUN_DIR`) | `/opt/curator/run` (ordered fallback `/opt/haligward/run`) | Read-only ordered authenticated fallback when resolving a live `host.sock` absent from the local home. Passing `--socket` or `--home` bypasses it for CLI client RPCs. Execution-only WakeHooks and `doctor` share the same ordered resolver; isolated neutral deployments should pass explicit `--notify-socket`. The host never creates `/opt/curator/run`. |
+| Self-token and execution env (`EXECUTION_ENV_VARS`, `SELF_TOKEN_ENV_VARS`) | `CURATOR_HOST_*` | `HALIGWARD_SESSION_*`, `ARCHON_SESSION_*`, and `CURATOR_SESSION_*` are accepted in pinned `HS-RSHELL-008` precedence beneath `CURATOR_HOST_*`. `--execution` always beats the environment. |
+| Detach marker (`DETACHED_ENV_VARS`) | `CURATOR_HOST_DETACHED` | `HALIGWARD_SANCTUARY_DETACHED`, `ARCHON_SANCTUARY_DETACHED`, and `CURATOR_SANCTUARY_DETACHED` are scrubbed across every spawn boundary alongside it. |
+| Unstuck config | `<effective_home>/unstuck.toml` | `--unstuck-config`; env `CURATOR_HOST_UNSTUCK_CONFIG` / `CURATOR_UNSTUCK_CONFIG` / `HALIGWARD_UNSTUCK_CONFIG` / `ARCHON_UNSTUCK_CONFIG`; otherwise existing `unstuck.{json,toml}` under the effective session home or brand fallbacks. |
 | Host re-exec binary for `up` | the current executable | env `HALIGWARD_SANCTUARY_BIN` (optional). |
-| `haligward` executable for `up` | `haligward` on `PATH`, then `$HOME/.local/bin/haligward` (when executable), then the bare name | `--haligward-bin <path>` > `HALIGWARD_BIN`. An explicit flag or a set variable that is empty, contains a control character or starts with `-` fails with `invalid_haligward_bin` (exit `2`). |
+| Launcher executable for `up` | `curator` (then `haligward`) on `PATH` or `$HOME/.local/bin` | `--curator-bin` / `--haligward-bin` > `CURATOR_BIN` > `HALIGWARD_BIN`. Invalid or non-executable overrides fail closed before stopping or resetting a live seat (`invalid_haligward_bin`). |
 
 Outbound environment given to native interactive children injects all three
 `HALIGWARD_SESSION_EXECUTION`, `ARCHON_SESSION_EXECUTION`, and
@@ -100,27 +98,27 @@ Highest precedence first:
 | # | Source | Kind |
 |---|---|---|
 | 1 | `--home <dir>` | flag (every command that takes `--home`) |
-| 2 | `HALIGWARD_SANCTUARY_HOME` | env |
-| 3 | `ARCHON_SANCTUARY_HOME` | env |
-| 4 | `CURATOR_SESSION_HOST_HOME` | env |
-| 5 | `~/.haligward/sanctuary` | directory, used if it exists |
-| 6 | `~/.archon/sanctuary` | directory, used if it exists |
-| 7 | `~/.curator/session-host` | directory, used if it exists |
-| 8 | `~/.haligward/sanctuary` | historical default when none of 5-7 exists |
+| 2 | `CURATOR_HOST_HOME` | env (canonical) |
+| 3 | `HALIGWARD_SANCTUARY_HOME` | env (compat) |
+| 4 | `ARCHON_SANCTUARY_HOME` | env (compat) |
+| 5 | `CURATOR_SESSION_HOST_HOME` | env (compat) |
+| 6 | `~/.curator/host` | directory, wins when holding meaningful persisted state (`sessions/<seat>/{state.json,launch.json,host.lock,host.sock}` or `config.json`/`policy.json`) |
+| 7 | `~/.haligward/sanctuary`, `~/.archon/sanctuary`, `~/.curator/session-host` | legacy directories; an active legacy home stays authoritative over an empty `~/.curator/host` until migrated |
+| 8 | `~/.curator/host` | canonical default on fresh installs |
 
 Blank or whitespace-only env values are ignored. When `HOME` is unset or empty
-the home falls back to `<tmp>/haligward-sanctuary`.
+the home falls back to `<tmp>/curator-host`.
 
 Notes:
 
-- Rows 5-7 are a first-existing-directory probe, so an existing legacy
-  installation keeps its location. Row 7 makes an existing
-  `~/.curator/session-host` work with zero environment variables; it yields to
-  both legacy directories when they exist.
-- On a neutral host that has never had a legacy install, the probe ends at
-  row 8 and would create `~/.haligward/sanctuary`. To avoid any legacy-named
-  directory, pre-create `~/.curator/session-host` (mode `0700`), set
-  `CURATOR_SESSION_HOST_HOME`, or pass `--home` explicitly.
+- Rows 6-7 check for meaningful persisted state before letting `~/.curator/host`
+  supersede an active legacy home, and cross-root startup admission refuses
+  duplicate live executions across default roots.
+- **Cutover bridge for frozen legacy Go clients (`PRINC-002`):** during mixed-fleet
+  migration, operators may leave existing `~/.haligward/sanctuary` authoritative
+  OR move state to `~/.curator/host` and install a compatibility symlink
+  `~/.haligward/sanctuary -> ~/.curator/host` (verified conflict-free by
+  `alternate_default_home_roots`).
 - Per-session layout under the home: `sessions/<execution>/` containing
   `state.json`, `host.lock`, `host.sock`, `runner.sock`, `output.log`. The
   `<execution>` component must be a scalar without `/`, and not `.` or `..`;
@@ -131,9 +129,9 @@ Notes:
 
 | Purpose | Keys (first non-blank wins) |
 |---|---|
-| Current execution | `HALIGWARD_SESSION_EXECUTION`, `ARCHON_SESSION_EXECUTION`, `CURATOR_SESSION_EXECUTION` |
-| Self token (never written to disk or logs) | `HALIGWARD_SESSION_SELF_TOKEN`, `ARCHON_SESSION_SELF_TOKEN`, `CURATOR_SESSION_SELF_TOKEN` |
-| Runtime provider | `HALIGWARD_RUNTIME_PROVIDER`, `ARCHON_RUNTIME_PROVIDER`, `CURATOR_RUNTIME_PROVIDER` |
+| Current execution | `CURATOR_HOST_EXECUTION`, `HALIGWARD_SESSION_EXECUTION`, `ARCHON_SESSION_EXECUTION`, `CURATOR_SESSION_EXECUTION` |
+| Self token (never written to disk, tmux argv, or logs) | `CURATOR_HOST_SELF_TOKEN`, `HALIGWARD_SESSION_SELF_TOKEN`, `ARCHON_SESSION_SELF_TOKEN`, `CURATOR_SESSION_SELF_TOKEN` |
+| Runtime provider | `CURATOR_RUNTIME_PROVIDER`, `HALIGWARD_RUNTIME_PROVIDER`, `ARCHON_RUNTIME_PROVIDER` |
 
 ### 2.3 Permission invariants
 
@@ -381,21 +379,21 @@ Nothing is shared with the orchestrator except the socket path and exit codes.
 Give the host its own home; do not point it at the orchestrator's data.
 
 ```sh
-# Neutral home, no legacy directories or environment needed.
-export CURATOR_SESSION_HOST_HOME="$HOME/.curator/session-host"
-mkdir -p -m 0700 "$CURATOR_SESSION_HOST_HOME"
+# Canonical home, no legacy directories or environment needed.
+export CURATOR_HOST_HOME="$HOME/.curator/host"
+mkdir -p -m 0700 "$CURATOR_HOST_HOME"
 
 # Start a headless json-fixture session as a daemon (with an explicit runner plan).
-haligward-sanctuary start --detach \
-  --home "$CURATOR_SESSION_HOST_HOME" \
+curator-host start --detach \
+  --home "$CURATOR_HOST_HOME" \
   --execution worker-1 \
   --mode headless \
   --adapter json-fixture \
   --plan /path/to/runner-plan.json
 
 # Start an interactive (native PTY) session on an explicit short socket path.
-haligward-sanctuary start --detach \
-  --home "$CURATOR_SESSION_HOST_HOME" \
+curator-host start --detach \
+  --home "$CURATOR_HOST_HOME" \
   --execution worker-2 \
   --socket /tmp/ss-worker-2.sock \
   --mode interactive \
@@ -403,44 +401,43 @@ haligward-sanctuary start --detach \
   --cmd "/bin/sh -c 'exec my-agent'"
 
 # Observe and control.
-haligward-sanctuary list   --home "$CURATOR_SESSION_HOST_HOME" --active
-haligward-sanctuary status --home "$CURATOR_SESSION_HOST_HOME" --execution worker-1
-haligward-sanctuary doctor --home "$CURATOR_SESSION_HOST_HOME" --strict
-haligward-sanctuary stop   --home "$CURATOR_SESSION_HOST_HOME" --execution worker-1
+curator-host list   --home "$CURATOR_HOST_HOME" --active
+curator-host status --home "$CURATOR_HOST_HOME" --execution worker-1
+curator-host doctor --home "$CURATOR_HOST_HOME" --strict
+curator-host stop   --home "$CURATOR_HOST_HOME" --execution worker-1
 ```
 
 Orchestrator binding (illustrative; use the orchestrator's own syntax):
 
 ```json
-{ "providers": { "session_host": { "executable": "/usr/local/bin/session-host" } } }
+{ "providers": { "session_host": { "executable": "/usr/local/bin/curator-host" } } }
 ```
 
-Here `/usr/local/bin/session-host` is a symlink to the built binary (see below).
-Pass `--home` (or export `CURATOR_SESSION_HOST_HOME`) in the orchestrator's
+Here `/usr/local/bin/curator-host` is the installed canonical binary (see below).
+Pass `--home` (or export `CURATOR_HOST_HOME`) in the orchestrator's
 environment so every invocation resolves the same home.
 
 `up` is only needed when seats are declared in `sessions/*/launch.json`. It
-launches `haligward run`; pass the executable explicitly when it is not on
-`PATH`, for example `up --haligward-bin /path/to/haligward --all`. Omit `up`
+launches `curator run` (compat `haligward`); pass the executable explicitly when
+it is not on `PATH`, for example `up --curator-bin /path/to/curator --all`. Omit `up`
 entirely for plain `start`/`stop` management.
 
 Isolation checklist for a neutral deployment:
 
-1. Build: `cargo build --release -p sanctuary-cli`. The binary is
-   `target/release/haligward-sanctuary`.
-2. Expose a neutral name with a symlink or copy; the binary does not depend on
-   its own file name except for the internal provider bridge, which it creates
-   itself.
-3. No `haligward`, `haligward-pantheon`, or `~/.haligward` is required.
+1. Build: `cargo build --locked --release -p sanctuary-cli`. The binary is
+   `target/release/curator-host`.
+2. Expose compatibility aliases if needed with a symlink; the binary does not
+   depend on its own file name except for the internal provider bridge, which
+   it creates itself.
+3. No `haligward`, `curator-runtime`, or `~/.haligward` is required.
 4. Run `doctor` against the home to confirm permissions and absence of stale
    sockets.
 
 ## Known limitations
 
-1. **Binary name.** The built executable is named `haligward-sanctuary`
-   (`[[bin]]` in `sanctuary-cli`). A neutral alias is a symlink; renaming the
-   target needs a `Cargo.toml` change and is out of scope here. Help text and
-   attach banners also print this name.
+1. **Legacy compatibility labels.** Compatibility aliases (`HALIGWARD_*`,
+   `ARCHON_*`, `CURATOR_SESSION_*`) and frozen legacy Go packages remain for
+   zero-downtime mixed-fleet cutover.
 2. **Mixed prefixes in test fixtures and TLS certificates.** The generated
    self-signed certificate common name is `haligward-sanctuary-ed25519`. This
    is a label only and has no runtime effect.

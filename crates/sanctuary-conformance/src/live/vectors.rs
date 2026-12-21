@@ -174,8 +174,10 @@ pub(super) fn detach(binary: &Path) -> Result<()> {
     let mut command = fixture.command(binary);
     command
         .args(args)
+        .env("CURATOR_HOST_DETACHED", "1")
         .env("HALIGWARD_SANCTUARY_DETACHED", "1")
-        .env("ARCHON_SANCTUARY_DETACHED", "1");
+        .env("ARCHON_SANCTUARY_DETACHED", "1")
+        .env("CURATOR_SANCTUARY_DETACHED", "1");
     let receipt = fixture.execute_command(command, START)?.json()?;
     let mut daemon = Daemon::from_receipt(&fixture, "detach", &receipt)?;
     drop(write);
@@ -202,7 +204,7 @@ pub(super) fn detach(binary: &Path) -> Result<()> {
     let inner_plan = fixture.plan(binary, "nested")?;
     let nested_receipt = fixture.root.path().join("nested-receipt.json");
     let (state, socket) = fixture.paths("nested");
-    let script=fixture.script("nested-launch",&format!("test -z \"${{HALIGWARD_SANCTUARY_DETACHED:-}}\"\ntest -z \"${{ARCHON_SANCTUARY_DETACHED:-}}\"\n{} start --home {} --execution nested --state {} --socket {} --runner {} --workspace {} --adapter json-fixture --input-state idle --auto-supervisor-hook=false --detach < {} > {}",quote(binary),quote(&fixture.home),quote(&state),quote(&socket),quote(&state.join("runner.sock")),quote(fixture.root.path()),quote(&inner_plan),quote(&nested_receipt)))?;
+    let script=fixture.script("nested-launch",&format!("test -z \"${{CURATOR_HOST_DETACHED:-}}\"\ntest -z \"${{HALIGWARD_SANCTUARY_DETACHED:-}}\"\ntest -z \"${{ARCHON_SANCTUARY_DETACHED:-}}\"\ntest -z \"${{CURATOR_SANCTUARY_DETACHED:-}}\"\n{} start --home {} --execution nested --state {} --socket {} --runner {} --workspace {} --adapter json-fixture --input-state idle --auto-supervisor-hook=false --detach < {} > {}",quote(binary),quote(&fixture.home),quote(&state),quote(&socket),quote(&state.join("runner.sock")),quote(fixture.root.path()),quote(&inner_plan),quote(&nested_receipt)))?;
     daemon.request(json!({"op":"hook.add","hook":{"id":"nested","events":["goal_completed"],"command":path(&script),"once":true}}))?;
     goal(&daemon, 2)?;
     daemon.request(json!({"op":"goal.advance"}))?;
@@ -613,6 +615,14 @@ pub(super) fn interop(rust: &Path, go: &Path) -> Result<()> {
                 "rust goal advance must omit full state dump"
             );
         }
+        // Actual cross-engine WakeHook delivery: register a WakeHook targeting
+        // a live peer daemon running on the opposite engine (`client`), advance
+        // the goal to completion, and prove the notice arrives on the peer!
+        // Subscribe to both `goal_completed` (fired directly by Rust `goal.advance`)
+        // and `quiescent` (fired on the supervision tick by frozen Go once idle).
+        let peer_label = format!("{label}-peer");
+        let mut peer_daemon = Daemon::start(&fixture, client, &peer_label, &[])?;
+        let (_, peer_sock) = fixture.paths(&peer_label);
         fixture.cli(
             client,
             label,
@@ -620,8 +630,9 @@ pub(super) fn interop(rust: &Path, go: &Path) -> Result<()> {
                 "hooks",
                 "add",
                 "--id=interop-hook",
-                "--command=/usr/bin/true",
-                "--on=goal_completed",
+                &format!("--notify-execution={peer_label}"),
+                &format!("--notify-socket={}", path(&peer_sock)),
+                "--on=goal_completed,quiescent",
             ],
         )?;
         let hooks = fixture.cli(client, label, &["hooks", "list"])?;
@@ -631,6 +642,21 @@ pub(super) fn interop(rust: &Path, go: &Path) -> Result<()> {
                 .is_some_and(|a| a.iter().any(|h| h["id"] == "interop-hook")),
             "cross-engine hook list"
         );
+        fixture.cli(client, label, &["goal", "advance"])?;
+        applied(&peer_daemon, 1)?;
+        let peer_state = peer_daemon.status()?;
+        ensure!(
+            peer_state["state"]["records"]
+                .as_array()
+                .is_some_and(|recs| recs.iter().any(|r| {
+                    r["notice"]["prompt"].as_str().is_some_and(|p| {
+                        p.contains(label)
+                            && (p.contains("goal_completed") || p.contains("quiescent"))
+                    })
+                })),
+            "cross-engine WakeHook did not deliver wake notice to opposite-engine peer: {peer_state}"
+        );
+        peer_daemon.stop()?;
         fixture.cli(
             client,
             label,

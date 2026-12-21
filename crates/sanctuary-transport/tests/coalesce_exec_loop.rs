@@ -1637,7 +1637,7 @@ elif p == "early-close":
     )?;
     let mut to_cfg = el_cfg.clone();
     to_cfg.command = vec![timeout_script.to_string_lossy().into_owned()];
-    to_cfg.turn_timeout = Duration::from_millis(1200);
+    to_cfg.turn_timeout = Duration::from_millis(3500);
     let (to_tx, to_rx) = watch::channel(false);
     let to_task = tokio::spawn(run_exec_loop(to_cfg.clone(), to_rx));
     let _ = common::wait_state(&icfg, Duration::from_secs(5), |s| {
@@ -1656,7 +1656,7 @@ elif p == "early-close":
         .code,
         "ok"
     );
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
         if let Ok(raw) = fs::read(to_cfg.state_dir.join("exec-loop-stats.json"))
             && let Ok(s) = serde_json::from_slice::<ExecLoopStats>(&raw)

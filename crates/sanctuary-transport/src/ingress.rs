@@ -279,7 +279,10 @@ pub(crate) async fn resolve_seat_attachments(
         command.env("HALIGWARD_SANCTUARY_HOME", &cfg.home_dir);
         command.env("ARCHON_SANCTUARY_HOME", &cfg.home_dir);
     }
-    let hw_env = std::env::var_os("CURATOR_HOME").or_else(|| std::env::var_os("HALIGWARD_HOME"));
+    let non_empty_env = |key: &str| {
+        std::env::var_os(key).filter(|v| !v.to_string_lossy().trim().is_empty())
+    };
+    let hw_env = non_empty_env("CURATOR_HOME").or_else(|| non_empty_env("HALIGWARD_HOME"));
     let user_home_env = std::env::var_os("HOME");
     // Only forward ambient CURATOR_HOME / HALIGWARD_HOME when `cfg.home_dir`
     // does not itself specify `<operator_home>/.curator/host` or

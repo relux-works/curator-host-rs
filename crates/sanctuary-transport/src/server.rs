@@ -18,7 +18,6 @@ use sanctuary_wire::{
 };
 use std::{
     collections::VecDeque,
-    os::unix::fs::DirBuilderExt,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -1221,7 +1220,7 @@ async fn accept_loop(
     .is_err()
     {
         eprintln!(
-            "haligward-sanctuary: shutdown wait elapsed ({}ms) before all RPC/stream handlers settled for {}",
+            "curator-host: shutdown wait elapsed ({}ms) before all RPC/stream handlers settled for {}",
             drain.as_millis(),
             host.cfg.execution
         );
@@ -1490,11 +1489,16 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
     }
     let acl = ipc::resolve_acl(&cfg.socket_acl)?;
     ipc::check_socket_dir_separation(&socket_path, acl, &cfg.state_dir)?;
+    // Serialize startup admission across default `$HOME` migration roots
+    // (`~/.curator/host` vs legacy homes) and hold the cross-root lock through
+    // `SessionStore::open` (`host.lock`) + `bind_socket` so concurrent starts
+    // can never race into separate per-root locks.
+    let cross_root_lock =
+        sanctuary_store::acquire_cross_root_admission_lock(&cfg.home_dir, &cfg.execution)?;
+    crate::detach::check_alternate_home_conflict(&cfg.home_dir, &cfg.execution, &cfg.host_socket)
+        .await?;
     if let Some(parent) = cfg.state_dir.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+        crate::detach::create_private_dir_tree(parent)?;
     }
     let store = sanctuary_store::SessionStore::open(&cfg.state_dir)?;
     if cfg.fresh {
@@ -1503,6 +1507,7 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
     let prior = store.read()?;
     // Bind reclaims only positively stale sockets, under the same host lock.
     let listener = ipc::bind_socket(&socket_path, acl, Some(&cfg.state_dir)).await?;
+    drop(cross_root_lock);
     let socket = cfg.host_socket.clone();
     let host = match Host::new(cfg, store, prior) {
         Ok(host) => host,

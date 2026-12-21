@@ -7,8 +7,11 @@ set -euo pipefail
 
 RELEASE_BIN=""
 OUT_PATH=""
-LIVE_BIN="${HOME}/.local/bin/curator-host"
+CANONICAL_LIVE_BIN="${HOME}/.local/bin/curator-host"
 LEGACY_LIVE_BIN="${HOME}/.local/bin/haligward-sanctuary"
+OPT_CANONICAL_LIVE_BIN="/opt/curator/bin/curator-host"
+OPT_LEGACY_LIVE_BIN="/opt/haligward/bin/haligward-sanctuary"
+EXTRA_LIVE_BINS=()
 
 while [ "$#" -gt 0 ]; do
   case "$1" in
@@ -21,11 +24,11 @@ while [ "$#" -gt 0 ]; do
       shift 2
       ;;
     --live-bin)
-      LIVE_BIN="${2:-}"
+      EXTRA_LIVE_BINS+=("${2:-}")
       shift 2
       ;;
     -h|--help)
-      echo "usage: $0 --release-bin <path> --out <staged-path> [--live-bin <live-path>]"
+      echo "usage: $0 --release-bin <path> --out <staged-path> [--live-bin <additional-protected-path>]"
       exit 0
       ;;
     *)
@@ -48,22 +51,37 @@ fi
 OUT_DIR="$(dirname "$OUT_PATH")"
 mkdir -p "$OUT_DIR"
 
-python3 - "$OUT_PATH" "$LIVE_BIN" "$LEGACY_LIVE_BIN" <<'PY'
+python3 - "$OUT_PATH" \
+  "$CANONICAL_LIVE_BIN" "$LEGACY_LIVE_BIN" \
+  "$OPT_CANONICAL_LIVE_BIN" "$OPT_LEGACY_LIVE_BIN" \
+  ${EXTRA_LIVE_BINS[@]+"${EXTRA_LIVE_BINS[@]}"} <<'PY'
 import os, pathlib, sys
 out_p = pathlib.Path(sys.argv[1])
-out_real = out_p.parent.resolve() / out_p.name
+receipt_p = pathlib.Path(f"{sys.argv[1]}.sha256")
+lock_p = out_p.parent / f".{out_p.name}.stage.lock"
+publish_targets = [
+    ("binary", out_p),
+    ("receipt", receipt_p),
+    ("lockfile", lock_p),
+]
 for raw_live in sys.argv[2:]:
     if not raw_live:
         continue
     live_p = pathlib.Path(raw_live)
     live_real = live_p.parent.resolve() / live_p.name if live_p.parent.exists() else live_p
-    if out_real == live_real:
-        sys.stderr.write(f"ERROR: staging destination must not overwrite live binary: {live_real}\n")
-        sys.exit(2)
-    if out_p.exists() and live_p.exists():
-        if os.path.samefile(out_p, live_p):
-            sys.stderr.write(f"ERROR: staging destination resolves to live binary inode: {live_p}\n")
+    for kind, target_p in publish_targets:
+        target_real = target_p.parent.resolve() / target_p.name
+        if target_real == live_real:
+            sys.stderr.write(
+                f"ERROR: staging {kind} destination must not overwrite protected path: {live_real}\n"
+            )
             sys.exit(2)
+        if target_p.exists() and live_p.exists():
+            if os.path.samefile(target_p, live_p):
+                sys.stderr.write(
+                    f"ERROR: staging {kind} destination resolves to protected inode: {live_p}\n"
+                )
+                sys.exit(2)
 PY
 
 FILE_DESC="$(file "$RELEASE_BIN")"
@@ -88,28 +106,55 @@ case "$(uname -s):$(uname -m)" in
     ;;
 esac
 
-TMP_BIN="${OUT_PATH}.tmp.$$"
-TMP_SHA="${OUT_PATH}.sha256.tmp.$$"
-cleanup() {
-  rm -f -- "$TMP_BIN" "$TMP_SHA"
-}
-trap cleanup EXIT HUP INT TERM
+# Serialize staging per destination through final digest verification so
+# concurrent stagers can never interleave binary and .sha256 receipt updates.
+python3 - "$RELEASE_BIN" "$OUT_PATH" "$(uname -s)" <<'PY'
+import fcntl, hashlib, os, pathlib, shutil, subprocess, sys
 
-cp -p "$RELEASE_BIN" "$TMP_BIN"
-chmod 0755 "$TMP_BIN"
+release_bin, out_path, os_name = sys.argv[1:4]
+out_p = pathlib.Path(out_path)
+receipt_p = pathlib.Path(f"{out_path}.sha256")
+lock_p = out_p.parent / f".{out_p.name}.stage.lock"
+pid = os.getpid()
+tmp_bin = out_p.parent / f".{out_p.name}.tmp.{pid}"
+tmp_sha = out_p.parent / f".{out_p.name}.sha256.tmp.{pid}"
 
-if [ "$(uname -s)" = "Darwin" ]; then
-  codesign -s - --force "$TMP_BIN" >/dev/null 2>&1
-  codesign --verify --verbose=2 "$TMP_BIN" >/dev/null 2>&1
-fi
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
 
-SHA="$(shasum -a 256 "$TMP_BIN" | awk '{print $1}')"
-printf '%s  %s\n' "$SHA" "$(basename "$OUT_PATH")" > "$TMP_SHA"
-chmod 0644 "$TMP_SHA"
-
-mv -f "$TMP_BIN" "$OUT_PATH"
-mv -f "$TMP_SHA" "${OUT_PATH}.sha256"
-
-echo "STAGED_BIN=$OUT_PATH"
-echo "STAGED_SHA256=$SHA"
-echo "STAGED_RECEIPT=${OUT_PATH}.sha256"
+lock_fd = os.open(str(lock_p), os.O_CREAT | os.O_RDWR, 0o600)
+try:
+    fcntl.flock(lock_fd, fcntl.LOCK_EX)
+    try:
+        shutil.copy2(release_bin, tmp_bin)
+        os.chmod(tmp_bin, 0o755)
+        if os_name == "Darwin":
+            subprocess.run(["codesign", "-s", "-", "--force", str(tmp_bin)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["codesign", "--verify", "--verbose=2", str(tmp_bin)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        digest = sha256_file(tmp_bin)
+        with open(tmp_sha, "w", encoding="utf-8") as fh:
+            fh.write(f"{digest}  {out_p.name}\n")
+        os.chmod(tmp_sha, 0o644)
+        os.replace(tmp_bin, out_p)
+        os.replace(tmp_sha, receipt_p)
+        verified = sha256_file(out_p)
+        if verified != digest:
+            sys.stderr.write(f"ERROR: staged binary digest mismatch after publish: {verified} != {digest}\n")
+            sys.exit(1)
+        print(f"STAGED_BIN={out_path}")
+        print(f"STAGED_SHA256={digest}")
+        print(f"STAGED_RECEIPT={receipt_p}")
+    finally:
+        for p in (tmp_bin, tmp_sha):
+            try:
+                p.unlink()
+            except FileNotFoundError:
+                pass
+finally:
+    fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    os.close(lock_fd)
+PY

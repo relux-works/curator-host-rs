@@ -224,13 +224,16 @@ pub(crate) enum SocketProbe {
 /// Non-destructive liveness probe: a refused/missing endpoint is stale, an
 /// accepting (or unresponsive) listener is live.
 pub(crate) async fn probe_socket(path: &Path) -> Result<SocketProbe, TransportError> {
-    let socket = SocketPath::parse(path)?;
-    let path = socket.as_path();
+    // Check filesystem existence BEFORE dial-specific `MAX_SOCKET_PATH_BYTES`
+    // validation so an absent, overlong local path falls through cleanly to
+    // valid short shared sockets while any existing overlong path still fails closed.
     let info = match fs::symlink_metadata(path) {
         Ok(info) => info,
         Err(e) if e.kind() == ErrorKind::NotFound => return Ok(SocketProbe::Absent),
         Err(e) => return Err(e.into()),
     };
+    let socket = SocketPath::parse(path)?;
+    let path = socket.as_path();
     if !info.file_type().is_socket() {
         return Err(TransportError::coded(
             "invalid_socket_path",
@@ -420,6 +423,156 @@ pub(crate) async fn connect_unix_same_uid(
     };
     verify_client_peer_same_uid(&stream)?;
     Ok(stream)
+}
+
+/// Probes ordered Unix socket candidates until a live, authenticated host
+/// answers `status` with a matching `execution`:
+/// - Confirmed absent or stale endpoints (`ENOENT`, `ECONNREFUSED`) fall through
+///   to the next candidate.
+/// - Unauthorized, non-socket, non-ok, or execution-mismatched endpoints fail
+///   closed immediately without falling through.
+pub async fn probe_host_socket_candidates(
+    candidates: &[std::path::PathBuf],
+    expected_execution: &str,
+    timeout: Duration,
+) -> Result<(std::path::PathBuf, sanctuary_wire::Response), TransportError> {
+    let mut last_stale: Option<TransportError> = None;
+    let status_req = sanctuary_wire::Request {
+        op: "status".to_owned(),
+        ..sanctuary_wire::Request::default()
+    };
+    for candidate in candidates {
+        match probe_socket(candidate).await {
+            Ok(SocketProbe::Absent | SocketProbe::Stale) => {
+                last_stale = Some(TransportError::coded(
+                    "host_unavailable",
+                    format!("{} is absent or stale", candidate.display()),
+                ));
+                continue;
+            }
+            Ok(SocketProbe::Live) => {}
+            Err(err) => return Err(err),
+        }
+        let client = crate::ControlClient::unix(candidate.clone(), timeout);
+        let resp = client.request(&status_req).await?;
+        if resp.code != "ok" {
+            return Err(TransportError::coded(
+                resp.code.clone(),
+                format!("status on {} failed: {}", candidate.display(), resp.code),
+            ));
+        }
+        if !expected_execution.is_empty() && resp.state.execution != expected_execution {
+            return Err(TransportError::coded(
+                "execution_mismatch",
+                format!(
+                    "socket {} serves execution {:?}, expected {:?}",
+                    candidate.display(),
+                    resp.state.execution,
+                    expected_execution
+                ),
+            ));
+        }
+        return Ok((candidate.clone(), resp));
+    }
+    Err(last_stale.unwrap_or_else(|| coded("host_unavailable")))
+}
+
+/// Same-UID variant of [`probe_host_socket_candidates`] for `exec-loop`
+/// (`HS-RSHELL-019`): skips confirmed absent/stale sockets, enforces strict
+/// same-UID kernel peer authentication (`verify_client_peer_same_uid`), and
+/// verifies `status.state.execution == expected_execution`.
+pub async fn probe_host_socket_candidates_same_uid(
+    candidates: &[std::path::PathBuf],
+    expected_execution: &str,
+    timeout: Duration,
+) -> Result<(std::path::PathBuf, sanctuary_wire::Response), TransportError> {
+    use tokio::io::BufReader;
+
+    let mut last_stale: Option<TransportError> = None;
+    let status_req = sanctuary_wire::Request {
+        op: "status".to_owned(),
+        ..sanctuary_wire::Request::default()
+    };
+    for candidate in candidates {
+        match probe_socket(candidate).await {
+            Ok(SocketProbe::Absent | SocketProbe::Stale) => {
+                last_stale = Some(TransportError::coded(
+                    "host_unavailable",
+                    format!("{} is absent or stale", candidate.display()),
+                ));
+                continue;
+            }
+            Ok(SocketProbe::Live) => {}
+            Err(err) => return Err(err),
+        }
+        let mut stream = connect_unix_same_uid(candidate, timeout).await?;
+        tokio::time::timeout(timeout, write_frame(&mut stream, &status_req))
+            .await
+            .map_err(|_| TransportError::coded("host_unavailable", "status write timeout"))??;
+        let mut reader = BufReader::new(stream);
+        let frame = tokio::time::timeout(timeout, read_frame(&mut reader))
+            .await
+            .map_err(|_| TransportError::coded("host_unavailable", "status read timeout"))??
+            .ok_or_else(|| coded("host_unavailable"))?;
+        let resp: sanctuary_wire::Response = decode(&frame)?;
+        if resp.code != "ok" {
+            return Err(TransportError::coded(
+                resp.code.clone(),
+                format!("status on {} failed: {}", candidate.display(), resp.code),
+            ));
+        }
+        if !expected_execution.is_empty() && resp.state.execution != expected_execution {
+            return Err(TransportError::coded(
+                "execution_mismatch",
+                format!(
+                    "socket {} serves execution {:?}, expected {:?}",
+                    candidate.display(),
+                    resp.state.execution,
+                    expected_execution
+                ),
+            ));
+        }
+        return Ok((candidate.clone(), resp));
+    }
+    Err(last_stale.unwrap_or_else(|| coded("host_unavailable")))
+}
+
+/// Resolves and probes ordered local + shared Unix sockets for `exec-loop`
+/// with strict same-UID peer authentication.
+pub async fn probe_exec_loop_socket(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    timeout: Duration,
+) -> Result<(std::path::PathBuf, sanctuary_wire::Response), TransportError> {
+    let candidates = if explicit_home {
+        vec![
+            sanctuary_store::resolve_session_paths(home_dir, execution, None, None, None)?
+                .host_socket,
+        ]
+    } else {
+        sanctuary_store::candidate_host_sockets(home_dir, execution)?
+    };
+    probe_host_socket_candidates_same_uid(&candidates, execution, timeout).await
+}
+
+/// Resolves and probes ordered local + shared Unix sockets for `execution`.
+/// When `explicit_home` is true, shared `/opt/*` roots are never probed.
+pub async fn probe_host_socket(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    timeout: Duration,
+) -> Result<(std::path::PathBuf, sanctuary_wire::Response), TransportError> {
+    let candidates = if explicit_home {
+        vec![
+            sanctuary_store::resolve_session_paths(home_dir, execution, None, None, None)?
+                .host_socket,
+        ]
+    } else {
+        sanctuary_store::candidate_host_sockets(home_dir, execution)?
+    };
+    probe_host_socket_candidates(&candidates, execution, timeout).await
 }
 
 #[cfg(test)]

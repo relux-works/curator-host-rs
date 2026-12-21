@@ -9,7 +9,7 @@ use std::{
     collections::HashMap,
     fs::File,
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
     time::{Duration, Instant, SystemTime},
 };
@@ -534,21 +534,32 @@ fn env_config_path() -> Option<PathBuf> {
 
 /// Resolves unstuck config in order: `CURATOR_HOST_UNSTUCK_CONFIG`,
 /// `CURATOR_UNSTUCK_CONFIG`, `HALIGWARD_UNSTUCK_CONFIG`, `ARCHON_UNSTUCK_CONFIG`,
-/// then first existing `unstuck.{json,toml}` under `~/.curator/host` or legacy homes.
+/// then first existing `unstuck.{json,toml}` under the effective session home
+/// (`sanctuary_store::default_home_dir()`) or brand fallback directories.
+/// When no config file exists yet, defaults to `<effective_home>/unstuck.toml`
+/// so a write against an active legacy home never creates an empty `~/.curator/host`.
 pub(crate) fn default_config_path() -> Option<PathBuf> {
     if let Some(env_path) = env_config_path() {
         return Some(env_path);
     }
-    let home = home_dir()?;
-    let dirs = [
-        home.join(".curator/host"),
-        home.join(".haligward/sanctuary"),
-        home.join(".archon/sanctuary"),
-        home.join(".curator/session-host"),
-        home.join(".curator"),
-        home.join(".haligward"),
-        home.join(".archon"),
-    ];
+    let effective_home = sanctuary_store::default_home_dir();
+    let mut dirs = vec![effective_home.clone()];
+    if let Some(home) = home_dir() {
+        for rel in [
+            ".curator/host",
+            ".haligward/sanctuary",
+            ".archon/sanctuary",
+            ".curator/session-host",
+            ".curator",
+            ".haligward",
+            ".archon",
+        ] {
+            let candidate = home.join(rel);
+            if !dirs.contains(&candidate) {
+                dirs.push(candidate);
+            }
+        }
+    }
     for dir in &dirs {
         for name in ["unstuck.json", "unstuck.toml"] {
             let path = dir.join(name);
@@ -557,15 +568,19 @@ pub(crate) fn default_config_path() -> Option<PathBuf> {
             }
         }
     }
-    Some(home.join(".curator/host/unstuck.toml"))
+    Some(effective_home.join("unstuck.toml"))
 }
 
-/// Resolves the effective unstuck/input_guard config path for a host:
-/// explicit `--unstuck-config` > env override > `home_dir/unstuck.{json,toml}`
-/// (if present) > brand defaults > `home_dir/unstuck.toml`.
-pub(crate) fn resolve_for_home(
+/// Resolves the effective unstuck/input_guard config path for a specific session home:
+/// explicit `--unstuck-config` > env override > `sanctuary_home/unstuck.{json,toml}`
+/// (if present, preserving existing format). For writes (`for_write = true`),
+/// defaults to `sanctuary_home/unstuck.toml` so new writes stay inside the active
+/// session home. For reads (`for_write = false`), falls back to an existing brand
+/// config if present, then `sanctuary_home/unstuck.toml`.
+pub fn resolve_config_for_home(
     config_path: Option<&Path>,
     sanctuary_home: &Path,
+    for_write: bool,
 ) -> Option<PathBuf> {
     if let Some(p) = config_path
         && !p.as_os_str().is_empty()
@@ -582,6 +597,9 @@ pub(crate) fn resolve_for_home(
                 return Some(candidate);
             }
         }
+        if for_write {
+            return Some(sanctuary_home.join("unstuck.toml"));
+        }
     }
     if let Some(found) = default_config_path()
         && config_candidate(&found)
@@ -592,6 +610,14 @@ pub(crate) fn resolve_for_home(
         return Some(sanctuary_home.join("unstuck.toml"));
     }
     default_config_path()
+}
+
+/// Read-mode alias used by `Host::new`.
+pub(crate) fn resolve_for_home(
+    config_path: Option<&Path>,
+    sanctuary_home: &Path,
+) -> Option<PathBuf> {
+    resolve_config_for_home(config_path, sanctuary_home, false)
 }
 
 fn resolve(config_path: Option<&Path>) -> Option<PathBuf> {
@@ -670,11 +696,33 @@ fn format_toml(rules: &[UnstuckRule], input_guard: Option<&InputGuardConfig>) ->
 }
 
 pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<PathBuf, TransportError> {
+    add_rule_with_fallback(config_path, None, rule)
+}
+
+pub(crate) fn add_rule_for_home(
+    explicit_config: Option<&Path>,
+    sanctuary_home: &Path,
+    rule: UnstuckRule,
+) -> Result<PathBuf, TransportError> {
+    let target = resolve_config_for_home(explicit_config, sanctuary_home, true);
+    let fallback = if explicit_config.is_none() {
+        resolve_config_for_home(None, sanctuary_home, false)
+    } else {
+        None
+    };
+    add_rule_with_fallback(target.as_deref(), fallback.as_deref(), rule)
+}
+
+fn add_rule_with_fallback(
+    config_path: Option<&Path>,
+    fallback_path: Option<&Path>,
+    rule: UnstuckRule,
+) -> Result<PathBuf, TransportError> {
     validate_rule(&rule)?;
     let path = resolve(config_path).ok_or_else(|| coded("missing_unstuck_config_path"))?;
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     let name = path.file_name().ok_or_else(|| coded("invalid_unstuck_config"))?;
-    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+    crate::detach::create_private_dir_tree(parent)?;
     let dir = File::open(parent)?;
     if !dir.metadata()?.is_dir() {
         return Err(coded("invalid_unstuck_config"));
@@ -693,7 +741,23 @@ pub(crate) fn add_rule(config_path: Option<&Path>, rule: UnstuckRule) -> Result<
     let _lock = nix::fcntl::Flock::lock(lock, nix::fcntl::FlockArg::LockExclusive)
         .map_err(|(_, e)| std::io::Error::from(e))?;
     let raw = read_config_at(&dir, Path::new(name))?;
-    let parsed = parse_file(&path, raw.as_deref().unwrap_or_default())?;
+    // If creating a brand-new local config file in a home that previously fell
+    // back to an existing brand policy file, seed the new file with that active
+    // policy's rules and `input_guard` so the first write never drops guards.
+    let parsed = match raw.as_deref() {
+        Some(bytes) => parse_file(&path, bytes)?,
+        None => {
+            if let Some(fallback) = fallback_path
+                && fallback != path.as_path()
+                && config_candidate(fallback)
+                && let Some(fb_bytes) = read_config_at(fs::CWD, fallback)?
+            {
+                parse_file(fallback, &fb_bytes)?
+            } else {
+                parse_file(&path, "")?
+            }
+        }
+    };
     let mut existing = parsed.rules;
     let existing_guard = parsed.input_guard;
     for r in existing.iter().filter(|r| r.id == CONTENT_SAFETY_RULE_ID) {

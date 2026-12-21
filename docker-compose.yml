@@ -7,18 +7,20 @@ services:
     restart: unless-stopped
     environment:
       CURATOR_HOST_HOME: /var/lib/curator-host
-      CURATOR_HOST_ACCESS: ${CURATOR_HOST_ACCESS:-${HALIGWARD_SANCTUARY_ACCESS:-local}}
-      CURATOR_HOST_LISTEN: ${CURATOR_HOST_LISTEN:-${HALIGWARD_SANCTUARY_LISTEN:-0.0.0.0:9443}}
-      CURATOR_HOST_UNSTUCK_CONFIG: ${CURATOR_HOST_UNSTUCK_CONFIG:-${HALIGWARD_UNSTUCK_CONFIG:-/var/lib/curator-host/unstuck.toml}}
-    ports:
-      - "9443:9443"
+      CURATOR_HOST_ACCESS: ${CURATOR_HOST_ACCESS:-${CURATOR_SESSION_HOST_ACCESS:-${HALIGWARD_SANCTUARY_ACCESS:-locked}}}
+      CURATOR_HOST_UNSTUCK_CONFIG: ${CURATOR_HOST_UNSTUCK_CONFIG:-${CURATOR_UNSTUCK_CONFIG:-${HALIGWARD_UNSTUCK_CONFIG:-/var/lib/curator-host/unstuck.toml}}}
     volumes:
-      - ./data/curator-host:/var/lib/curator-host
+      # Preserve existing ./data/session-host bind source until explicitly migrated
+      # via CURATOR_HOST_DATA_DIR. Pre-provision the host bind dir owned by the
+      # container `curator` UID with mode `0700` before starting.
+      - ${CURATOR_HOST_DATA_DIR:-./data/session-host}:/var/lib/curator-host
       - ./workspaces:/workspaces
+    # Local supervisor loop over /var/lib/curator-host/sessions (does not bind TCP).
+    # To run a per-execution mutual-TLS host instead, override `command` with
+    # `--execution <id> --adapter json-fixture --access remote --listen 0.0.0.0:9443`
+    # and map `9443:9443`.
     command:
       - "--home"
       - "/var/lib/curator-host"
       - "--access"
-      - "${CURATOR_HOST_ACCESS:-${HALIGWARD_SANCTUARY_ACCESS:-local}}"
-      - "--listen"
-      - "${CURATOR_HOST_LISTEN:-${HALIGWARD_SANCTUARY_LISTEN:-0.0.0.0:9443}}"
+      - "${CURATOR_HOST_ACCESS:-${CURATOR_SESSION_HOST_ACCESS:-${HALIGWARD_SANCTUARY_ACCESS:-locked}}}"

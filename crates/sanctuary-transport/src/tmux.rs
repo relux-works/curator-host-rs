@@ -69,6 +69,9 @@ async fn run(args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, TransportEr
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    for key in sanctuary_store::DETACHED_ENV_VARS {
+        command.env_remove(key);
+    }
     let mut child = command
         .spawn()
         .map_err(|e| TransportError::coded("tmux_unavailable", e.to_string()))?;
@@ -93,18 +96,90 @@ pub(crate) struct TmuxBackend {
     pub session: String,
 }
 
+/// Applies secret environment variables (such as `SELF_TOKEN_ENV_VARS`) to a
+/// tmux session via a private `0600` temporary config file passed to
+/// `tmux source-file`, NEVER serializing secret values into process `argv`
+/// visible in `ps`. The temporary file is unlinked immediately on drop.
+pub(crate) async fn apply_secret_env_via_source_file(
+    target_session: &str,
+    secrets: &[(String, String)],
+) -> Result<(), TransportError> {
+    use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+
+    if target_session.is_empty() || secrets.is_empty() {
+        return Ok(());
+    }
+    let mut cfg = String::new();
+    for (k, v) in secrets {
+        if k.is_empty() || v.contains('\0') || v.contains('\n') || v.contains('\r') {
+            continue;
+        }
+        let escaped = v.replace('\'', "'\\''");
+        cfg.push_str(&format!("set-environment -t {target_session} {k} '{escaped}'\n"));
+    }
+    if cfg.is_empty() {
+        return Ok(());
+    }
+    let tmp = tempfile::Builder::new()
+        .prefix(".curator-tmux-env-")
+        .tempfile()?;
+    std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o600))?;
+    tmp.as_file().write_all(cfg.as_bytes())?;
+    tmp.as_file().sync_all()?;
+    let path_str = tmp.path().to_string_lossy().into_owned();
+    let res = run(&["source-file", &path_str], None).await;
+    drop(tmp);
+    res.map(|_| ())
+}
+
+/// Scrubs all four detach markers from a tmux session's environment.
+pub(crate) async fn scrub_detached_env(target_session: &str) {
+    if target_session.is_empty() {
+        return;
+    }
+    for key in sanctuary_store::DETACHED_ENV_VARS {
+        let _ = run(&["set-environment", "-t", target_session, "-u", key], None).await;
+    }
+}
+
 impl TmuxBackend {
-    pub(crate) async fn start(&self, workdir: &Path, command: &[String]) -> Result<(), TransportError> {
+    pub(crate) async fn start(
+        &self,
+        workdir: &Path,
+        command: &[String],
+        public_env: &[(String, String)],
+        secret_env: &[(String, String)],
+    ) -> Result<(), TransportError> {
         if self.session.is_empty() {
             return Err(coded("invalid_tmux_session"));
         }
-        let mut args: Vec<&str> = vec!["new-session", "-d", "-s", &self.session];
+        let mut args: Vec<String> = vec![
+            "new-session".to_owned(),
+            "-d".to_owned(),
+            "-s".to_owned(),
+            self.session.clone(),
+        ];
         let dir = workdir.to_string_lossy();
         if !workdir.as_os_str().is_empty() {
-            args.extend(["-c", &dir]);
+            args.push("-c".to_owned());
+            args.push(dir.into_owned());
         }
-        args.extend(command.iter().map(String::as_str));
-        run(&args, None).await.map(|_| ())
+        // Only non-secret home/execution vars go in `-e`; secret tokens are
+        // applied strictly via a `0600` `source-file` (never in argv).
+        for (k, v) in public_env {
+            args.push("-e".to_owned());
+            args.push(format!("{k}={v}"));
+        }
+        args.extend(command.iter().cloned());
+        let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        run(&arg_refs, None).await?;
+        for (k, v) in public_env {
+            let _ = run(&["set-environment", "-t", &self.session, k, v], None).await;
+        }
+        scrub_detached_env(&self.session).await;
+        let _ = apply_secret_env_via_source_file(&self.session, secret_env).await;
+        Ok(())
     }
 
     pub(crate) async fn stop(&self) -> Result<(), TransportError> {

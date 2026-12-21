@@ -24,7 +24,7 @@ use std::{
 };
 use tokio::io::AsyncReadExt;
 
-pub(crate) const DEFAULT_RUNTIME_PROVIDER: &str = "curator-runtime";
+pub const DEFAULT_RUNTIME_PROVIDER: &str = "curator-runtime";
 
 fn status_req() -> Request {
     Request {
@@ -259,10 +259,6 @@ fn broken_symlinks(root: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     }
 }
 
-async fn socket_reachable(path: &Path) -> bool {
-    matches!(probe_socket(path).await, Ok(SocketProbe::Live))
-}
-
 pub(crate) async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, TransportError> {
     if let Some(id) = opts.execution.as_deref() {
         sanctuary_wire::ExecutionId::parse(id).map_err(crate::util::coded)?;
@@ -409,34 +405,49 @@ pub(crate) async fn run_doctor(opts: DoctorOptions) -> Result<DoctorReport, Tran
                     "invalid hook destination", "correct or remove the hook"));
                 continue;
             }
-            let mut candidates = Vec::new();
-            if !hook.target_socket.is_empty() {
-                candidates.push(PathBuf::from(&hook.target_socket));
+            let candidates = if !hook.target_socket.is_empty() {
+                vec![PathBuf::from(&hook.target_socket)]
             } else {
                 let local = opts.home_dir.join("sessions").join(&hook.target_execution);
-                if !local.is_dir()
-                    && sanctuary_store::shared_run_socket_path(&hook.target_execution)
-                        .ok()
-                        .flatten()
-                        .is_none_or(|p| !p.exists())
-                {
-                    findings.push(finding("wakehook_missing_target", "warn", &execution, &hook.id, &hook.target_execution, "register or remove the hook"));
+                let shared_paths = sanctuary_store::shared_run_socket_paths(&hook.target_execution)
+                    .unwrap_or_default();
+                if !local.is_dir() && !shared_paths.iter().any(|p| p.exists()) {
+                    findings.push(finding(
+                        "wakehook_missing_target",
+                        "warn",
+                        &execution,
+                        &hook.id,
+                        &hook.target_execution,
+                        "register or remove the hook",
+                    ));
                     continue;
                 }
-                candidates.push(local.join("host.sock"));
-                if let Ok(Some(shared)) = sanctuary_store::shared_run_socket_path(&hook.target_execution) {
-                    candidates.push(shared);
-                }
-            }
-            let mut reachable = false;
-            for c in &candidates {
-                if socket_reachable(c).await {
-                    reachable = true;
-                    break;
-                }
-            }
+                sanctuary_store::candidate_host_sockets(
+                    Some(&opts.home_dir),
+                    &hook.target_execution,
+                )
+                .unwrap_or_else(|_| vec![local.join("host.sock")])
+            };
+            let reachable = crate::ipc::probe_host_socket_candidates(
+                &candidates,
+                &hook.target_execution,
+                Duration::from_millis(500),
+            )
+            .await
+            .is_ok();
             if !reachable {
-                findings.push(finding("wakehook_target_unreachable", "warn", &execution, &hook.id, &candidates.iter().map(|c| c.display().to_string()).collect::<Vec<_>>().join(", "), "start the target session"));
+                findings.push(finding(
+                    "wakehook_target_unreachable",
+                    "warn",
+                    &execution,
+                    &hook.id,
+                    &candidates
+                        .iter()
+                        .map(|c| c.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    "start the target session",
+                ));
             }
         }
         let mut broken = Vec::new();
@@ -738,8 +749,8 @@ fn haligward_args_with_resume(spec: &LaunchSpec, resume: Vec<String>) -> Vec<Str
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    std::fs::metadata(path).is_ok_and(|m| m.is_file())
+        && nix::unistd::access(path, nix::unistd::AccessFlags::X_OK).is_ok()
 }
 
 fn which_executable(binary: &str) -> Option<PathBuf> {
@@ -1179,7 +1190,19 @@ fn failure_text(c: &Captured) -> String {
 /// accepting, unresponsive or indeterminate socket is not gone) AND a
 /// positively free `host.lock`; anything else is retried until
 /// `UP_STOP_TIMEOUT` and then reported.
-async fn stop_for_restart(paths: &sanctuary_store::SessionPaths, state: &State) -> Result<(), String> {
+async fn stop_for_restart(
+    paths: &sanctuary_store::SessionPaths,
+    expected_execution: &str,
+    state: &State,
+) -> Result<(), String> {
+    if state.execution != expected_execution {
+        return Err(format!(
+            "execution_mismatch: socket {} serves {:?}, expected {:?}",
+            paths.host_socket.display(),
+            state.execution,
+            expected_execution
+        ));
+    }
     let stop = Request {
         op: "stop".to_owned(),
         execution: state.execution.clone(),
@@ -1266,18 +1289,83 @@ fn tmux_option_value(c: &Captured) -> Result<String, String> {
     String::from_utf8(raw.to_vec()).map_err(|_| "tmux option output is not UTF-8".to_owned())
 }
 
+/// Resolves and validates the actual executable that will run inside
+/// `launch_cwd` (checking effective `access(X_OK)` permissions and returning an
+/// unambiguous absolute path so relative overrides like `./curator` cannot pass
+/// preflight in the caller's cwd and fail inside `launch.json.cwd`).
+fn resolve_preflight_executable(bin: &str, launch_cwd: &Path) -> Result<String, String> {
+    if bin.contains('/') {
+        let p = Path::new(bin);
+        let resolved = if p.is_absolute() {
+            p.to_path_buf()
+        } else if !launch_cwd.as_os_str().is_empty() {
+            launch_cwd.join(p)
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(p))
+                .unwrap_or_else(|_| p.to_path_buf())
+        };
+        if is_executable_file(&resolved) {
+            return Ok(resolved.to_string_lossy().into_owned());
+        }
+        return Err(format!(
+            "launcher executable not found or not executable under {}: {}",
+            launch_cwd.display(),
+            resolved.display()
+        ));
+    }
+    if let Some(found) = which_executable(bin) {
+        return Ok(found.to_string_lossy().into_owned());
+    }
+    Err(format!("launcher executable not found on PATH: {bin}"))
+}
+
 /// Runs the tmux bootstrap and returns the new session's `$session_id`.
 /// Killing a seat's last session makes its tmux server exit asynchronously,
 /// and a bootstrap racing that shutdown fails ("server exited
 /// unexpectedly"); a failed attempt is therefore retried until
 /// `UP_TMUX_TIMEOUT`, but only while the seat session is positively absent,
 /// so an existing or indeterminate session is never replaced.
-async fn create_tmux_session(tmux_name: &str, program: &str, args: &[String], home: &Path) -> Result<String, String> {
+async fn create_tmux_session(
+    seat: &str,
+    tmux_name: &str,
+    program: &str,
+    args: &[String],
+    home: &Path,
+) -> Result<String, String> {
     let deadline = tokio::time::Instant::now() + UP_TMUX_TIMEOUT;
     let session = format!("={tmux_name}");
+    let home_str = home.to_string_lossy().into_owned();
+    let mut injected_args = Vec::with_capacity(args.len() + 16);
+    let (prefix, tail) = if args.len() >= 2 && args.first().is_some_and(|a| a == "new-session") {
+        (&args[..args.len() - 1], &args[args.len() - 1..])
+    } else {
+        (args, &[][..])
+    };
+    injected_args.extend(prefix.iter().cloned());
+    if !tail.is_empty() {
+        for key in sanctuary_store::HOME_ENV_VARS {
+            injected_args.push("-e".to_owned());
+            injected_args.push(format!("{key}={home_str}"));
+        }
+        for key in sanctuary_store::EXECUTION_ENV_VARS {
+            injected_args.push("-e".to_owned());
+            injected_args.push(format!("{key}={seat}"));
+        }
+        injected_args.extend(tail.iter().cloned());
+    }
     loop {
         let mut command = tokio::process::Command::new(program);
-        command.args(args).env("HALIGWARD_SANCTUARY_HOME", home);
+        command.args(&injected_args);
+        for key in sanctuary_store::HOME_ENV_VARS {
+            command.env(key, home);
+        }
+        for key in sanctuary_store::EXECUTION_ENV_VARS {
+            command.env(key, seat);
+        }
+        for key in sanctuary_store::DETACHED_ENV_VARS {
+            command.env_remove(key);
+        }
         let why = match run_captured(command, None, UP_TMUX_TIMEOUT).await {
             Ok(created) if created.status.success() => {
                 let parsed = parse_tmux_session_id(&created);
@@ -1356,7 +1444,28 @@ async fn ensure_tmux_session(
             return Err(failed(format!("kill-session: {}", failure_text(&killed))));
         }
     }
-    let id = create_tmux_session(&tmux_name, program, rest, home).await.map_err(failed)?;
+    let id = create_tmux_session(seat, &tmux_name, program, rest, home)
+        .await
+        .map_err(failed)?;
+    let home_str = home.to_string_lossy().into_owned();
+    for key in sanctuary_store::HOME_ENV_VARS {
+        let _ = tmux_call(&["set-environment", "-t", &id, key, &home_str]).await;
+    }
+    for key in sanctuary_store::EXECUTION_ENV_VARS {
+        let _ = tmux_call(&["set-environment", "-t", &id, key, seat]).await;
+    }
+    crate::tmux::scrub_detached_env(&id).await;
+    if let Some(token) = sanctuary_store::SELF_TOKEN_ENV_VARS
+        .iter()
+        .find_map(|k| std::env::var(k).ok().filter(|v| !v.trim().is_empty()))
+    {
+        let token = token.trim().to_owned();
+        let secrets: Vec<(String, String)> = sanctuary_store::SELF_TOKEN_ENV_VARS
+            .iter()
+            .map(|k| ((*k).to_owned(), token.clone()))
+            .collect();
+        let _ = crate::tmux::apply_secret_env_via_source_file(&id, &secrets).await;
+    }
     match tmux_call(&["set-option", "-t", &id, TMUX_HOME_OPTION, &canonical]).await {
         Ok(tagged) if tagged.status.success() => Ok(Some(id)),
         Ok(tagged) => {
@@ -1384,7 +1493,13 @@ enum HostProbe {
 }
 
 /// Classifies the host of `paths`; the status call is bounded by `timeout`.
-async fn probe_host(paths: &sanctuary_store::SessionPaths, timeout: Duration, request: &Request) -> HostProbe {
+/// Refuses sockets whose reported `state.execution` does not match `expected_execution`.
+async fn probe_host(
+    paths: &sanctuary_store::SessionPaths,
+    expected_execution: &str,
+    timeout: Duration,
+    request: &Request,
+) -> HostProbe {
     use std::os::unix::fs::FileTypeExt;
     match std::fs::symlink_metadata(&paths.host_socket) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -1394,7 +1509,17 @@ async fn probe_host(paths: &sanctuary_store::SessionPaths, timeout: Duration, re
         }
         Ok(_) => {
             let detail = match ControlClient::unix(&paths.host_socket, timeout).request(request).await {
-                Ok(r) if r.code == "ok" => return HostProbe::Live(Box::new(r.state)),
+                Ok(r) if r.code == "ok" => {
+                    if !expected_execution.is_empty() && r.state.execution != expected_execution {
+                        return HostProbe::Indeterminate(format!(
+                            "execution_mismatch: socket {} serves {:?}, expected {:?}",
+                            paths.host_socket.display(),
+                            r.state.execution,
+                            expected_execution
+                        ));
+                    }
+                    return HostProbe::Live(Box::new(r.state));
+                }
                 Ok(r) => format!("status answered {}", r.code),
                 Err(e) => format!("status failed: {e}"),
             };
@@ -1632,18 +1757,19 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
                 continue;
             }
         };
-        let build_launch = |runtime: Option<&RuntimeSnapshot>, headless_plan: Option<RunnerPlan>| {
-            build_up_launch_with_plan(
-                &opts.home_dir,
-                &haligward_bin,
-                &spec,
-                &backend,
-                runtime.filter(|_| !opts.fresh),
-                &current_dir,
-                headless_plan,
-            )
-        };
-        let planned = build_launch(runtime.as_ref(), headless_plan);
+        let build_launch =
+            |launcher: &str, runtime: Option<&RuntimeSnapshot>, headless_plan: Option<RunnerPlan>| {
+                build_up_launch_with_plan(
+                    &opts.home_dir,
+                    launcher,
+                    &spec,
+                    &backend,
+                    runtime.filter(|_| !opts.fresh),
+                    &current_dir,
+                    headless_plan,
+                )
+            };
+        let planned = build_launch(&haligward_bin, runtime.as_ref(), headless_plan);
         // Every planning check runs before anything is stopped or spawned.
         if let Err((code, why)) = checked_up_plan(&planned) {
             out.push(with_launch(result(&name, "error", false, code, why), &planned));
@@ -1665,20 +1791,20 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
         // A waiter may have planned against an earlier launch specification.
         // Require the same validated bytes and rebuild from current runtime
         // and plan data. No runtime lock spans the stop RPC.
-        let revalidate = || {
+        let revalidate = |launcher: &str| {
             let invalid = |why| ("invalid_seat_launch_spec", why);
             if read_seat_file(&spec_path).map_err(invalid)?.as_deref() != Some(raw.as_slice()) {
                 return Err(invalid("launch.json changed during up".to_owned()));
             }
             let runtime = load_runtime(&paths.session_dir, &name).map_err(invalid)?;
             let plan = load_plan(&paths.session_dir)?;
-            let launch = build_launch(runtime.as_ref(), plan);
+            let launch = build_launch(launcher, runtime.as_ref(), plan);
             let stdin = checked_up_plan(&launch)?;
             Ok((launch, stdin))
         };
         // Three-state probe: only a positively gone host is cold-started;
         // an indeterminate one fails this seat closed.
-        let live = match probe_host(&paths, timeout, &probe).await {
+        let live = match probe_host(&paths, &name, timeout, &probe).await {
             HostProbe::Live(state) => Some(state),
             HostProbe::Gone => None,
             HostProbe::Indeterminate(why) => {
@@ -1695,7 +1821,7 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
         let planned = if opts.dry_run {
             planned
         } else {
-            match revalidate() {
+            match revalidate(&haligward_bin) {
                 Ok((launch, _)) => launch,
                 Err((code, why)) => {
                     out.push(result(&name, "error", false, code, why));
@@ -1712,8 +1838,31 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             continue;
         }
         let action = if live.is_some() { "restarted" } else { "started" };
+        // Preflight & resolve the interactive launcher binary inside the seat's
+        // actual launch cwd BEFORE stopping a healthy live session or clearing
+        // `--fresh` resume state, and carry that validated absolute path into
+        // the relaunched command.
+        let validated_launcher = if planned.mode != LAUNCH_MODE_HEADLESS {
+            let launch_cwd = if spec.cwd.is_empty() {
+                current_dir.as_path()
+            } else {
+                Path::new(&spec.cwd)
+            };
+            match resolve_preflight_executable(&haligward_bin, launch_cwd) {
+                Ok(abs) => abs,
+                Err(why) => {
+                    out.push(with_live(
+                        result(&name, action, false, "invalid_haligward_bin", why),
+                        &planned,
+                    ));
+                    continue;
+                }
+            }
+        } else {
+            haligward_bin.clone()
+        };
         if let Some(state) = &live
-            && let Err(e) = stop_for_restart(&paths, state).await
+            && let Err(e) = stop_for_restart(&paths, &name, state).await
         {
             out.push(with_live(result(&name, action, false, "restart_stop_failed", e), &planned));
             continue;
@@ -1730,7 +1879,7 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
                 continue;
             }
         }
-        let (launch, stdin) = match revalidate() {
+        let (launch, stdin) = match revalidate(&validated_launcher) {
             Ok(current) => current,
             Err((code, why)) => {
                 out.push(result(&name, action, false, code, why));
@@ -1754,9 +1903,11 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
         let mut command = tokio::process::Command::new(exe);
         command
             .args(&launch.sanctuary_args)
-            .env("HALIGWARD_SANCTUARY_HOME", &opts.home_dir)
-            .env(CURATOR_BIN_ENV, &haligward_bin)
-            .env(HALIGWARD_BIN_ENV, &haligward_bin);
+            .env(CURATOR_BIN_ENV, &validated_launcher)
+            .env(HALIGWARD_BIN_ENV, &validated_launcher);
+        for key in sanctuary_store::HOME_ENV_VARS {
+            command.env(key, &opts.home_dir);
+        }
         let started = match run_captured(command, stdin, UP_START_TIMEOUT).await {
             Ok(c) if c.status.success() => Ok(()),
             Ok(c) => Err(failure_text(&c)),
@@ -1772,7 +1923,7 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
         match started {
             Ok(()) => {
                 let mut report = with_launch(result(&name, action, true, "", ""), &launch);
-                if let HostProbe::Live(state) = probe_host(&paths, timeout, &probe).await {
+                if let HostProbe::Live(state) = probe_host(&paths, &name, timeout, &probe).await {
                     report.startup_attachments = observed_attachments(Some(&state));
                 }
                 out.push(report);
@@ -1837,12 +1988,13 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
         s.selection.vendor, s.selection.model, s.selection.reasoning
     ));
     b.push_str(&format!(
-        "- **WakeHooks**: `{}` (registered: {}) | **Reminders**: `{}` (active: {}) | **ModelSwitch**: `{}` | **Pending Interactive Queue**: `{}` | **Wait Subscribers**: `{}`\n",
+        "- **WakeHooks**: `{}` (registered: {}) | **Reminders**: `{}` (active: {}) | **ModelSwitch**: `{}` | **Agent Self-Goals**: `{}` | **Pending Interactive Queue**: `{}` | **Wait Subscribers**: `{}`\n",
         f.wake_hooks,
         s.wake_hooks.len(),
         f.reminders,
         s.reminders.len(),
         f.model_switch,
+        if f.agent_self_goals { "ENABLED" } else { "disabled" },
         s.pending_interactive.len(),
         s.wait_subscribers
     ));
@@ -1867,7 +2019,13 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
     }
     b.push_str("\n## Delivery\n\n");
     b.push_str("- Tier 1: `curator-host wait` receives queued prompts out-of-band over `host.sock` and must ACK them.\n");
-    b.push_str("- Tier 2: in `interactive` mode, reminders, WakeHooks and nudges wait in `PendingInteractive` until the input box is empty.\n");
+    if s.interactive_delivery == Some(sanctuary_wire::WireInteractiveDelivery::WaitOnly) {
+        b.push_str("- Tier 2: disabled (`interactive_delivery=wait_only`; prompts stay queued until `curator-host wait` / `drain` claims and ACKs them).\n");
+    } else if s.interactive_backend == Some(sanctuary_wire::WireInteractiveBackend::Tmux) {
+        b.push_str("- Tier 2: automatic paste is held on unmediated `tmux` sessions (`tmux_unmediated_ownership`); use Tier 1 `curator-host wait` / `drain` for acknowledged delivery.\n");
+    } else {
+        b.push_str("- Tier 2: in `interactive` mode, reminders, WakeHooks and nudges wait in `PendingInteractive` until the input box is empty.\n");
+    }
     b.push_str("- Preemption: `curator-host enqueue --urgent [--interrupt]` prioritizes urgent notices.\n");
     b.push_str("- Headless: notices are delivered through the runner in monotonic sequence order.\n");
     b
@@ -1948,6 +2106,9 @@ async fn fleet_op(
                 }
                 Err(e) => return FleetOutcome::Failed(execution, e.code().to_owned(), None),
             };
+            if state.execution != execution {
+                return FleetOutcome::Failed(execution, "execution_mismatch".to_owned(), None);
+            }
             let tmux = (!state.tmux_session.is_empty()).then(|| state.tmux_session.clone());
             // Never freeze the managed session whose workload encloses this CLI caller.
             if op == "freeze"
@@ -2844,7 +3005,7 @@ mod tests {
     /// Renders a probe outcome so a failing assertion shows the variant and
     /// its detail.
     async fn probe(paths: &sanctuary_store::SessionPaths, timeout: Duration) -> String {
-        match probe_host(paths, timeout, &status_req()).await {
+        match probe_host(paths, "", timeout, &status_req()).await {
             HostProbe::Live(state) => format!("live:{}", state.execution),
             HostProbe::Gone => "gone".to_owned(),
             HostProbe::Indeterminate(why) => format!("indeterminate: {why}"),

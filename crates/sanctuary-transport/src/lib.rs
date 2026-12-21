@@ -30,10 +30,15 @@ pub use host::{
     DEFAULT_ATTACH_INPUT_COOLDOWN, DEFAULT_BURST_COALESCE_IDLE, DEFAULT_BURST_COALESCE_MAX,
 };
 pub use startup_attachments::parse_startup_attachments;
+pub use ipc::{
+    probe_exec_loop_socket, probe_host_socket, probe_host_socket_candidates,
+    probe_host_socket_candidates_same_uid,
+};
 pub use ops::{
-    HALIGWARD_BIN_ENV, RUNNER_PLAN_ENV_ALLOWLIST, TMUX_HOME_OPTION, UpLaunch,
-    build_haligward_run_args, build_up_launch, resolve_haligward_bin, resolve_runtime_provider,
-    runner_plan_env, runner_plan_env_with, runtime_provider_call, shell_join, shell_quote_arg,
+    DEFAULT_RUNTIME_PROVIDER, HALIGWARD_BIN_ENV, RUNNER_PLAN_ENV_ALLOWLIST, TMUX_HOME_OPTION,
+    UpLaunch, build_haligward_run_args, build_up_launch, resolve_haligward_bin,
+    resolve_runtime_provider, runner_plan_env, runner_plan_env_with, runtime_provider_call,
+    shell_join, shell_quote_arg,
 };
 pub use tls::{
     AUTHORIZED_KEYS_FILE, HOST_KEY_FILE, HOST_PUB_FILE, HostKeyInfo, KNOWN_HOSTS_FILE, KnownHost,
@@ -43,6 +48,7 @@ pub use tls::{
 pub use unstuck::{
     INPUT_GUARD_ACTION_BLOCK, INPUT_GUARD_ACTION_WARN, InputGuardConfig, InputGuardEngine,
     InputGuardMatch, InputGuardRule, is_input_ready,
+    resolve_config_for_home as resolve_unstuck_config_for_home,
 };
 
 use sanctuary_store::StoreError;
@@ -640,6 +646,14 @@ pub fn add_unstuck_rule(
     rule: UnstuckRule,
 ) -> Result<PathBuf, TransportError> {
     unstuck::add_rule(config_path, rule)
+}
+
+pub fn add_unstuck_rule_for_home(
+    explicit_config: Option<&Path>,
+    sanctuary_home: &Path,
+    rule: UnstuckRule,
+) -> Result<PathBuf, TransportError> {
+    unstuck::add_rule_for_home(explicit_config, sanctuary_home, rule)
 }
 
 pub fn test_unstuck_text(
