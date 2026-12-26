@@ -50,6 +50,85 @@ pub struct Notice {
     pub preserve_prompt: bool,
 }
 
+/// Exact host-internal origin and generation attached to internally generated
+/// queued notices (`goal_nudge`, `goal_step`, `reminder`) so provably obsolete
+/// queued items can be suppressed strictly by exact origin + generation (never
+/// by ID prefix, and never touching external/user/ingress/hook notices).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InternalNoticeOrigin {
+    /// `"goal_nudge"` | `"goal_step"` | `"reminder"`
+    pub kind: String,
+    /// Exact `goal.spec.id` or `reminder.id`.
+    pub origin_id: String,
+    /// Monotonic host-assigned generation distinguishing replacement goals or
+    /// reminders even if they reuse the same `origin_id`.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u64,
+    /// Active step index (`goal.current_index`) for `"goal_nudge"` / `"goal_step"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_index: Option<i64>,
+    /// Durable invalidation latch stamped onto protected in-flight `"reminder"`
+    /// interactive items when their definition is removed, cleared, or replaced,
+    /// so claim release / restart suppresses them while distinguishing naturally
+    /// retired one-shot reminders (`invalidated == false`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub invalidated: bool,
+}
+
+impl InternalNoticeOrigin {
+    #[must_use]
+    pub fn goal_nudge(goal_id: &str, generation: u64, step_index: i64) -> Self {
+        Self {
+            kind: "goal_nudge".to_owned(),
+            origin_id: goal_id.to_owned(),
+            generation,
+            step_index: Some(step_index),
+            invalidated: false,
+        }
+    }
+
+    #[must_use]
+    pub fn goal_step(goal_id: &str, generation: u64, step_index: i64) -> Self {
+        Self {
+            kind: "goal_step".to_owned(),
+            origin_id: goal_id.to_owned(),
+            generation,
+            step_index: Some(step_index),
+            invalidated: false,
+        }
+    }
+
+    #[must_use]
+    pub fn reminder(reminder_id: &str, generation: u64) -> Self {
+        Self {
+            kind: "reminder".to_owned(),
+            origin_id: reminder_id.to_owned(),
+            generation,
+            step_index: None,
+            invalidated: false,
+        }
+    }
+
+    /// Strict structural validation for persisted `internal_origin` metadata:
+    /// requires a recognized kind, non-empty `origin_id`, non-negative
+    /// `step_index` (and `!invalidated`) for goal origins, and `step_index == None`
+    /// for reminder origins.
+    #[must_use]
+    pub fn is_valid(&self) -> bool {
+        if self.origin_id.is_empty() {
+            return false;
+        }
+        match self.kind.as_str() {
+            "goal_nudge" | "goal_step" => {
+                self.step_index.is_some_and(|idx| idx >= 0) && !self.invalidated
+            }
+            "reminder" => self.step_index.is_none(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Record {
     pub notice: Notice,
@@ -70,6 +149,10 @@ pub struct Record {
     pub effective_urgent: bool,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub effective_interrupt: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_origin: Option<InternalNoticeOrigin>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub suppressed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -188,6 +271,8 @@ pub struct State {
     #[serde(default, skip_serializing_if = "is_zero")]
     pub item_rev_seq: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
+    pub internal_gen_seq: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     pub starvation_episode_seq: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub starvation: Option<QueueStarvationFinding>,
@@ -294,6 +379,8 @@ pub struct InteractiveQueueItem {
     pub coalesce_key: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub coalesced_count: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_origin: Option<InternalNoticeOrigin>,
 }
 
 /// Host-enforced opt-in exclusive consumer lease for stateless `exec-loop`
@@ -444,6 +531,8 @@ pub struct Reminder {
     #[serde(skip_serializing_if = "is_zero")]
     pub once: bool,
     pub enabled: bool,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -640,6 +729,8 @@ pub struct GoalStatus {
     pub idle_since: String,
     #[serde(default = "zero_time", serialize_with = "crate::codec::serialize_time")]
     pub last_nudge_at: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub generation: u64,
 }
 
 impl GoalStatus {

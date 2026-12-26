@@ -214,7 +214,7 @@ fn prepare_socket_dir(
 }
 
 /// Outcome of probing an existing socket path.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(crate) enum SocketProbe {
     Absent,
     Stale,
@@ -425,6 +425,35 @@ pub(crate) async fn connect_unix_same_uid(
     Ok(stream)
 }
 
+fn probe_state_label(probe: SocketProbe) -> &'static str {
+    match probe {
+        SocketProbe::Absent => "absent",
+        SocketProbe::Stale => "stale",
+        SocketProbe::Live => "unavailable",
+    }
+}
+
+fn format_unavailable_candidates(probed: &[(std::path::PathBuf, SocketProbe)]) -> TransportError {
+    match probed {
+        [] => coded("host_unavailable"),
+        [(path, state)] => TransportError::coded(
+            "host_unavailable",
+            format!("{} is {}", path.display(), probe_state_label(*state)),
+        ),
+        many => {
+            let summary = many
+                .iter()
+                .map(|(path, state)| format!("{} ({})", path.display(), probe_state_label(*state)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            TransportError::coded(
+                "host_unavailable",
+                format!("no live host socket found (probed: {summary})"),
+            )
+        }
+    }
+}
+
 /// Probes ordered Unix socket candidates until a live, authenticated host
 /// answers `status` with a matching `execution`:
 /// - Confirmed absent or stale endpoints (`ENOENT`, `ECONNREFUSED`) fall through
@@ -436,18 +465,15 @@ pub async fn probe_host_socket_candidates(
     expected_execution: &str,
     timeout: Duration,
 ) -> Result<(std::path::PathBuf, sanctuary_wire::Response), TransportError> {
-    let mut last_stale: Option<TransportError> = None;
+    let mut unavailable: Vec<(std::path::PathBuf, SocketProbe)> = Vec::new();
     let status_req = sanctuary_wire::Request {
         op: "status".to_owned(),
         ..sanctuary_wire::Request::default()
     };
     for candidate in candidates {
         match probe_socket(candidate).await {
-            Ok(SocketProbe::Absent | SocketProbe::Stale) => {
-                last_stale = Some(TransportError::coded(
-                    "host_unavailable",
-                    format!("{} is absent or stale", candidate.display()),
-                ));
+            Ok(probe @ (SocketProbe::Absent | SocketProbe::Stale)) => {
+                unavailable.push((candidate.clone(), probe));
                 continue;
             }
             Ok(SocketProbe::Live) => {}
@@ -474,7 +500,7 @@ pub async fn probe_host_socket_candidates(
         }
         return Ok((candidate.clone(), resp));
     }
-    Err(last_stale.unwrap_or_else(|| coded("host_unavailable")))
+    Err(format_unavailable_candidates(&unavailable))
 }
 
 /// Same-UID variant of [`probe_host_socket_candidates`] for `exec-loop`
@@ -488,18 +514,15 @@ pub async fn probe_host_socket_candidates_same_uid(
 ) -> Result<(std::path::PathBuf, sanctuary_wire::Response), TransportError> {
     use tokio::io::BufReader;
 
-    let mut last_stale: Option<TransportError> = None;
+    let mut unavailable: Vec<(std::path::PathBuf, SocketProbe)> = Vec::new();
     let status_req = sanctuary_wire::Request {
         op: "status".to_owned(),
         ..sanctuary_wire::Request::default()
     };
     for candidate in candidates {
         match probe_socket(candidate).await {
-            Ok(SocketProbe::Absent | SocketProbe::Stale) => {
-                last_stale = Some(TransportError::coded(
-                    "host_unavailable",
-                    format!("{} is absent or stale", candidate.display()),
-                ));
+            Ok(probe @ (SocketProbe::Absent | SocketProbe::Stale)) => {
+                unavailable.push((candidate.clone(), probe));
                 continue;
             }
             Ok(SocketProbe::Live) => {}
@@ -534,7 +557,7 @@ pub async fn probe_host_socket_candidates_same_uid(
         }
         return Ok((candidate.clone(), resp));
     }
-    Err(last_stale.unwrap_or_else(|| coded("host_unavailable")))
+    Err(format_unavailable_candidates(&unavailable))
 }
 
 /// Resolves and probes ordered local + shared Unix sockets for `exec-loop`
@@ -605,6 +628,79 @@ mod tests {
         ] {
             assert!(matches!(decode_request(frame.as_bytes()), Err(e) if e.code() == "invalid_frame"));
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn probe_host_socket_candidates_reports_all_probed_paths_and_states()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::Builder::new().prefix("ipc-probe-").tempdir_in("/tmp")?;
+        let absent_first = dir.path().join("local.sock");
+        let stale_mid = dir.path().join("canonical.sock");
+        let absent_last = dir.path().join("legacy.sock");
+        // Bind and immediately drop a UnixListener so `stale_mid` exists on disk as a stale socket.
+        {
+            let _listener = std::os::unix::net::UnixListener::bind(&stale_mid)?;
+        }
+
+        let candidates = vec![absent_first.clone(), stale_mid.clone(), absent_last.clone()];
+        let expected_msg = format!(
+            "no live host socket found (probed: {} (absent), {} (stale), {} (absent))",
+            absent_first.display(),
+            stale_mid.display(),
+            absent_last.display()
+        );
+
+        let err = probe_host_socket_candidates(&candidates, "missing-seat", Duration::from_secs(1))
+            .await
+            .err()
+            .ok_or("expected host_unavailable for multi-candidate probe")?;
+        assert_eq!(err.code(), "host_unavailable");
+        assert_eq!(err.to_string(), format!("host_unavailable: {expected_msg}"));
+
+        let err_same_uid = probe_host_socket_candidates_same_uid(
+            &candidates,
+            "missing-seat",
+            Duration::from_secs(1),
+        )
+        .await
+        .err()
+        .ok_or("expected host_unavailable for same-uid multi-candidate probe")?;
+        assert_eq!(err_same_uid.code(), "host_unavailable");
+        assert_eq!(
+            err_same_uid.to_string(),
+            format!("host_unavailable: {expected_msg}")
+        );
+
+        // Single candidate keeps concise `<path> is absent|stale` wording.
+        let single_absent =
+            probe_host_socket_candidates(std::slice::from_ref(&absent_first), "s", Duration::from_secs(1))
+                .await
+                .err()
+                .ok_or("expected single absent error")?;
+        assert_eq!(single_absent.code(), "host_unavailable");
+        assert_eq!(
+            single_absent.to_string(),
+            format!("host_unavailable: {} is absent", absent_first.display())
+        );
+
+        let single_stale =
+            probe_host_socket_candidates(std::slice::from_ref(&stale_mid), "s", Duration::from_secs(1))
+                .await
+                .err()
+                .ok_or("expected single stale error")?;
+        assert_eq!(single_stale.code(), "host_unavailable");
+        assert_eq!(
+            single_stale.to_string(),
+            format!("host_unavailable: {} is stale", stale_mid.display())
+        );
+
+        // Empty candidate list still returns coded `host_unavailable`.
+        let empty = probe_host_socket_candidates(&[], "s", Duration::from_secs(1))
+            .await
+            .err()
+            .ok_or("expected empty candidates error")?;
+        assert_eq!(empty.code(), "host_unavailable");
         Ok(())
     }
 }

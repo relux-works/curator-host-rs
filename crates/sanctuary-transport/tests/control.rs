@@ -195,3 +195,96 @@ async fn locked_refuses_external_mutations() -> TestResult {
     stop(host).await?;
     Ok(())
 }
+
+// Claim (DIR-239, HS-RSHELL-007): suppressing a queued headless reminder
+// between two delivered notices on an already-active runner preserves runner
+// sequence continuity (`1 -> suppressed 2 -> 3`): sequence 3 applies cleanly,
+// the fence stays Open, and the runner never receives suppressed sequence 2.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dir239_headless_suppression_preserves_active_runner_sequence_continuity() -> TestResult {
+    let home = tmp_home()?;
+    let host = start(cfg(home.path(), "seq-cont")?).await?;
+    let h = &host.cfg;
+
+    // Sequence 1 delivers to the live runner and becomes Applied.
+    assert_eq!(enqueue(h, "ext-1", "first-live").await?.code, "ok");
+    wait_state(h, Duration::from_secs(10), |s| {
+        s.records
+            .iter()
+            .any(|r| r.notice.id == "ext-1" && r.sequence == 1 && r.state == WireRecordState::Applied)
+    })
+    .await?;
+
+    // Hold fence, add 1s reminder, wait for it to enqueue as Queued sequence 2.
+    assert_eq!(call(h, "hold", |_| {}).await?.code, "ok");
+    assert_eq!(
+        call(h, "reminder.add", |r| {
+            r.reminder = Some(sanctuary_wire::Reminder {
+                id: "gaprem".to_owned(),
+                prompt: "suppressed-middle".to_owned(),
+                every_seconds: 1,
+                ..Default::default()
+            });
+        })
+        .await?
+        .code,
+        "ok"
+    );
+    wait_state(h, Duration::from_secs(10), |s| {
+        s.records.iter().any(|r| {
+            r.sequence == 2
+                && r.state == WireRecordState::Queued
+                && r.internal_origin
+                    .as_ref()
+                    .is_some_and(|o| o.kind == "reminder" && o.origin_id == "gaprem")
+        })
+    })
+    .await?;
+
+    // Remove reminder: sequence 2 becomes Applied + suppressed without writing to runner.
+    assert_eq!(
+        call(h, "reminder.remove", |r| r.reminder_id = "gaprem".to_owned())
+            .await?
+            .code,
+        "ok"
+    );
+    let after_rm = status(h).await?.state;
+    let suppressed_id = after_rm
+        .records
+        .iter()
+        .find(|r| r.sequence == 2 && r.state == WireRecordState::Applied && r.suppressed)
+        .map(|r| r.notice.id.clone())
+        .ok_or_else(|| format!("expected sequence 2 marked Applied + suppressed: {:?}", after_rm.records))?;
+
+    // Enqueue external sequence 3 and release fence: sequence 3 MUST deliver cleanly
+    // across the suppressed sequence gap with fence remaining Open!
+    assert_eq!(enqueue(h, "ext-3", "after-gap-live").await?.code, "ok");
+    assert_eq!(call(h, "release", |_| {}).await?.code, "ok");
+    let final_state = wait_state(h, Duration::from_secs(10), |s| {
+        s.records
+            .iter()
+            .any(|r| r.notice.id == "ext-3" && r.sequence == 3 && r.state == WireRecordState::Applied)
+    })
+    .await?;
+    assert_eq!(final_state.fence, Some(WireFence::Open));
+    let obs = call(h, "observe", |_| {}).await?;
+    assert_eq!(
+        obs.runner.as_ref().map(|r| r.writes),
+        Some(2),
+        "runner must record exactly 2 writes (seq 1 and seq 3), got: {:?}",
+        obs.runner
+    );
+    let runner_out = obs
+        .runner
+        .as_ref()
+        .map(|r| String::from_utf8_lossy(&r.data).into_owned())
+        .unwrap_or_default();
+    assert!(runner_out.contains("ext-1"), "missing seq 1 in runner output: {runner_out}");
+    assert!(runner_out.contains("ext-3"), "missing seq 3 in runner output: {runner_out}");
+    assert!(
+        !runner_out.contains(&suppressed_id),
+        "suppressed sequence 2 ({suppressed_id}) leaked to runner: {runner_out}"
+    );
+    stop(host).await?;
+    Ok(())
+}

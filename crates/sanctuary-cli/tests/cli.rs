@@ -2275,3 +2275,170 @@ fn gate2_refused_detached_cross_root_start_does_not_pollute_canonical_home()
         .output();
     Ok(())
 }
+
+// Claim (DIR-239): (1) `inspect --execution <missing>` without `--home` probes
+// local, canonical shared (`/opt/curator/run`), and legacy shared (`/opt/haligward/run`)
+// in discovery order and reports ALL probed paths + states on failure; `--home`
+// limits probing strictly to the local path. (2) `start --plan <legacy plan.json>`
+// for a headless seat injects canonical `CURATOR_HOST_EXECUTION=<seat>` into the
+// spawned child even when `plan.json` only carries `HALIGWARD_SESSION_EXECUTION`,
+// while preserving compatibility aliases and other `plan.env` variables.
+#[test]
+fn dir239_inspect_unavailable_lists_all_probed_paths_and_headless_start_exports_execution()
+-> Result<(), Box<dyn std::error::Error>> {
+    use std::time::{Duration, Instant};
+
+    let tmp = tempfile::Builder::new()
+        .prefix("dir239-cli-")
+        .tempdir_in("/tmp")?;
+    let home = tmp.path().join("home");
+    let bin = env!("CARGO_BIN_EXE_curator-host");
+    let missing = "dir239-absent-seat";
+
+    // 1a. Multi-candidate inspect failure lists all 3 probed paths in discovery order.
+    let inspect_multi = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_HOME", &home)
+        .args(["inspect", "--execution", missing])
+        .output()?;
+    assert!(
+        !inspect_multi.status.success(),
+        "inspect on absent seat unexpectedly succeeded"
+    );
+    let multi_err = String::from_utf8_lossy(&inspect_multi.stderr);
+    let local_sock = home.join("sessions").join(missing).join("host.sock");
+    let canonical_sock = format!("/opt/curator/run/{missing}/host.sock");
+    let legacy_sock = format!("/opt/haligward/run/{missing}/host.sock");
+    assert!(
+        multi_err.contains("host_unavailable: no live host socket found (probed:"),
+        "expected multi-path host_unavailable summary, got: {multi_err}"
+    );
+    let pos_local = multi_err
+        .find(&format!("{} (absent)", local_sock.display()))
+        .ok_or_else(|| format!("missing local probed path in stderr: {multi_err}"))?;
+    let pos_canon = multi_err
+        .find(&format!("{canonical_sock} (absent)"))
+        .ok_or_else(|| format!("missing canonical shared probed path in stderr: {multi_err}"))?;
+    let pos_legacy = multi_err
+        .find(&format!("{legacy_sock} (absent)"))
+        .ok_or_else(|| format!("missing legacy shared probed path in stderr: {multi_err}"))?;
+    assert!(
+        pos_local < pos_canon && pos_canon < pos_legacy,
+        "probed paths out of discovery order: {multi_err}"
+    );
+
+    // 1b. Explicit `--home` probes ONLY the local socket path.
+    let inspect_local = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "inspect",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            missing,
+        ])
+        .output()?;
+    assert!(!inspect_local.status.success());
+    let local_err = String::from_utf8_lossy(&inspect_local.stderr);
+    assert!(
+        local_err.contains(&format!("host_unavailable: {} is absent", local_sock.display())),
+        "expected single-path local absent diagnostic, got: {local_err}"
+    );
+    assert!(
+        !local_err.contains("/opt/curator/run") && !local_err.contains("/opt/haligward/run"),
+        "explicit --home leaked shared paths: {local_err}"
+    );
+
+    // 2. Headless `start --plan <legacy plan.json>` exports canonical CURATOR_HOST_EXECUTION.
+    let seat = "dir239-headless";
+    let env_file = tmp.path().join("headless-env.txt");
+    let plan_file = tmp.path().join("legacy-plan.json");
+    let script = format!(
+        "printf 'CUR=%s\\nHAL=%s\\nKEEP=%s\\n' \"$CURATOR_HOST_EXECUTION\" \"$HALIGWARD_SESSION_EXECUTION\" \"$CUSTOM_KEEP\" > '{}'; printf '{{\"kind\":\"ready\"}}\\n'; exec /bin/cat >/dev/null",
+        env_file.display()
+    );
+    let plan = serde_json::json!({
+        "binary": "/bin/sh",
+        "args": ["-c", script],
+        "cwd": tmp.path().to_string_lossy(),
+        "env": [
+            "PATH=/usr/bin:/bin",
+            format!("HALIGWARD_SESSION_EXECUTION={seat}"),
+            "CUSTOM_KEEP=legacy-ok"
+        ]
+    });
+    std::fs::write(&plan_file, serde_json::to_vec(&plan)?)?;
+
+    let start = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "start",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+            "--mode",
+            "headless",
+            "--adapter",
+            "json-fixture",
+            "--workspace",
+            &tmp.path().to_string_lossy(),
+            "--plan",
+            &plan_file.to_string_lossy(),
+            "--auto-supervisor-hook=false",
+            "--detach",
+        ])
+        .output()?;
+    assert!(
+        start.status.success(),
+        "headless start failed: stderr={}",
+        String::from_utf8_lossy(&start.stderr)
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let body = loop {
+        if let Ok(text) = std::fs::read_to_string(&env_file)
+            && text.contains("KEEP=")
+        {
+            break text;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "headless child did not write env file within 5s"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+
+    let _ = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "stop",
+            "--home",
+            &home.to_string_lossy(),
+            "--execution",
+            seat,
+        ])
+        .output();
+
+    assert!(
+        body.contains(&format!("CUR={seat}\n")),
+        "headless child missing canonical CURATOR_HOST_EXECUTION={seat}: {body}"
+    );
+    assert!(
+        body.contains(&format!("HAL={seat}\n")),
+        "headless child lost legacy HALIGWARD_SESSION_EXECUTION: {body}"
+    );
+    assert!(
+        body.contains("KEEP=legacy-ok\n"),
+        "headless child lost restored plan.env entry: {body}"
+    );
+    Ok(())
+}

@@ -1040,3 +1040,88 @@ fn goal_status_active_objective_tracks_active_step_and_fallbacks() {
     g.current_index = 0;
     assert_eq!(g.active_objective(), "SPEC_FALLBACK");
 }
+
+#[test]
+fn internal_notice_origin_roundtrip_and_omission_parity() -> TestResult {
+    // Positive: exact internal origin metadata round-trips cleanly on Record and InteractiveQueueItem.
+    let nudge = InternalNoticeOrigin::goal_nudge("goal-1", 3, 0);
+    let step = InternalNoticeOrigin::goal_step("goal-1", 3, 1);
+    let rem = InternalNoticeOrigin::reminder("rem-a", 7);
+    let mut rem_inv = rem.clone();
+    rem_inv.invalidated = true;
+    for origin in [&nudge, &step, &rem, &rem_inv] {
+        assert!(origin.is_valid(), "{origin:?}");
+        let encoded = to_go_json(origin)?;
+        let decoded: InternalNoticeOrigin = serde_json::from_str(&encoded)?;
+        assert_eq!(&decoded, origin);
+    }
+    assert!(!to_go_json(&rem)?.contains("invalidated"));
+    assert!(to_go_json(&rem_inv)?.contains("\"invalidated\":true"));
+    assert!(!InternalNoticeOrigin::default().is_valid());
+    let rec = Record {
+        notice: Notice {
+            id: "nudge-1".into(),
+            prompt: "continue".into(),
+            ..Notice::default()
+        },
+        internal_origin: Some(nudge.clone()),
+        suppressed: true,
+        ..Record::default()
+    };
+    let rec_json = to_go_json(&rec)?;
+    assert!(rec_json.contains("\"internal_origin\""));
+    assert!(rec_json.contains("\"suppressed\":true"));
+    let rec_back: Record = serde_json::from_str(&rec_json)?;
+    assert_eq!(rec_back.internal_origin, Some(nudge));
+    assert!(rec_back.suppressed);
+
+    // Omission parity: default/external Record, InteractiveQueueItem, GoalStatus,
+    // Reminder, and State omit all additive provenance/generation fields.
+    let ext_rec_json = to_go_json(&Record {
+        notice: Notice {
+            id: "nudge-manual-1".into(),
+            prompt: "manual".into(),
+            ..Notice::default()
+        },
+        ..Record::default()
+    })?;
+    assert!(!ext_rec_json.contains("internal_origin"), "{ext_rec_json}");
+    assert!(!ext_rec_json.contains("suppressed"), "{ext_rec_json}");
+    let ext_iq_json = to_go_json(&InteractiveQueueItem {
+        id: "iq-1".into(),
+        prompt: "manual".into(),
+        ..InteractiveQueueItem::default()
+    })?;
+    assert!(!ext_iq_json.contains("internal_origin"), "{ext_iq_json}");
+    let goal_json = to_go_json(&GoalStatus::default())?;
+    assert!(!goal_json.contains("generation"), "{goal_json}");
+    let rem_json = to_go_json(&Reminder::default())?;
+    assert!(!rem_json.contains("generation"), "{rem_json}");
+    // Copying a `Reminder` with host-assigned `generation > 0` from `reminder.list`
+    // into a typed `reminder.add` Request MUST omit `generation` on the wire so
+    // `strict::reminder` accepts the round-trip cleanly.
+    let listed_rem = Reminder {
+        id: "r-listed".into(),
+        prompt: "check".into(),
+        every_seconds: 60,
+        enabled: true,
+        generation: 4,
+        ..Reminder::default()
+    };
+    assert!(to_go_json(&listed_rem)?.contains("\"generation\":4"));
+    let add_req = Request {
+        op: "reminder.add".into(),
+        reminder: Some(listed_rem.clone()),
+        ..Request::default()
+    };
+    let add_req_json = to_go_json(&add_req)?;
+    assert!(!add_req_json.contains("generation"), "{add_req_json}");
+    let decoded_req: Request = serde_json::from_str(&add_req_json)?;
+    assert_eq!(
+        decoded_req.reminder.as_ref().map(|r| (r.id.as_str(), r.generation)),
+        Some(("r-listed", 0))
+    );
+    let state_json = to_go_json(&State::default())?;
+    assert!(!state_json.contains("internal_gen_seq"), "{state_json}");
+    Ok(())
+}

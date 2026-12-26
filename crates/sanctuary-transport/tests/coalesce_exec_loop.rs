@@ -462,27 +462,36 @@ async fn hs_rshell_017_interactive_and_headless_coalesce_to_latest() -> TestResu
     let _ = common::stop(nh).await?;
 
     // C. Headless `enqueue_reminder_record` caller of `replace_queued_record`:
-    // pre-seed `[Applied, Unknown, Queued]` reminder records for `rem-tick-*` under a held
-    // fence, arm a 1s recurring reminder with id `tick`, and verify firing replaces ONLY
-    // the `Queued` record in place while preserving `Applied`, `Unknown`, and `sequence`!
+    // pre-seed `[Applied, Unknown, Queued]` reminder records carrying exact
+    // `internal_origin` for `(tick, gen=1)` plus an untagged user notice literally
+    // named `rem-tick-9-9999` under a held fence, arm `(tick, gen=1)` due now,
+    // and verify firing replaces ONLY the exact-origin `Queued` record in place
+    // while preserving `Applied`, `Unknown`, the untagged user notice, and `sequence`!
     let rcfg = common::cfg(home.path(), "coal-rem")?;
     let rstore = SessionStore::open(&rcfg.state_dir)?;
     let rsel = rcfg.selection.clone();
+    let tick_origin = sanctuary_wire::InternalNoticeOrigin::reminder("tick", 1);
     let rem_applied = Notice {
-        id: "rem-tick-1-1000".into(),
-        reference: "rem-tick-1-1000".into(),
+        id: "rem-tick-g1-1-1000".into(),
+        reference: "rem-tick-g1-1-1000".into(),
         prompt: "old-applied".into(),
         ..Notice::default()
     };
     let rem_unknown = Notice {
-        id: "rem-tick-2-2000".into(),
-        reference: "rem-tick-2-2000".into(),
+        id: "rem-tick-g1-2-2000".into(),
+        reference: "rem-tick-g1-2-2000".into(),
         prompt: "old-unknown".into(),
         ..Notice::default()
     };
+    let rem_user_lookalike = Notice {
+        id: "rem-tick-9-9999".into(),
+        reference: "rem-tick-9-9999".into(),
+        prompt: "user-owned-lookalike".into(),
+        ..Notice::default()
+    };
     let rem_queued = Notice {
-        id: "rem-tick-3-3000".into(),
-        reference: "rem-tick-3-3000".into(),
+        id: "rem-tick-g1-3-3000".into(),
+        reference: "rem-tick-g1-3-3000".into(),
         prompt: "old-queued".into(),
         ..Notice::default()
     };
@@ -492,15 +501,28 @@ async fn hs_rshell_017_interactive_and_headless_coalesce_to_latest() -> TestResu
         adapter: rcfg.adapter.clone(),
         selection: rsel.clone(),
         epoch: 1,
-        sequence: 3,
+        sequence: 4,
+        internal_gen_seq: 1,
         fence: Some(sanctuary_wire::WireFence::Held),
         input_state: Some(sanctuary_wire::WireInputState::Idle),
+        reminders: vec![sanctuary_wire::Reminder {
+            id: "tick".into(),
+            prompt: "fresh-reminder".into(),
+            after_seconds: 1,
+            once: true,
+            enabled: true,
+            generation: 1,
+            next_fire_at: "2020-01-01T00:00:00Z".into(),
+            ..Default::default()
+        }]
+        .into(),
         records: vec![
             sanctuary_wire::Record {
                 digest: digest_notice_mode("", &rem_applied, &rsel),
                 notice: rem_applied,
                 sequence: 1,
                 state: WireRecordState::Applied,
+                internal_origin: Some(tick_origin.clone()),
                 ..Default::default()
             },
             sanctuary_wire::Record {
@@ -508,13 +530,23 @@ async fn hs_rshell_017_interactive_and_headless_coalesce_to_latest() -> TestResu
                 notice: rem_unknown,
                 sequence: 2,
                 state: WireRecordState::Unknown,
+                internal_origin: Some(tick_origin.clone()),
+                ..Default::default()
+            },
+            sanctuary_wire::Record {
+                digest: digest_notice_mode("", &rem_user_lookalike, &rsel),
+                notice: rem_user_lookalike,
+                sequence: 3,
+                state: WireRecordState::Queued,
+                internal_origin: None,
                 ..Default::default()
             },
             sanctuary_wire::Record {
                 digest: digest_notice_mode("", &rem_queued, &rsel),
                 notice: rem_queued,
-                sequence: 3,
+                sequence: 4,
                 state: WireRecordState::Queued,
+                internal_origin: Some(tick_origin),
                 ..Default::default()
             },
         ]
@@ -524,32 +556,23 @@ async fn hs_rshell_017_interactive_and_headless_coalesce_to_latest() -> TestResu
     rstore.write(&rem_seed)?;
     drop(rstore);
     let rh = common::start(rcfg.clone()).await?;
-    let add_rem = common::call(&rcfg, "reminder.add", |r| {
-        r.reminder = Some(sanctuary_wire::Reminder {
-            id: "tick".into(),
-            prompt: "fresh-reminder".into(),
-            after_seconds: 1,
-            once: true,
-            enabled: true,
-            ..Default::default()
-        });
-    })
-    .await?;
-    assert_eq!(add_rem.code, "ok");
     let after_rem = common::wait_state(&rcfg, Duration::from_secs(6), |s| {
         s.records
-            .get(2)
+            .get(3)
             .is_some_and(|rec| rec.notice.prompt == "fresh-reminder")
     })
     .await?;
-    assert_eq!(after_rem.records.len(), 3);
-    assert_eq!(after_rem.sequence, 3, "reminder replacement must preserve global sequence");
+    assert_eq!(after_rem.records.len(), 4);
+    assert_eq!(after_rem.sequence, 4, "reminder replacement must preserve global sequence");
     assert_eq!(after_rem.records[0].state, WireRecordState::Applied);
     assert_eq!(after_rem.records[0].notice.prompt, "old-applied");
     assert_eq!(after_rem.records[1].state, WireRecordState::Unknown);
     assert_eq!(after_rem.records[1].notice.prompt, "old-unknown");
-    assert_eq!(after_rem.records[2].sequence, 3);
     assert_eq!(after_rem.records[2].state, WireRecordState::Queued);
+    assert_eq!(after_rem.records[2].notice.prompt, "user-owned-lookalike");
+    assert!(after_rem.records[2].internal_origin.is_none());
+    assert_eq!(after_rem.records[3].sequence, 4);
+    assert_eq!(after_rem.records[3].state, WireRecordState::Queued);
     let _ = common::stop(rh).await?;
 
     // D. Mixed-state `[Unknown, Applied, Queued]` replacement: distinguishes total

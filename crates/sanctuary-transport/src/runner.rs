@@ -239,6 +239,9 @@ impl RunnerServer {
                         command.env(k, v);
                     }
                 }
+                if !cfg.execution.is_empty() {
+                    command.env("CURATOR_HOST_EXECUTION", &cfg.execution);
+                }
                 let mut child = command
                     .spawn()
                     .map_err(|e| TransportError::coded("child_start_failed", e.to_string()))?;
@@ -619,13 +622,10 @@ async fn write(shared: &Arc<RunnerShared>, id: u64, req: &RunnerRequest) -> Runn
             };
             return shared.snapshot(&st, code);
         }
-        // Strictly monotonic: next sequence, or a fresh runner adopting the
-        // host's monotonic base on its very first write.
-        let monotonic = if st.total_writes == 0 {
-            req.sequence > st.last_seq
-        } else {
-            st.last_seq.checked_add(1) == Some(req.sequence)
-        };
+        // Strictly monotonic: each new write advances `last_seq` (allowing
+        // mailbox sequences suppressed without a runner write to be skipped),
+        // while refusing any non-increasing or replayed sequence.
+        let monotonic = req.sequence > st.last_seq;
         if st.blocked
             || st.exited
             || req.sequence == 0
@@ -972,6 +972,123 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|e| *e)).await??;
         assert!(server.shared.lock().exited);
         assert!(!signal_child(&server.shared, nix::sys::signal::Signal::SIGKILL), "signalled a reaped PID");
+        server.shutdown().await;
+        Ok(())
+    }
+
+    // Claim (DIR-239): spawning a headless runner from a plan exports canonical
+    // `CURATOR_HOST_EXECUTION=<cfg.execution>` (overriding any stale value in
+    // `plan.env`) while preserving compatibility aliases and restored plan env.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runner_exports_canonical_curator_host_execution_and_preserves_plan_env() -> TestResult
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new().prefix("renv-").tempdir_in("/tmp")?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let env_out = dir.path().join("child-env.txt");
+        let script = format!(
+            "printf 'CUR=%s\\nHAL=%s\\nKEEP=%s\\n' \"$CURATOR_HOST_EXECUTION\" \"$HALIGWARD_SESSION_EXECUTION\" \"$CUSTOM_KEEP\" > '{}'; /bin/sleep 10",
+            env_out.display()
+        );
+        let server = RunnerServer::start(RunnerConfig {
+            socket: dir.path().join("r.sock"),
+            execution: "target-seat".to_owned(),
+            plan: Some(RunnerPlan {
+                binary: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), script].into(),
+                cwd: dir.path().display().to_string(),
+                env: vec![
+                    "PATH=/usr/bin:/bin".to_owned(),
+                    "HALIGWARD_SESSION_EXECUTION=target-seat".to_owned(),
+                    "CURATOR_HOST_EXECUTION=stale-wrong-seat".to_owned(),
+                    "CUSTOM_KEEP=preserved".to_owned(),
+                ]
+                .into(),
+            }),
+            io_timeout: Duration::from_secs(3),
+            stop_signal: "term".to_owned(),
+        })
+        .await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let body = loop {
+            if let Ok(text) = std::fs::read_to_string(&env_out)
+                && text.contains("KEEP=")
+            {
+                break text;
+            }
+            if std::time::Instant::now() > deadline {
+                server.shutdown().await;
+                return Err("runner child did not dump env within 5s".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        server.shutdown().await;
+        assert!(
+            body.contains("CUR=target-seat\n"),
+            "expected canonical CURATOR_HOST_EXECUTION=target-seat, got: {body}"
+        );
+        assert!(
+            body.contains("HAL=target-seat\n"),
+            "expected preserved HALIGWARD_SESSION_EXECUTION, got: {body}"
+        );
+        assert!(
+            body.contains("KEEP=preserved\n"),
+            "expected preserved plan.env entry, got: {body}"
+        );
+        Ok(())
+    }
+
+    // Claim (DIR-239): runner write continuity skips suppressed mailbox sequences
+    // (`1 -> 3`) while preserving idempotent replay (`1` same digest), payload
+    // conflict (`1` altered digest), and non-increasing refusal (`2 <= last_seq`).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runner_write_allows_monotonic_gap_and_refuses_stale_replays() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new().prefix("rseq-").tempdir_in("/tmp")?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let sock = dir.path().join("r.sock");
+        let server = RunnerServer::start(RunnerConfig {
+            socket: sock.clone(),
+            execution: "seq-gap".to_owned(),
+            plan: None,
+            io_timeout: Duration::from_secs(3),
+            stop_signal: "term".to_owned(),
+        })
+        .await?;
+        let mut client = RunnerClient::dial(&sock, Duration::from_secs(3)).await?;
+        let claim = client
+            .call(&RunnerRequest {
+                op: "claim".into(),
+                execution: "seq-gap".into(),
+                epoch: 1,
+                ..RunnerRequest::default()
+            })
+            .await?;
+        assert_eq!(claim.code, "ok");
+
+        let write_seq = |seq: u64, payload: &[u8]| RunnerRequest {
+            op: "write".into(),
+            execution: "seq-gap".into(),
+            epoch: 1,
+            sequence: seq,
+            data: payload.to_vec().into(),
+            ..RunnerRequest::default()
+        };
+        let r1 = client.call(&write_seq(1, b"{\"id\":\"n1\"}\n")).await?;
+        assert_eq!(r1.code, "written");
+        // Skip suppressed sequence 2 and write sequence 3 directly.
+        let r3 = client.call(&write_seq(3, b"{\"id\":\"n3\"}\n")).await?;
+        assert_eq!(r3.code, "written");
+        // Idempotent replay of 1 with same payload succeeds; altered payload conflicts.
+        let r1_same = client.call(&write_seq(1, b"{\"id\":\"n1\"}\n")).await?;
+        assert_eq!(r1_same.code, "written");
+        let r1_diff = client.call(&write_seq(1, b"{\"id\":\"n1-tampered\"}\n")).await?;
+        assert_eq!(r1_diff.code, "sequence_conflict");
+        // Replaying skipped sequence 2 (<= last_seq = 3) is refused fail-closed.
+        let r2_stale = client.call(&write_seq(2, b"{\"id\":\"n2\"}\n")).await?;
+        assert_eq!(r2_stale.code, "write_refused");
+
+        drop(client);
         server.shutdown().await;
         Ok(())
     }

@@ -26,9 +26,9 @@ use sanctuary_core::{
 use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
     GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep, IngressEvent,
-    IngressStatus, InteractiveQueueItem, MAX_FRAME_BYTES, MAX_RECORDS, ModelSwitchControl, Notice,
-    PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase, QueueStarvationFinding, Record, Reminder, Request,
-    Response, RunnerRequest, RunnerResponse,
+    IngressStatus, InteractiveQueueItem, InternalNoticeOrigin, MAX_FRAME_BYTES, MAX_RECORDS,
+    ModelSwitchControl, Notice, PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase,
+    QueueStarvationFinding, Record, Reminder, Request, Response, RunnerRequest, RunnerResponse,
     Selection, StartupAttachments, State, UnstuckEvent, WaitDelivery, WakeEvent, WakeHook,
     WireAccessMode, WireFence, WireGoalState, WireGoalStepState, WireInputState,
     WireInteractiveBackend, WireInteractiveDelivery, WireMode, WireRecordState, digest_notice_mode,
@@ -82,11 +82,14 @@ pub(crate) const DEFAULT_SUPERVISOR_EVENTS: [&str; 3] =
     ["intervention_needed", "goal_stalled", "goal_completed"];
 
 /// Identity of the goal step a `CheckCmd` / advance was evaluated for. A
-/// result is applied only while the active goal still has this id and index.
+/// Identity of an active goal step. A background `check_cmd` or nudge
+/// result is applied only while the active goal still has this id, index,
+/// and generation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GoalTag {
     pub id: String,
     pub index: i64,
+    pub generation: u64,
 }
 
 impl GoalTag {
@@ -94,11 +97,14 @@ impl GoalTag {
         Self {
             id: goal.spec.id.clone(),
             index: goal.current_index,
+            generation: goal.generation,
         }
     }
 
     fn matches(&self, goal: &GoalStatus) -> bool {
-        goal.spec.id == self.id && goal.current_index == self.index
+        goal.spec.id == self.id
+            && goal.current_index == self.index
+            && goal.generation == self.generation
     }
 }
 
@@ -227,7 +233,7 @@ pub(crate) struct Inner {
     /// hook's delivery. Hooks loaded from disk are generation 0.
     hook_gen: HashMap<String, u64>,
     hook_gen_next: u64,
-    reminders_inflight: HashSet<String>,
+    reminders_inflight: HashSet<(String, u64)>,
     background: i64,
     last_descendant_poll: Option<Instant>,
     last_descendant_pid: i64,
@@ -800,14 +806,20 @@ impl Inner {
             }
         }
         let mut merged = Vec::new();
-        if reconcile_keyed_duplicates_in_state(
+        if reconcile_unprotected_interactive_in_state(
             &mut self.state,
             None,
             &self.uncertain_items,
             &self.submit_uncertain_items,
+            &self.first_pending_origin,
+            now_mono,
+            now_wall_ms,
             &mut merged,
         ) {
-            apply_reconciled_tracking(self, &merged, now_mono);
+            if !merged.is_empty() {
+                apply_reconciled_tracking(self, &merged, now_mono);
+            }
+            self.prune_tracking();
         }
         Ok(())
     }
@@ -1184,6 +1196,483 @@ fn is_interactive_item_protected(
         .any(|entry| pending_submit_item_matches(entry, item))
 }
 
+fn is_interactive_item_in_flight(
+    s: &State,
+    item: &InteractiveQueueItem,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    uncertain: &HashSet<String>,
+    submit_uncertain: &HashSet<String>,
+) -> bool {
+    if is_interactive_item_protected(s, item, active_claim, uncertain, submit_uncertain) {
+        return true;
+    }
+    s.exclusive_consumer.as_ref().is_some_and(|ec| {
+        !ec.active_turn_id.is_empty()
+            && ec.active_turn_id == item.id
+            && (ec.active_turn_rev == 0 || ec.active_turn_rev == item.rev)
+    })
+}
+
+fn next_internal_gen(s: &mut State) -> Result<u64, TransportError> {
+    let mut high = s.internal_gen_seq;
+    if let Some(goal) = &s.goal {
+        high = high.max(goal.generation);
+    }
+    for rem in s.reminders.iter() {
+        high = high.max(rem.generation);
+    }
+    for rec in s.records.iter() {
+        if let Some(origin) = &rec.internal_origin {
+            high = high.max(origin.generation);
+        }
+    }
+    for item in s.pending_interactive.iter() {
+        if let Some(origin) = &item.internal_origin {
+            high = high.max(origin.generation);
+        }
+    }
+    let next = high
+        .checked_add(1)
+        .ok_or_else(|| coded("sequence_exhausted"))?;
+    s.internal_gen_seq = next;
+    Ok(next)
+}
+
+fn goal_origin_is_obsolete(goal: Option<&GoalStatus>, origin: &InternalNoticeOrigin) -> bool {
+    if !matches!(origin.kind.as_str(), "goal_nudge" | "goal_step") {
+        return false;
+    }
+    let Some(goal) = goal else {
+        return true;
+    };
+    if goal.completed
+        || matches!(
+            goal.state,
+            WireGoalState::Completed | WireGoalState::Satisfied
+        )
+    {
+        return true;
+    }
+    if goal.spec.id != origin.origin_id || goal.generation != origin.generation {
+        return true;
+    }
+    origin
+        .step_index
+        .is_some_and(|idx| idx != goal.current_index)
+}
+
+fn internal_origin_is_obsolete_in_state(
+    goal: Option<&GoalStatus>,
+    origin: &InternalNoticeOrigin,
+) -> bool {
+    match origin.kind.as_str() {
+        "goal_nudge" | "goal_step" => goal_origin_is_obsolete(goal, origin),
+        "reminder" => origin.invalidated,
+        _ => false,
+    }
+}
+
+fn internal_origin_is_obsolete_for_enqueue(s: &State, origin: &InternalNoticeOrigin) -> bool {
+    match origin.kind.as_str() {
+        "goal_nudge" | "goal_step" => goal_origin_is_obsolete(s.goal.as_ref(), origin),
+        "reminder" => {
+            origin.invalidated
+                || !s
+                    .reminders
+                    .iter()
+                    .any(|r| r.id == origin.origin_id && r.generation == origin.generation)
+        }
+        _ => false,
+    }
+}
+
+/// Preserves `HS-RSHELL-014` / `HS-FCORE-039` starvation episode continuity when
+/// interactive items are suppressed: clears `s.starvation` if the queue empties
+/// or the oldest surviving item is healthy, and transfers `oldest_item_id` (and
+/// `oldest_age_ms`) while preserving the active episode & escalation identity
+/// when surviving items remain starved.
+fn reconcile_starvation_after_interactive_prune(
+    s: &mut State,
+    first_pending_origin: &HashMap<String, (Instant, u64)>,
+    now_mono: Instant,
+    now_wall_ms: u64,
+) {
+    if s.pending_interactive.is_empty() {
+        s.starvation = None;
+        return;
+    }
+    let needs_rebind = s.starvation.as_ref().is_some_and(|finding| {
+        !s.pending_interactive
+            .iter()
+            .any(|i| i.id == finding.oldest_item_id)
+    });
+    if !needs_rebind {
+        return;
+    }
+    let mut best: Option<(String, u64)> = None;
+    for item in s.pending_interactive.iter() {
+        let age = if let Some((anchor, prior_ms)) = first_pending_origin.get(&item.id) {
+            let delta = u64::try_from(now_mono.saturating_duration_since(*anchor).as_millis())
+                .unwrap_or(u64::MAX);
+            prior_ms.saturating_add(delta)
+        } else {
+            util::ms_from_rfc3339(&item.first_pending_at)
+                .or_else(|| util::ms_from_rfc3339(&item.created_at))
+                .map_or(0, |ts| now_wall_ms.saturating_sub(ts))
+        };
+        if best.as_ref().is_none_or(|(_, best_age)| age > *best_age) {
+            best = Some((item.id.clone(), age));
+        }
+    }
+    match best {
+        Some((surviving_id, surviving_age))
+            if core::classify_queue_health(Some(surviving_age))
+                == sanctuary_core::QueueHealth::Starved =>
+        {
+            if let Some(finding) = s.starvation.as_mut() {
+                finding.oldest_item_id = surviving_id;
+                finding.oldest_age_ms = surviving_age;
+            }
+        }
+        _ => {
+            s.starvation = None;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn suppress_obsolete_interactive_with_claim(
+    s: &mut State,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    uncertain: &HashSet<String>,
+    submit_uncertain: &HashSet<String>,
+    first_pending_origin: &HashMap<String, (Instant, u64)>,
+    now_mono: Instant,
+    now_wall_ms: u64,
+    predicate: impl Fn(&InternalNoticeOrigin) -> bool,
+) -> usize {
+    let protected_items: HashSet<(String, u64)> = s
+        .pending_interactive
+        .iter()
+        .filter(|item| {
+            is_interactive_item_in_flight(s, item, active_claim, uncertain, submit_uncertain)
+        })
+        .map(|item| (item.id.clone(), item.rev))
+        .collect();
+    let before = s.pending_interactive.len();
+    s.pending_interactive.make_mut().retain(|item| {
+        if !item.internal_origin.as_ref().is_some_and(&predicate) {
+            return true;
+        }
+        protected_items.contains(&(item.id.clone(), item.rev))
+    });
+    let removed = before.saturating_sub(s.pending_interactive.len());
+    if removed > 0 {
+        prune_stale_pending_submits(s);
+        reconcile_starvation_after_interactive_prune(
+            s,
+            first_pending_origin,
+            now_mono,
+            now_wall_ms,
+        );
+    }
+    removed
+}
+
+/// Suppresses provably obsolete internally generated queued notices matching
+/// `predicate` across both headless `records` and interactive `pending_interactive`:
+/// - Headless: transitions ONLY `Queued` records through Lean-verified
+///   `core::mark_applied` with `suppressed = true` (leaving v3/v4 `outcome`
+///   untouched so v1/v2 `validate_state` stays strictly preserved). `Unknown`
+///   (in-flight), `Applied`, and external (`internal_origin == None`) records
+///   are never modified.
+/// - Interactive: removes ONLY unprotected queued items. Claimed, pasted/
+///   submit-pending, uncertain, active-turn, and external (`None`) items are
+///   preserved.
+fn suppress_obsolete_queued_with_claim(
+    inner: &Inner,
+    s: &mut State,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    predicate: impl Fn(&InternalNoticeOrigin) -> bool,
+) -> Result<usize, TransportError> {
+    let mut suppressed = 0usize;
+    let queued_indices: Vec<usize> = s
+        .records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| {
+            r.state == WireRecordState::Queued && r.internal_origin.as_ref().is_some_and(&predicate)
+        })
+        .map(|(idx, _)| idx)
+        .collect();
+    for idx in queued_indices {
+        let next = core::mark_applied(mailbox_applied_total_of(s)).map_err(core_err)?;
+        let rec = &mut s.records.make_mut()[idx];
+        rec.state = WireRecordState::Applied;
+        rec.suppressed = true;
+        s.sequence = next.sequence;
+        let total_applied = u32::try_from(
+            s.records
+                .iter()
+                .filter(|r| r.state == WireRecordState::Applied)
+                .count(),
+        )
+        .unwrap_or(u32::MAX);
+        if total_applied != next.applied_count {
+            return Err(coded("state_corrupt"));
+        }
+        suppressed += 1;
+    }
+
+    let removed_interactive = suppress_obsolete_interactive_with_claim(
+        s,
+        active_claim,
+        &inner.uncertain_items,
+        &inner.submit_uncertain_items,
+        &inner.first_pending_origin,
+        Instant::now(),
+        util::now_ms(),
+        predicate,
+    );
+    suppressed += removed_interactive;
+    Ok(suppressed)
+}
+
+fn suppress_obsolete_queued(
+    inner: &Inner,
+    s: &mut State,
+    predicate: impl Fn(&InternalNoticeOrigin) -> bool,
+) -> Result<usize, TransportError> {
+    suppress_obsolete_queued_with_claim(inner, s, inner.active_claim.as_ref(), predicate)
+}
+
+fn suppress_obsolete_goal_notices(inner: &Inner, s: &mut State) -> Result<usize, TransportError> {
+    let goal = s.goal.clone();
+    suppress_obsolete_queued(inner, s, |origin| {
+        goal_origin_is_obsolete(goal.as_ref(), origin)
+    })
+}
+
+fn suppress_obsolete_reminder_notices(
+    inner: &Inner,
+    s: &mut State,
+    invalidated: &[(String, u64)],
+) -> Result<usize, TransportError> {
+    if invalidated.is_empty() {
+        return Ok(0);
+    }
+    let matches_invalidated = |origin: &InternalNoticeOrigin| {
+        origin.kind == "reminder"
+            && invalidated
+                .iter()
+                .any(|(id, generation)| origin.origin_id == *id && origin.generation == *generation)
+    };
+    let suppressed = suppress_obsolete_queued(inner, s, matches_invalidated)?;
+    // Durably latch `invalidated = true` on any surviving (protected in-flight)
+    // interactive reminder items matching the invalidated `(id, generation)` so
+    // un-acked claim release or restart suppresses them while distinguishing
+    // naturally retired one-shot reminders (`invalidated == false`).
+    for item in s.pending_interactive.make_mut().iter_mut() {
+        if let Some(origin) = item.internal_origin.as_mut()
+            && matches_invalidated(origin)
+        {
+            origin.invalidated = true;
+        }
+    }
+    Ok(suppressed)
+}
+
+/// Atomically reconciles any unprotected duplicate interactive reminder items
+/// sharing the exact same live `(origin_id, generation)` (e.g. after claim
+/// release or startup restore), keeping the latest revision and earliest
+/// `first_pending_at` while transferring starvation tracking cleanly.
+fn reconcile_interactive_reminder_duplicates_in_state(
+    s: &mut State,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    uncertain: &HashSet<String>,
+    submit_uncertain: &HashSet<String>,
+    out_merged: &mut Vec<MergedKeyRecord>,
+) -> bool {
+    let key_of = |item: &InteractiveQueueItem| -> Option<(String, u64)> {
+        if !item.coalesce_key.is_empty() {
+            return None;
+        }
+        let origin = item.internal_origin.as_ref()?;
+        if origin.kind == "reminder" && !origin.invalidated {
+            Some((origin.origin_id.clone(), origin.generation))
+        } else {
+            None
+        }
+    };
+    let mut counts: HashMap<(String, u64), usize> = HashMap::new();
+    for item in s.pending_interactive.iter() {
+        if let Some(key) = key_of(item)
+            && !is_interactive_item_in_flight(s, item, active_claim, uncertain, submit_uncertain)
+        {
+            *counts.entry(key).or_insert(0) += 1;
+        }
+    }
+    let dup_keys: HashSet<(String, u64)> = counts
+        .into_iter()
+        .filter_map(|(k, n)| (n >= 2).then_some(k))
+        .collect();
+    if dup_keys.is_empty() {
+        return false;
+    }
+    let old = std::mem::take(s.pending_interactive.make_mut());
+    let mut grouped: HashMap<(String, u64), Vec<(usize, InteractiveQueueItem)>> = HashMap::new();
+    let mut kept: Vec<(usize, InteractiveQueueItem)> = Vec::with_capacity(old.len());
+    for (idx, item) in old.into_iter().enumerate() {
+        if let Some(key) = key_of(&item)
+            && dup_keys.contains(&key)
+            && !is_interactive_item_in_flight(s, &item, active_claim, uncertain, submit_uncertain)
+        {
+            grouped.entry(key).or_default().push((idx, item));
+        } else {
+            kept.push((idx, item));
+        }
+    }
+    let mut winners: Vec<(usize, InteractiveQueueItem)> = Vec::new();
+    for (_key, entries) in grouped {
+        let m = entries.len();
+        if m < 2 {
+            winners.extend(entries);
+            continue;
+        }
+        let earliest_pos = entries.iter().map(|(pos, _)| *pos).min().unwrap_or(0);
+        let winner_idx = entries
+            .iter()
+            .enumerate()
+            .max_by_key(|(ord, (_, e))| (e.rev, *ord))
+            .map(|(ord, _)| ord)
+            .unwrap_or(0);
+        let mut urgent = false;
+        let mut interrupt = false;
+        let mut earliest_first_at: Option<(u64, String)> = None;
+        let mut merged_ids = Vec::with_capacity(m);
+        for (_, e) in &entries {
+            urgent |= e.urgent;
+            interrupt |= e.interrupt;
+            merged_ids.push(e.id.clone());
+            let ts_str = if !e.first_pending_at.is_empty() {
+                &e.first_pending_at
+            } else {
+                &e.created_at
+            };
+            if let Some(ms) = util::ms_from_rfc3339(ts_str) {
+                if earliest_first_at.as_ref().is_none_or(|(best, _)| ms < *best) {
+                    earliest_first_at = Some((ms, ts_str.to_owned()));
+                }
+            } else if earliest_first_at.is_none() && !ts_str.is_empty() {
+                earliest_first_at = Some((u64::MAX, ts_str.to_owned()));
+            }
+        }
+        let mut winner = entries[winner_idx].1.clone();
+        winner.urgent = urgent || interrupt;
+        winner.interrupt = interrupt;
+        if let Some((_, ts)) = earliest_first_at {
+            winner.first_pending_at = ts;
+        }
+        if let Some(finding) = s.starvation.as_mut()
+            && merged_ids.iter().any(|id| id == &finding.oldest_item_id)
+        {
+            finding.oldest_item_id = winner.id.clone();
+        }
+        out_merged.push(MergedKeyRecord {
+            winner_id: winner.id.clone(),
+            winner_rev: winner.rev,
+            merged_ids,
+        });
+        winners.push((earliest_pos, winner));
+    }
+    let mut normal: Vec<(usize, InteractiveQueueItem)> = Vec::new();
+    let mut urgent_list: Vec<(usize, InteractiveQueueItem)> = Vec::new();
+    for entry in kept.into_iter().chain(winners) {
+        if entry.1.urgent {
+            urgent_list.push(entry);
+        } else {
+            normal.push(entry);
+        }
+    }
+    urgent_list.sort_by_key(|(pos, _)| *pos);
+    normal.sort_by_key(|(pos, _)| *pos);
+    let q = s.pending_interactive.make_mut();
+    for (_, item) in urgent_list.into_iter().chain(normal) {
+        q.push(item);
+    }
+    true
+}
+
+/// Unified post-ownership-end / startup interactive reconciliation:
+/// 1. Suppresses unprotected obsolete goal notices & durably invalidated reminders.
+/// 2. Reconciles unprotected keyed duplicates (`HS-RSHELL-017`).
+/// 3. Reconciles unprotected same-generation reminder duplicates.
+///
+/// Retains all durable PTY submit, uncertainty, and active-turn protections.
+#[allow(clippy::too_many_arguments)]
+fn reconcile_unprotected_interactive_in_state(
+    s: &mut State,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    uncertain: &HashSet<String>,
+    submit_uncertain: &HashSet<String>,
+    first_pending_origin: &HashMap<String, (Instant, u64)>,
+    now_mono: Instant,
+    now_wall_ms: u64,
+    out_merged: &mut Vec<MergedKeyRecord>,
+) -> bool {
+    let goal = s.goal.clone();
+    let removed = suppress_obsolete_interactive_with_claim(
+        s,
+        active_claim,
+        uncertain,
+        submit_uncertain,
+        first_pending_origin,
+        now_mono,
+        now_wall_ms,
+        |origin| internal_origin_is_obsolete_in_state(goal.as_ref(), origin),
+    );
+    let merged_keyed =
+        reconcile_keyed_duplicates_in_state(s, active_claim, uncertain, submit_uncertain, out_merged);
+    let merged_rem = reconcile_interactive_reminder_duplicates_in_state(
+        s,
+        active_claim,
+        uncertain,
+        submit_uncertain,
+        out_merged,
+    );
+    removed > 0 || merged_keyed || merged_rem
+}
+
+fn settle_reminder_in_state(
+    s: &mut State,
+    id: &str,
+    generation: u64,
+    now: u64,
+    outcome: DeliveryOutcome,
+) -> Result<(), TransportError> {
+    let list = s.reminders.make_mut();
+    let Some(idx) = list
+        .iter()
+        .position(|x| x.id == id && x.generation == generation)
+    else {
+        return Ok(());
+    };
+    let settled = core::settle_reminder(reminder_state(&list[idx]), now, outcome).map_err(core_err)?;
+    if settled.remove {
+        list.remove(idx);
+        return Ok(());
+    }
+    let x = &mut list[idx];
+    if outcome == DeliveryOutcome::Delivered {
+        x.fired_count = i64::from(settled.state.fired_count);
+        x.last_fired_at = util::rfc3339_from_ms(now);
+    }
+    if core::is_timed_reminder(settled.state) {
+        x.next_fire_at = util::rfc3339_from_ms(settled.state.next_fire_ms);
+    }
+    Ok(())
+}
+
 struct MergedKeyRecord {
     winner_id: String,
     winner_rev: u64,
@@ -1555,14 +2044,22 @@ fn try_encode_wait_offer(
     items: &[InteractiveQueueItem],
     include_combined: bool,
 ) -> Option<EncodedOffer> {
+    let wire_items: Vec<InteractiveQueueItem> = items
+        .iter()
+        .cloned()
+        .map(|mut item| {
+            item.internal_origin = None;
+            item
+        })
+        .collect();
     let delivery = WaitDelivery {
         delivery_id: delivery_id.to_owned(),
         combined: if include_combined {
-            coalesce_items(items)
+            coalesce_items(&wire_items)
         } else {
             String::new()
         },
-        items: GoSlice::from(items.to_vec()),
+        items: GoSlice::from(wire_items),
     };
     let resp = Response {
         code: "ok".to_owned(),
@@ -2675,12 +3172,26 @@ impl Host {
     /// Appends or in-place replaces a headless record via verified core
     /// verdicts (`enqueue_record` / `replace_queued_record`).
     fn enqueue_record(&self, notice: Notice) -> Result<Record, TransportError> {
+        self.enqueue_record_with_origin(notice, None)?
+            .ok_or_else(|| coded("invalid_notice"))
+    }
+
+    fn enqueue_record_with_origin(
+        &self,
+        notice: Notice,
+        internal_origin: Option<InternalNoticeOrigin>,
+    ) -> Result<Option<Record>, TransportError> {
         validate_notice(&notice).map_err(|e| match e {
             sanctuary_wire::NoticeError::InvalidCoalesceKey => coded("invalid_coalesce_key"),
             _ => coded("invalid_notice"),
         })?;
         let adapter = self.cfg.adapter.clone();
-        self.commit_admission(|_, s| {
+        let res = self.commit_admission(|_, s| {
+            if let Some(origin) = internal_origin.as_ref()
+                && internal_origin_is_obsolete_for_enqueue(s, origin)
+            {
+                return Ok(None);
+            }
             let g = guard_of(s);
             core::check_not_stop_requested(g).map_err(core_err)?;
             core::check_not_security_stopped(g).map_err(core_err)?;
@@ -2710,12 +3221,13 @@ impl Host {
                         state: WireRecordState::Queued,
                         effective_urgent,
                         effective_interrupt,
+                        internal_origin: internal_origin.clone(),
                         ..Record::default()
                     };
                     encode_adapter_record(&adapter, &candidate_record, &s.selection)?;
                     s.records.make_mut()[idx] = candidate_record.clone();
                     s.coalesced_total = s.coalesced_total.saturating_add(1);
-                    return Ok(candidate_record);
+                    return Ok(Some(candidate_record));
                 }
                 let effective_interrupt = notice.interrupt;
                 let effective_urgent = notice.urgent || notice.interrupt;
@@ -2727,6 +3239,7 @@ impl Host {
                     state: WireRecordState::Queued,
                     effective_urgent,
                     effective_interrupt,
+                    internal_origin: internal_origin.clone(),
                     ..Record::default()
                 };
                 // Preflight the full enriched keyed adapter envelope on append
@@ -2745,15 +3258,36 @@ impl Host {
                 candidate_record.sequence = outcome.assigned_sequence;
                 records.push(candidate_record.clone());
                 s.sequence = outcome.state.sequence;
-                return Ok(candidate_record);
+                return Ok(Some(candidate_record));
+            }
+            let mut notice = notice;
+            if internal_origin.is_some()
+                && s.records.iter().any(|r| r.notice.id == notice.id)
+            {
+                let base_id = notice.id.clone();
+                let sync_ref = notice.reference == base_id;
+                while s.records.iter().any(|r| r.notice.id == notice.id) {
+                    let seq = self
+                        .keyed_id_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    notice.id = format!("{base_id}-{seq}");
+                }
+                if sync_ref {
+                    notice.reference = notice.id.clone();
+                }
+                validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
             }
             encode_adapter(&adapter, &notice, &s.selection)?;
             let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
             if let Some(existing) = s.records.iter().find(|r| r.notice.id == notice.id) {
-                if existing.digest != digest {
+                if existing.digest != digest
+                    || existing.internal_origin != internal_origin
+                    || existing.suppressed
+                {
                     return Err(coded("request_conflict"));
                 }
-                return Ok(existing.clone());
+                return Ok(Some(existing.clone()));
             }
             let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
             let records = s.records.make_mut();
@@ -2769,13 +3303,17 @@ impl Host {
                 digest,
                 sequence: outcome.assigned_sequence,
                 state: WireRecordState::Queued,
+                internal_origin: internal_origin.clone(),
                 ..Record::default()
             };
             records.push(record.clone());
             s.sequence = outcome.state.sequence;
-            Ok(record)
-        })
-        .inspect(|_| self.wake.notify_one())
+            Ok(Some(record))
+        })?;
+        if res.is_some() {
+            self.wake.notify_one();
+        }
+        Ok(res)
     }
 
     /// One headless delivery: queued -> unknown -> runner write -> applied.
@@ -2807,24 +3345,31 @@ impl Host {
             return Ok(false);
         };
         let adapter = self.cfg.adapter.clone();
-        let picked = self.commit(|_, s| {
-            if core::admit_delivery(guard_of(s)).is_err() || unknown_in_flight(s) > 0 {
-                return Ok(None);
-            }
-            let Some(idx) = s
-                .records
-                .iter()
-                .position(|r| r.state == WireRecordState::Queued)
-            else {
-                return Ok(None);
-            };
-            // Encode the final delivery projection BEFORE committing `Unknown`
-            // so an encoding refusal never fences an unwritten record.
-            let encoded = encode_adapter_record(&adapter, &s.records[idx], &s.selection)?;
-            let records = s.records.make_mut();
-            records[idx].state = WireRecordState::Unknown;
-            Ok(Some((records[idx].clone(), encoded)))
-        })?;
+        let picked = self.commit_transition(
+            CommitKind::Mandatory,
+            |inner, s| {
+                if core::admit_delivery(guard_of(s)).is_err() || unknown_in_flight(s) > 0 {
+                    return Ok(None);
+                }
+                let _ = suppress_obsolete_goal_notices(inner, s)?;
+                let Some(idx) = s
+                    .records
+                    .iter()
+                    .position(|r| r.state == WireRecordState::Queued)
+                else {
+                    return Ok(None);
+                };
+                // Encode the final delivery projection BEFORE committing `Unknown`
+                // so an encoding refusal never fences an unwritten record.
+                let encoded = encode_adapter_record(&adapter, &s.records[idx], &s.selection)?;
+                let records = s.records.make_mut();
+                records[idx].state = WireRecordState::Unknown;
+                Ok(Some((records[idx].clone(), encoded)))
+            },
+            |inner, _| {
+                inner.prune_tracking();
+            },
+        )?;
         let Some((record, encoded)) = picked else {
             return Ok(false);
         };
@@ -3200,28 +3745,48 @@ impl Host {
         !self.lock().waiters.is_empty()
     }
 
-    /// Routes a host-originated prompt: interactive/wait queue when active,
-    /// headless record otherwise.
-    fn route(&self, source: &str, notice: Notice, urgent: bool) -> Result<(), TransportError> {
+    /// Routes a host-originated prompt with exact internal origin metadata:
+    /// interactive/wait queue when active, headless record otherwise.
+    fn route_with_origin(
+        &self,
+        source: &str,
+        notice: Notice,
+        urgent: bool,
+        internal_origin: Option<InternalNoticeOrigin>,
+    ) -> Result<(), TransportError> {
         if self.interactive_active() || self.has_waiters() {
             let prompt = if notice.prompt.is_empty() {
                 notice.reference.clone()
             } else {
                 notice.prompt.clone()
             };
-            self.enqueue_interactive(source, &prompt, urgent)
+            let _ = self.enqueue_interactive_inner(
+                None,
+                source,
+                &prompt,
+                urgent,
+                false,
+                false,
+                "",
+                false,
+                internal_origin,
+                None,
+            )?;
+            Ok(())
         } else {
-            self.enqueue_record(notice).map(|_| ())
+            self.enqueue_record_with_origin(notice, internal_origin)
+                .map(|_| ())
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn enqueue_interactive(
         &self,
         source: &str,
         prompt: &str,
         urgent: bool,
     ) -> Result<(), TransportError> {
-        let _ = self.enqueue_interactive_full(None, source, prompt, urgent, false, false)?;
+        let _ = self.enqueue_interactive_ex(None, source, prompt, urgent, false, false, "", false)?;
         Ok(())
     }
 
@@ -3230,27 +3795,6 @@ impl Host {
     /// the admission lock (excluding Tier-2 delivery until `<Esc>` completes or
     /// cancels) and defers `wake.notify_one()` until the caller releases that
     /// preemption claim.
-    pub(crate) fn enqueue_interactive_full(
-        &self,
-        explicit_id: Option<&str>,
-        source: &str,
-        prompt: &str,
-        urgent: bool,
-        interrupt: bool,
-        reserve_preempt: bool,
-    ) -> Result<Option<(DeliveryClaimToken, Interactive, Option<u64>)>, TransportError> {
-        self.enqueue_interactive_ex(
-            explicit_id,
-            source,
-            prompt,
-            urgent,
-            interrupt,
-            reserve_preempt,
-            "",
-            false,
-        )
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn enqueue_interactive_ex(
         &self,
@@ -3263,6 +3807,35 @@ impl Host {
         coalesce_key: &str,
         preserve_prompt: bool,
     ) -> Result<Option<(DeliveryClaimToken, Interactive, Option<u64>)>, TransportError> {
+        let (_, reservation) = self.enqueue_interactive_inner(
+            explicit_id,
+            source,
+            prompt,
+            urgent,
+            interrupt,
+            reserve_preempt,
+            coalesce_key,
+            preserve_prompt,
+            None,
+            None,
+        )?;
+        Ok(reservation)
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn enqueue_interactive_inner(
+        &self,
+        explicit_id: Option<&str>,
+        source: &str,
+        prompt: &str,
+        urgent: bool,
+        interrupt: bool,
+        reserve_preempt: bool,
+        coalesce_key: &str,
+        preserve_prompt: bool,
+        internal_origin: Option<InternalNoticeOrigin>,
+        settle_reminder_now: Option<u64>,
+    ) -> Result<(bool, Option<(DeliveryClaimToken, Interactive, Option<u64>)>), TransportError> {
         let prompt = if preserve_prompt || !coalesce_key.is_empty() {
             if prompt.trim().is_empty() {
                 return Err(coded("empty_prompt"));
@@ -3294,27 +3867,75 @@ impl Host {
             rev: 0,
             coalesce_key: coalesce_key.to_owned(),
             coalesced_count: 0,
+            internal_origin: internal_origin.clone(),
         };
         let mut revoked_claim = false;
         let mut preempt_reservation: Option<(DeliveryClaimToken, Interactive, Option<u64>)> = None;
-        self.commit_admission_then(
+        let enqueued = self.commit_admission_then(
             |inner, s| {
+                if let Some(origin) = internal_origin.as_ref()
+                    && internal_origin_is_obsolete_for_enqueue(s, origin)
+                {
+                    return Ok(None);
+                }
                 let mut item = item.clone();
                 if coalesce_key.is_empty() {
-                    if s.pending_interactive
-                        .iter()
-                        .any(|e| e.id == item.id && !e.coalesce_key.is_empty())
-                    {
+                    if s.pending_interactive.iter().any(|e| {
+                        e.id == item.id
+                            && (!e.coalesce_key.is_empty()
+                                || (explicit_id.is_some()
+                                    && e.internal_origin != item.internal_origin))
+                    }) {
                         return Err(coded("request_conflict"));
                     }
                     let is_reminder = source.starts_with("reminder:");
                     let is_ingress = source.starts_with("ingress:");
                     let existing = s.pending_interactive.iter().position(|e| {
-                        e.coalesce_key.is_empty()
-                            && (e.id == item.id
-                                || (is_reminder && e.source == source)
-                                || (e.prompt == prompt && (!is_ingress || e.source == source)))
+                        if !e.coalesce_key.is_empty() {
+                            return false;
+                        }
+                        match (&item.internal_origin, &e.internal_origin) {
+                            // Never merge an external notice with an internal notice, across
+                            // distinct internal origins/generations, or with an in-flight item.
+                            (Some(origin), Some(existing_origin)) => {
+                                if existing_origin != origin
+                                    || is_interactive_item_in_flight(
+                                        s,
+                                        e,
+                                        inner.active_claim.as_ref(),
+                                        &inner.uncertain_items,
+                                        &inner.submit_uncertain_items,
+                                    )
+                                {
+                                    return false;
+                                }
+                                e.id == item.id
+                                    || (is_reminder && e.source == source)
+                                    || e.prompt == prompt
+                            }
+                            (Some(_), None) | (None, Some(_)) => false,
+                            (None, None) => {
+                                e.id == item.id
+                                    || (is_reminder && e.source == source)
+                                    || (e.prompt == prompt && (!is_ingress || e.source == source))
+                            }
+                        }
                     });
+                    if existing.is_none() {
+                        if explicit_id.is_some() {
+                            if s.pending_interactive.iter().any(|e| e.id == item.id) {
+                                return Err(coded("request_conflict"));
+                            }
+                        } else {
+                            while s.pending_interactive.iter().any(|e| e.id == item.id) {
+                                let seq = self
+                                    .keyed_id_seq
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    .wrapping_add(1);
+                                item.id = format!("iq-{}-{seq}", util::now_nanos());
+                            }
+                        }
+                    }
                     let mut normal_index = s.pending_interactive.len();
                     let mut prior_ids: Vec<String> = Vec::new();
                     let mut prior_rev: u64 = 0;
@@ -3341,11 +3962,13 @@ impl Host {
                             deduped_same_item = true;
                             exact_noop = prior.prompt == item.prompt
                                 && prior_urgent == item.urgent
-                                && prior_interrupt == item.interrupt;
+                                && prior_interrupt == item.interrupt
+                                && prior.internal_origin == item.internal_origin;
                             item = InteractiveQueueItem {
                                 urgent: item.urgent,
                                 interrupt: item.interrupt,
                                 first_pending_at: preserved_first,
+                                internal_origin: item.internal_origin,
                                 ..prior
                             };
                         }
@@ -3391,7 +4014,19 @@ impl Host {
                         }
                     }
                     prune_stale_pending_submits(s);
-                    return Ok((prior_ids, final_id, final_rev, deduped_same_item, exact_noop));
+                    if let (Some(now), Some(origin)) =
+                        (settle_reminder_now, internal_origin.as_ref())
+                        && origin.kind == "reminder"
+                    {
+                        settle_reminder_in_state(
+                            s,
+                            &origin.origin_id,
+                            origin.generation,
+                            now,
+                            DeliveryOutcome::Delivered,
+                        )?;
+                    }
+                    return Ok(Some((prior_ids, final_id, final_rev, deduped_same_item, exact_noop)));
                 }
 
                 // Keyed interactive coalesce-to-latest (`HS-RSHELL-017`).
@@ -3477,9 +4112,13 @@ impl Host {
                     return Err(coded("queue_capacity_exceeded"));
                 }
                 prune_stale_pending_submits(s);
-                Ok((prior_ids, final_id, final_rev, false, false))
+                Ok(Some((prior_ids, final_id, final_rev, false, false)))
             },
-            |inner, (prior_ids, final_id, final_rev, deduped_same_item, exact_noop)| {
+            |inner, outcome| {
+                let Some((prior_ids, final_id, final_rev, deduped_same_item, exact_noop)) = outcome
+                else {
+                    return;
+                };
                 let final_rev = *final_rev;
                 inner.item_rev_next = inner.item_rev_next.max(final_rev);
                 if !*exact_noop || !inner.item_revs.contains_key(final_id) {
@@ -3555,7 +4194,11 @@ impl Host {
                     preempt_reservation = Some((token, interactive, expected_epoch));
                 }
             },
-        )?;
+        )?
+        .is_some();
+        if !enqueued {
+            return Ok((false, None));
+        }
         if revoked_claim {
             self.bump_native_input_epoch();
         }
@@ -3563,7 +4206,7 @@ impl Host {
             self.notify_waiters();
             self.wake.notify_one();
         }
-        Ok(preempt_reservation)
+        Ok((true, preempt_reservation))
     }
 
     /// Queues an unstuck text/continue `payload` for rule `rule_id`, bound to
@@ -4118,11 +4761,14 @@ impl Host {
                         return Ok((false, Vec::new()));
                     }
                     let mut merged = Vec::new();
-                    reconcile_keyed_duplicates_in_state(
+                    let _ = reconcile_unprotected_interactive_in_state(
                         s,
                         None,
                         &inner.uncertain_items,
                         &inner.submit_uncertain_items,
+                        &inner.first_pending_origin,
+                        now_mono,
+                        util::now_ms(),
                         &mut merged,
                     );
                     Ok((true, merged))
@@ -4133,6 +4779,7 @@ impl Host {
                         if !merged.is_empty() {
                             apply_reconciled_tracking(inner, merged, now_mono);
                         }
+                        inner.prune_tracking();
                     }
                 },
             )
@@ -5225,15 +5872,18 @@ impl Host {
         if !features(&self.snapshot()).goal_chain {
             return Err(coded("goal_chain_disabled"));
         }
-        let status = build_goal(goal, authority)?;
+        let mut status = build_goal(goal, authority)?;
         self.commit_admission_then(
-            |_, s| {
-                s.goal = Some(status);
+            |inner, s| {
+                status.generation = next_internal_gen(s)?;
+                s.goal = Some(status.clone());
+                let _ = suppress_obsolete_goal_notices(inner, s)?;
                 Ok(())
             },
             |inner, ()| {
                 inner.check_result = None;
                 inner.last_nudge = None;
+                inner.prune_tracking();
             },
         )?;
         self.wake.notify_one();
@@ -5242,11 +5892,19 @@ impl Host {
 
     pub(crate) fn op_goal_clear(&self, req: &Request) -> Result<(), TransportError> {
         self.goal_auth(&req.self_token)?;
-        self.commit(|inner, s| {
-            inner.check_result = None;
-            s.goal = None;
-            Ok(())
-        })
+        self.commit_transition(
+            CommitKind::Mandatory,
+            |inner, s| {
+                s.goal = None;
+                let _ = suppress_obsolete_goal_notices(inner, s)?;
+                Ok(())
+            },
+            |inner, ()| {
+                inner.check_result = None;
+                inner.last_nudge = None;
+                inner.prune_tracking();
+            },
+        )
     }
 
     pub(crate) async fn op_goal_advance(&self, req: &Request) -> Result<(), TransportError> {
@@ -5271,36 +5929,54 @@ impl Host {
     /// only to the exact goal step `tag` was evaluated for (a goal replaced
     /// or advanced meanwhile refuses with `goal_not_active`).
     fn advance_goal(&self, tag: &GoalTag, ok: bool, reason: &str) -> Result<(), TransportError> {
-        let outcome = self.commit(|_, s| {
-            let Some(goal) = s.goal.as_mut() else {
-                return Err(coded("goal_not_active"));
-            };
-            if !tag.matches(goal) {
-                return Err(coded("goal_not_active"));
-            }
-            let out = match core::goal_advance(goal_chain(goal), ok) {
-                Ok(out) => out,
-                Err(core::CoreError::GoalPredicateUnmet) => {
-                    goal.predicate_satisfied = false;
-                    goal.last_reason = reason.to_owned();
-                    return Ok(Err(TransportError::coded(
-                        "goal_predicate_unmet",
-                        format!("goal_predicate_unmet:{reason}"),
-                    )));
+        let outcome = self.commit_transition(
+            CommitKind::Mandatory,
+            |inner, s| {
+                let Some(goal) = s.goal.as_mut() else {
+                    return Err(coded("goal_not_active"));
+                };
+                if !tag.matches(goal) {
+                    return Err(coded("goal_not_active"));
                 }
-                Err(e) => return Err(core_err(e)),
-            };
-            apply_chain(goal, out.state);
-            goal.predicate_satisfied = true;
-            goal.last_reason = String::new();
-            Ok(Ok((out.action, goal.clone())))
-        })?;
+                let out = match core::goal_advance(goal_chain(goal), ok) {
+                    Ok(out) => out,
+                    Err(core::CoreError::GoalPredicateUnmet) => {
+                        goal.predicate_satisfied = false;
+                        goal.last_reason = reason.to_owned();
+                        return Ok(Err(TransportError::coded(
+                            "goal_predicate_unmet",
+                            format!("goal_predicate_unmet:{reason}"),
+                        )));
+                    }
+                    Err(e) => return Err(core_err(e)),
+                };
+                apply_chain(goal, out.state);
+                goal.predicate_satisfied = true;
+                goal.last_reason = String::new();
+                let updated = goal.clone();
+                let _ = suppress_obsolete_goal_notices(inner, s)?;
+                Ok(Ok((out.action, updated)))
+            },
+            |inner, _| {
+                inner.prune_tracking();
+            },
+        )?;
         let (action, goal) = outcome?;
         self.lock().check_result = None;
         let total = goal.steps.len();
         match action {
             GoalAction::AdvanceStep => {
-                self.route("goal", internal_notice("goal", &step_prompt(&goal)), false)?;
+                let origin = InternalNoticeOrigin::goal_step(
+                    &goal.spec.id,
+                    goal.generation,
+                    goal.current_index,
+                );
+                self.route_with_origin(
+                    "goal",
+                    internal_notice("goal", &step_prompt(&goal)),
+                    false,
+                    Some(origin),
+                )?;
                 let key = format!("goal_step:{}:{}", goal.spec.id, goal.current_index);
                 let detail = format!("advanced to step {}/{total}", goal.current_index + 1);
                 self.fire_event("goal_step", &key, &detail);
@@ -5509,36 +6185,73 @@ impl Host {
             let armed = core::arm_reminder(rs, util::now_ms()).map_err(core_err)?;
             r.next_fire_at = util::rfc3339_from_ms(armed.next_fire_ms);
         }
-        self.commit_admission(|_, s| {
-            let list = s.reminders.make_mut();
-            list.retain(|x| x.id != r.id);
-            if list.len() >= MAX_REMINDERS {
-                return Err(coded("queue_capacity_exceeded"));
-            }
-            list.push(r);
-            Ok(())
-        })
+        self.commit_admission_then(
+            |inner, s| {
+                let mut replacement = r.clone();
+                replacement.generation = next_internal_gen(s)?;
+                let invalidated: Vec<(String, u64)> = s
+                    .reminders
+                    .iter()
+                    .filter(|x| x.id == replacement.id)
+                    .map(|x| (x.id.clone(), x.generation))
+                    .collect();
+                let list = s.reminders.make_mut();
+                list.retain(|x| x.id != replacement.id);
+                if list.len() >= MAX_REMINDERS {
+                    return Err(coded("queue_capacity_exceeded"));
+                }
+                list.push(replacement);
+                let _ = suppress_obsolete_reminder_notices(inner, s, &invalidated)?;
+                Ok(())
+            },
+            |inner, ()| {
+                inner.prune_tracking();
+            },
+        )
     }
 
     pub(crate) fn op_reminder_remove(&self, id: &str) -> Result<(), TransportError> {
         self.check_external_mutation()?;
-        self.commit(|_, s| {
-            let list = s.reminders.make_mut();
-            let before = list.len();
-            list.retain(|r| r.id != id);
-            if list.len() == before {
-                return Err(coded("reminder_not_found"));
-            }
-            Ok(())
-        })
+        self.commit_transition(
+            CommitKind::Mandatory,
+            |inner, s| {
+                let invalidated: Vec<(String, u64)> = s
+                    .reminders
+                    .iter()
+                    .filter(|r| r.id == id)
+                    .map(|r| (r.id.clone(), r.generation))
+                    .collect();
+                if invalidated.is_empty() {
+                    return Err(coded("reminder_not_found"));
+                }
+                s.reminders.make_mut().retain(|r| r.id != id);
+                let _ = suppress_obsolete_reminder_notices(inner, s, &invalidated)?;
+                Ok(())
+            },
+            |inner, ()| {
+                inner.prune_tracking();
+            },
+        )
     }
 
     pub(crate) fn op_reminder_clear(&self) -> Result<(), TransportError> {
         self.check_external_mutation()?;
-        self.commit(|_, s| {
-            s.reminders = GoSlice::default();
-            Ok(())
-        })
+        self.commit_transition(
+            CommitKind::Mandatory,
+            |inner, s| {
+                let invalidated: Vec<(String, u64)> = s
+                    .reminders
+                    .iter()
+                    .map(|r| (r.id.clone(), r.generation))
+                    .collect();
+                s.reminders = GoSlice::default();
+                let _ = suppress_obsolete_reminder_notices(inner, s, &invalidated)?;
+                Ok(())
+            },
+            |inner, ()| {
+                inner.prune_tracking();
+            },
+        )
     }
 
     pub(crate) fn op_model_set(&self, ctrl: Option<&ModelSwitchControl>) -> Result<(), TransportError> {
@@ -5760,11 +6473,14 @@ impl Host {
                 });
                 let mut merged = Vec::new();
                 if owns_claim {
-                    reconcile_keyed_duplicates_in_state(
+                    let _ = reconcile_unprotected_interactive_in_state(
                         s,
                         None,
                         &inner.uncertain_items,
                         &inner.submit_uncertain_items,
+                        &inner.first_pending_origin,
+                        now_mono,
+                        util::now_ms(),
                         &mut merged,
                     );
                 }
@@ -5776,6 +6492,7 @@ impl Host {
                     if !merged.is_empty() {
                         apply_reconciled_tracking(inner, merged, now_mono);
                     }
+                    inner.prune_tracking();
                 }
             },
         )?;
@@ -5800,9 +6517,10 @@ impl Host {
         {
             return Err(coded("invalid_request"));
         }
+        let now_mono = Instant::now();
         self.commit_transition(
             CommitKind::Mandatory,
-            |_, s| {
+            |inner, s| {
                 if !req.execution.is_empty() && req.execution != s.execution {
                     return Err(coded("stale_session"));
                 }
@@ -5822,7 +6540,7 @@ impl Host {
                     return Err(coded("exec_loop_already_active"));
                 }
                 if cur.active_turn_rev == 0 {
-                    return Ok(());
+                    return Ok(Vec::new());
                 }
                 if cur.last_acked_delivery_id == req.delivery_id
                     && cur.active_turn_id == req.item_id
@@ -5830,12 +6548,28 @@ impl Host {
                 {
                     cur.active_turn_id.clear();
                     cur.active_turn_rev = 0;
-                    Ok(())
+                    let mut merged = Vec::new();
+                    let _ = reconcile_unprotected_interactive_in_state(
+                        s,
+                        inner.active_claim.as_ref(),
+                        &inner.uncertain_items,
+                        &inner.submit_uncertain_items,
+                        &inner.first_pending_origin,
+                        now_mono,
+                        util::now_ms(),
+                        &mut merged,
+                    );
+                    Ok(merged)
                 } else {
                     Err(coded("claim_not_owned"))
                 }
             },
-            |_, ()| {},
+            |inner, merged| {
+                if !merged.is_empty() {
+                    apply_reconciled_tracking(inner, merged, now_mono);
+                }
+                inner.prune_tracking();
+            },
         )?;
         self.notify_waiters();
         self.wake.notify_one();
@@ -5881,16 +6615,19 @@ impl Host {
                     claim.consumer_id.as_deref() == Some(req.consumer_id.as_str())
                 });
                 let mut merged = Vec::new();
+                s.exclusive_consumer = None;
                 if owns_claim {
-                    reconcile_keyed_duplicates_in_state(
+                    let _ = reconcile_unprotected_interactive_in_state(
                         s,
                         None,
                         &inner.uncertain_items,
                         &inner.submit_uncertain_items,
+                        &inner.first_pending_origin,
+                        now_mono,
+                        util::now_ms(),
                         &mut merged,
                     );
                 }
-                s.exclusive_consumer = None;
                 Ok((owns_claim, merged))
             },
             |inner, (owns_claim, merged)| {
@@ -5899,6 +6636,7 @@ impl Host {
                     if !merged.is_empty() {
                         apply_reconciled_tracking(inner, merged, now_mono);
                     }
+                    inner.prune_tracking();
                 }
             },
         )?;
@@ -6354,97 +7092,143 @@ impl Host {
     }
 
     fn fire_reminder(&self, r: &Reminder) {
-        if !self.lock().reminders_inflight.insert(r.id.clone()) {
+        let inflight_key = (r.id.clone(), r.generation);
+        if !self.lock().reminders_inflight.insert(inflight_key.clone()) {
             return;
         }
         let now = util::now_ms();
+        let origin = InternalNoticeOrigin::reminder(&r.id, r.generation);
         let routed = if let Err(err) =
             self.check_input_guard(&format!("reminder:{}", r.id), &r.prompt)
         {
             Err(err)
         } else if self.interactive_active() || self.has_waiters() {
-            self.enqueue_interactive(&format!("reminder:{}", r.id), &r.prompt, false)
+            self.enqueue_interactive_inner(
+                None,
+                &format!("reminder:{}", r.id),
+                &r.prompt,
+                false,
+                false,
+                false,
+                "",
+                false,
+                Some(origin),
+                Some(now),
+            )
+            .map(|(enqueued, _)| enqueued)
         } else {
             self.enqueue_reminder_record(r, now)
         };
-        let outcome = if routed.is_ok() {
-            DeliveryOutcome::Delivered
-        } else {
-            DeliveryOutcome::Failed
-        };
-        let id = r.id.clone();
-        let _ = self.commit(|_, s| {
-            let list = s.reminders.make_mut();
-            let Some(idx) = list.iter().position(|x| x.id == id) else {
-                return Ok(());
-            };
-            let settled =
-                core::settle_reminder(reminder_state(&list[idx]), now, outcome).map_err(core_err)?;
-            if settled.remove {
-                list.remove(idx);
-                return Ok(());
-            }
-            let x = &mut list[idx];
-            if outcome == DeliveryOutcome::Delivered {
-                x.fired_count = i64::from(settled.state.fired_count);
-                x.last_fired_at = util::rfc3339_from_ms(now);
-            }
-            if core::is_timed_reminder(settled.state) {
-                x.next_fire_at = util::rfc3339_from_ms(settled.state.next_fire_ms);
-            }
-            Ok(())
-        });
-        self.lock().reminders_inflight.remove(&r.id);
+        if routed.is_err() {
+            let id = r.id.clone();
+            let generation = r.generation;
+            let _ = self.commit(|_, s| {
+                settle_reminder_in_state(s, &id, generation, now, DeliveryOutcome::Failed)
+            });
+        }
+        self.lock().reminders_inflight.remove(&inflight_key);
     }
 
-    /// Headless latest-wins coalescing: a still-queued `rem-<id>-<count>-<time>` record is
-    /// replaced in place (keeping its sequence); otherwise a new record.
-    fn enqueue_reminder_record(&self, r: &Reminder, now: u64) -> Result<(), TransportError> {
-        let id = format!(
-            "rem-{}-{}-{}",
-            r.id,
+    /// Headless atomic reminder admission + settlement:
+    /// - Verifies `(r.id, r.generation)` is still live in `s.reminders`.
+    /// - If a `Queued` record carries the exact matching `internal_origin`,
+    ///   replaces it in place via `core::replace_queued_record` (preserving
+    ///   sequence). Never overwrites untagged/external or other-generation records.
+    /// - Otherwise appends a new `Queued` record with a collision-safe,
+    ///   generation-scoped ID via `core::enqueue_record`.
+    /// - Atomically settles/retires `(r.id, r.generation)` inside the SAME
+    ///   `commit_admission` so naturally fired one-shot reminders cannot race
+    ///   with concurrent `reminder.remove` / `reminder.clear` / replacement.
+    fn enqueue_reminder_record(&self, r: &Reminder, now: u64) -> Result<bool, TransportError> {
+        // Keep generated notice IDs bounded well below `MAX_ID_BYTES` (128) with
+        // ample headroom for `-<seq>` collision disambiguation even for maximum-
+        // length (128-byte) `r.id` values. Exact `r.id` always lives in
+        // `Record.internal_origin.origin_id`; short `r.id <= 32` stays readable.
+        let id_slug = if r.id.len() <= 32 {
+            r.id.clone()
+        } else {
+            let digest = hex::encode(Sha256::digest(r.id.as_bytes()));
+            format!("h{}", &digest[..16])
+        };
+        let base_id = format!(
+            "rem-{id_slug}-g{}-{}-{}",
+            r.generation,
             r.fired_count,
             u128::from(now) * 1_000_000
         );
-        let notice = Notice {
-            id: id.clone(),
-            reference: id,
-            prompt: r.prompt.clone(),
-            ..Notice::default()
-        };
-        validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
-        let prefix = format!("rem-{}-", r.id);
+        let origin = InternalNoticeOrigin::reminder(&r.id, r.generation);
         let adapter = self.cfg.adapter.clone();
-        let replaced = self.commit_admission(|_, s| {
-            let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
-            let Some(index) = s.records.iter().position(|record| {
-                record.state == WireRecordState::Queued
-                    && record
-                        .notice
-                        .id
-                        .strip_prefix(&prefix)
-                        .and_then(|suffix| suffix.split_once('-'))
-                        .is_some_and(|(count, timestamp)| digits(count) && digits(timestamp))
-            }) else {
+        let admitted = self.commit_admission(|_, s| {
+            if !s
+                .reminders
+                .iter()
+                .any(|live| live.id == r.id && live.generation == r.generation)
+            {
                 return Ok(false);
-            };
+            }
             let guard = guard_of(s);
             core::check_not_stop_requested(guard).map_err(core_err)?;
             core::check_not_security_stopped(guard).map_err(core_err)?;
-            let candidate = sanctuary_core::CandidateState::from(s.records[index].state);
-            core::replace_queued_record(mailbox_applied_total_of(s), candidate).map_err(core_err)?;
+
+            let replace_index = s.records.iter().position(|record| {
+                record.state == WireRecordState::Queued
+                    && record.internal_origin.as_ref() == Some(&origin)
+            });
+            let mut id = base_id.clone();
+            while s.records.iter().enumerate().any(|(idx, rec)| {
+                Some(idx) != replace_index && rec.notice.id == id
+            }) {
+                let seq = self
+                    .keyed_id_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .wrapping_add(1);
+                id = format!("{base_id}-{seq}");
+            }
+            let notice = Notice {
+                id: id.clone(),
+                reference: id,
+                prompt: r.prompt.clone(),
+                ..Notice::default()
+            };
+            validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
             encode_adapter(&adapter, &notice, &s.selection)?;
             let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
-            let record = &mut s.records[index];
-            record.notice = notice.clone();
-            record.digest = digest;
+
+            if let Some(index) = replace_index {
+                let candidate = sanctuary_core::CandidateState::from(s.records[index].state);
+                core::replace_queued_record(mailbox_applied_total_of(s), candidate)
+                    .map_err(core_err)?;
+                let record = &mut s.records.make_mut()[index];
+                record.notice = notice;
+                record.digest = digest;
+                record.internal_origin = Some(origin.clone());
+            } else {
+                let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
+                let records = s.records.make_mut();
+                for _ in 0..outcome.evicted_applied {
+                    if records.first().map(|rec| rec.state) == Some(WireRecordState::Applied) {
+                        records.remove(0);
+                    } else {
+                        return Err(coded("queue_capacity_exceeded"));
+                    }
+                }
+                records.push(Record {
+                    notice,
+                    digest,
+                    sequence: outcome.assigned_sequence,
+                    state: WireRecordState::Queued,
+                    internal_origin: Some(origin.clone()),
+                    ..Record::default()
+                });
+                s.sequence = outcome.state.sequence;
+            }
+            settle_reminder_in_state(s, &r.id, r.generation, now, DeliveryOutcome::Delivered)?;
             Ok(true)
         })?;
-        if replaced {
+        if admitted {
             self.wake.notify_one();
-            return Ok(());
         }
-        self.enqueue_record(notice).map(|_| ())
+        Ok(admitted)
     }
 
     /// Atomically applies a drained batch of inbound `OSC 7501` status reports
@@ -7336,28 +8120,39 @@ impl Host {
             frozen: false,
             elapsed_idle_ms: idle_ms,
         };
-        let Ok(out) = core::goal_nudge(goal_chain(goal), probe) else {
-            return;
-        };
+        let tag = GoalTag::of(goal);
         let updated = self.commit(|_, s| {
             let Some(g) = s.goal.as_mut() else {
                 return Ok(None);
             };
+            if !tag.matches(g) || g.completed || g.state != WireGoalState::Active {
+                return Ok(None);
+            }
+            let Ok(out) = core::goal_nudge(goal_chain(g), probe) else {
+                return Ok(None);
+            };
             apply_chain(g, out.state);
             g.last_nudge_at = util::now_rfc3339();
-            Ok(Some(g.clone()))
+            Ok(Some((out.action, g.clone())))
         });
-        let Ok(Some(g)) = updated else {
+        let Ok(Some((action, g))) = updated else {
             return;
         };
         self.lock().last_nudge = Some(Instant::now());
-        match out.action {
+        match action {
             GoalAction::SendNudge => {
                 let prompt = format!(
                     "[Goal Continuation {}/{}] Objective: {}",
                     g.nudges_sent, g.spec.max_nudges, g.active_objective()
                 );
-                let _ = self.route("goal", internal_notice("nudge", &prompt), false);
+                let origin =
+                    InternalNoticeOrigin::goal_nudge(&g.spec.id, g.generation, g.current_index);
+                let _ = self.route_with_origin(
+                    "goal",
+                    internal_notice("nudge", &prompt),
+                    false,
+                    Some(origin),
+                );
             }
             GoalAction::EmitStalled => {
                 let key = format!("goal_stalled:{}", g.spec.id);
@@ -11481,6 +12276,1450 @@ mod tests {
             Some("host_storage_unavailable"),
             "poisoned host must NEVER report unacked on consumer.reconcile"
         );
+        Ok(())
+    }
+
+    // Claim (DIR-239): exact-origin/generation suppression clears provably
+    // obsolete internally generated `goal_nudge`, `goal_step`, and invalidated
+    // `reminder` queued notices across both headless `records` and interactive
+    // `pending_interactive`, while strictly preserving:
+    // - external/user notices (even when literally named `nudge-*`/`goal-*`/`rem-*`
+    //   or carrying the exact same prompt text),
+    // - in-flight headless `WireRecordState::Unknown` records,
+    // - in-flight interactive items (claimed, uncertain, pending_pty_submits,
+    //   active_turn_id),
+    // - replacement-generation notices (even reusing the same goal/reminder ID),
+    // - naturally fired one-shot (`once: true`) reminder notices,
+    // - `goal_completed` WakeHook firing, and
+    // - `WaitDelivery` wire compatibility (no `internal_origin` leaked on wire).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dir239_exact_origin_obsolete_goal_and_reminder_suppression() -> TestResult {
+        // --- Part 1: Headless goal + reminder suppression & negative controls ---
+        let dir = tempfile::Builder::new().prefix("dir239-h-").tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(dir.path(), "dir239-headless")?;
+        cfg.mode = WireMode::Headless;
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        let host = open_host_with_cfg(cfg)?;
+        set_state(&host, |s| {
+            s.fence = Some(WireFence::Open);
+            s.input_state = Some(WireInputState::Idle);
+        })?;
+
+        // Seed external notices literally carrying `nudge-`, `goal-`, `rem-` prefixes.
+        for ext_id in ["nudge-manual-1", "goal-manual-1", "rem-manual-1"] {
+            host.enqueue_record(Notice {
+                id: ext_id.into(),
+                prompt: format!("external-{ext_id}"),
+                ..Notice::default()
+            })?;
+        }
+
+        // Set 2-step goal (gets generation >= 1).
+        host.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![
+                    GoalStep {
+                        id: "step-1".into(),
+                        objective: "FIRST_STEP".into(),
+                        ..GoalStep::default()
+                    },
+                    GoalStep {
+                        id: "step-2".into(),
+                        objective: "SECOND_STEP".into(),
+                        ..GoalStep::default()
+                    },
+                ]
+                .into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let g1 = host.snapshot().goal.ok_or("missing g1")?;
+        assert!(g1.generation >= 1);
+        let g1_id = g1.spec.id.clone();
+        let g1_gen = g1.generation;
+
+        // Enqueue step-0 internal goal_nudge and goal_step, plus an in-flight Unknown record.
+        let rec_nudge_s0 = host
+            .enqueue_record_with_origin(
+                Notice {
+                    id: "nudge-g1-s0".into(),
+                    prompt: "nudge step 0".into(),
+                    ..Notice::default()
+                },
+                Some(InternalNoticeOrigin::goal_nudge(&g1_id, g1_gen, 0)),
+            )?
+            .ok_or("expected nudge s0 enqueued")?;
+        let rec_step_s0 = host
+            .enqueue_record_with_origin(
+                Notice {
+                    id: "goal-g1-s0".into(),
+                    prompt: "step 0".into(),
+                    ..Notice::default()
+                },
+                Some(InternalNoticeOrigin::goal_step(&g1_id, g1_gen, 0)),
+            )?
+            .ok_or("expected step s0 enqueued")?;
+        let rec_inflight = host
+            .enqueue_record_with_origin(
+                Notice {
+                    id: "nudge-g1-inflight".into(),
+                    prompt: "in-flight nudge".into(),
+                    ..Notice::default()
+                },
+                Some(InternalNoticeOrigin::goal_nudge(&g1_id, g1_gen, 0)),
+            )?
+            .ok_or("expected inflight nudge enqueued")?;
+        set_state(&host, |s| {
+            if let Some(r) = s
+                .records
+                .make_mut()
+                .iter_mut()
+                .find(|r| r.notice.id == rec_inflight.notice.id)
+            {
+                r.state = WireRecordState::Unknown;
+            }
+        })?;
+
+        // Advance step 0 -> step 1: queued step-0 internal notices become Applied
+        // (`suppressed = true`, v1 `outcome` untouched), step-1 goal_step is queued, Unknown & externals survive.
+        let tag_s0 = GoalTag::of(&g1);
+        host.advance_goal(&tag_s0, true, "")?;
+        let snap = host.snapshot();
+        for id in [&rec_nudge_s0.notice.id, &rec_step_s0.notice.id] {
+            let r = snap
+                .records
+                .iter()
+                .find(|r| r.notice.id == *id)
+                .ok_or("missing suppressed step-0 record")?;
+            assert_eq!(r.state, WireRecordState::Applied, "{id}");
+            assert!(r.suppressed, "{id}");
+            assert!(r.outcome.is_empty(), "{id}");
+        }
+        let inflight_after = snap
+            .records
+            .iter()
+            .find(|r| r.notice.id == rec_inflight.notice.id)
+            .ok_or("missing inflight record")?;
+        assert_eq!(
+            inflight_after.state,
+            WireRecordState::Unknown,
+            "in-flight Unknown record must never be suppressed"
+        );
+        let step1_rec = snap
+            .records
+            .iter()
+            .find(|r| {
+                r.state == WireRecordState::Queued
+                    && r.internal_origin
+                        == Some(InternalNoticeOrigin::goal_step(&g1_id, g1_gen, 1))
+            })
+            .cloned()
+            .ok_or("expected queued step-1 goal_step notice")?;
+
+        // Replace goal (new generation > g1_gen): old gen's step-1 notice is suppressed,
+        // new gen's notice survives, and racing old-gen enqueue is refused atomically.
+        // Also verify generation disambiguation even when reusing the exact same `spec.id`.
+        host.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "only".into(),
+                    objective: "REPLACEMENT_GEN".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let g2 = host.snapshot().goal.ok_or("missing g2")?;
+        assert!(g2.generation > g1_gen);
+        let g2_id = g2.spec.id.clone();
+        let g2_gen = g2.generation;
+        assert!(goal_origin_is_obsolete(
+            Some(&g2),
+            &InternalNoticeOrigin::goal_nudge(&g2_id, g1_gen, 0),
+        ));
+        assert!(!goal_origin_is_obsolete(
+            Some(&g2),
+            &InternalNoticeOrigin::goal_nudge(&g2_id, g2_gen, 0),
+        ));
+
+        // Racing stale-generation enqueue is refused atomically.
+        let stale_enq = host.enqueue_record_with_origin(
+            Notice {
+                id: "nudge-stale-race".into(),
+                prompt: "stale race".into(),
+                ..Notice::default()
+            },
+            Some(InternalNoticeOrigin::goal_nudge(&g1_id, g1_gen, 1)),
+        )?;
+        assert!(stale_enq.is_none(), "obsolete-on-arrival goal notice must not enqueue");
+
+        let g2_nudge = host
+            .enqueue_record_with_origin(
+                Notice {
+                    id: "nudge-g2-s0".into(),
+                    prompt: "replacement gen nudge".into(),
+                    ..Notice::default()
+                },
+                Some(InternalNoticeOrigin::goal_nudge(&g2_id, g2_gen, 0)),
+            )?
+            .ok_or("replacement gen nudge must enqueue")?;
+        let snap_g2 = host.snapshot();
+        let old_step1 = snap_g2
+            .records
+            .iter()
+            .find(|r| r.notice.id == step1_rec.notice.id)
+            .ok_or("missing old step1")?;
+        assert_eq!(old_step1.state, WireRecordState::Applied);
+        assert!(old_step1.suppressed);
+        let live_g2 = snap_g2
+            .records
+            .iter()
+            .find(|r| r.notice.id == g2_nudge.notice.id)
+            .ok_or("missing g2 nudge")?;
+        assert_eq!(live_g2.state, WireRecordState::Queued);
+        assert!(!live_g2.suppressed);
+
+        // Register a goal_completed WakeHook and complete g2:
+        // g2_nudge is suppressed, goal_completed hook event fires, externals survive.
+        let hook_marker = dir.path().join("goal-completed-hook.txt");
+        set_state(&host, |s| {
+            s.wake_hooks.make_mut().push(WakeHook {
+                id: "hk-done".into(),
+                events: vec!["goal_completed".to_owned()].into(),
+                command: format!("printf done > '{}'", hook_marker.display()),
+                once: false,
+                ..WakeHook::default()
+            });
+        })?;
+        host.advance_goal(&GoalTag::of(&g2), true, "")?;
+        let expected_hook_key = format!("goal_completed:{g2_id}");
+        let hook_deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let s = host.snapshot();
+            if s.wake_hooks
+                .iter()
+                .any(|h| h.id == "hk-done" && h.last_trigger_key == expected_hook_key && h.fired_count >= 1)
+                && hook_marker.exists()
+            {
+                break;
+            }
+            if Instant::now() > hook_deadline {
+                return Err(format!(
+                    "goal_completed WakeHook did not fire: {:?}",
+                    s.wake_hooks
+                )
+                .into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let snap_done = host.snapshot();
+        assert!(snap_done.goal.as_ref().is_some_and(|g| g.completed));
+        let done_nudge = snap_done
+            .records
+            .iter()
+            .find(|r| r.notice.id == g2_nudge.notice.id)
+            .ok_or("missing completed g2 nudge")?;
+        assert_eq!(done_nudge.state, WireRecordState::Applied);
+        assert!(done_nudge.suppressed);
+        for ext_id in ["nudge-manual-1", "goal-manual-1", "rem-manual-1"] {
+            let ext = snap_done
+                .records
+                .iter()
+                .find(|r| r.notice.id == ext_id)
+                .ok_or("missing external record")?;
+            assert_eq!(
+                ext.state,
+                WireRecordState::Queued,
+                "external notice {ext_id} must never be suppressed"
+            );
+        }
+
+        // --- Part 2: Headless reminders (replace, remove, clear, one-shot preservation) ---
+        for (id, every, after, once) in [
+            ("rkeep", 60, 0, false),
+            ("rdrop", 60, 0, false),
+            ("ronce", 0, 60, true),
+        ] {
+            host.op_reminder_add(&Request {
+                op: "reminder.add".into(),
+                reminder: Some(Reminder {
+                    id: id.into(),
+                    prompt: format!("prompt-{id}"),
+                    every_seconds: every,
+                    after_seconds: after,
+                    once,
+                    ..Reminder::default()
+                }),
+                ..Request::default()
+            })?;
+        }
+        let rems = host.snapshot().reminders;
+        for r in rems.iter() {
+            host.fire_reminder(r);
+        }
+        // `ronce` auto-removed itself from `s.reminders` after firing; its queued record MUST survive!
+        let snap_rem = host.snapshot();
+        assert!(
+            !snap_rem.reminders.iter().any(|r| r.id == "ronce"),
+            "one-shot reminder should settle out of reminders list"
+        );
+        let ronce_rec_id = snap_rem
+            .records
+            .iter()
+            .find(|r| {
+                r.state == WireRecordState::Queued
+                    && r.internal_origin
+                        .as_ref()
+                        .is_some_and(|o| o.kind == "reminder" && o.origin_id == "ronce")
+            })
+            .map(|r| r.notice.id.clone())
+            .ok_or("fired one-shot reminder notice must stay queued")?;
+        let rdrop_old_rec = snap_rem
+            .records
+            .iter()
+            .find(|r| {
+                r.state == WireRecordState::Queued
+                    && r.internal_origin
+                        .as_ref()
+                        .is_some_and(|o| o.kind == "reminder" && o.origin_id == "rdrop")
+            })
+            .cloned()
+            .ok_or("expected rdrop queued record")?;
+        let rdrop_old_gen = rdrop_old_rec
+            .internal_origin
+            .as_ref()
+            .map(|o| o.generation)
+            .ok_or("missing rdrop origin")?;
+
+        // Replace `rdrop` (same id, new generation) -> old gen record suppressed, rkeep & ronce survive.
+        host.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "rdrop".into(),
+                prompt: "prompt-rdrop-v2".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let snap_rep = host.snapshot();
+        let old_rdrop_after = snap_rep
+            .records
+            .iter()
+            .find(|r| r.notice.id == rdrop_old_rec.notice.id)
+            .ok_or("missing old rdrop record")?;
+        assert_eq!(old_rdrop_after.state, WireRecordState::Applied);
+        assert!(old_rdrop_after.suppressed);
+
+        // Fire replacement `rdrop` (new gen) -> enqueues cleanly; then remove `rdrop` -> only new `rdrop` suppressed.
+        let rdrop_v2 = snap_rep
+            .reminders
+            .iter()
+            .find(|r| r.id == "rdrop")
+            .cloned()
+            .ok_or("missing replaced rdrop")?;
+        assert!(rdrop_v2.generation > rdrop_old_gen);
+        host.fire_reminder(&rdrop_v2);
+        let rdrop_v2_rec_id = host
+            .snapshot()
+            .records
+            .iter()
+            .find(|r| {
+                r.state == WireRecordState::Queued
+                    && r.internal_origin
+                        == Some(InternalNoticeOrigin::reminder("rdrop", rdrop_v2.generation))
+            })
+            .map(|r| r.notice.id.clone())
+            .ok_or("expected replaced rdrop v2 queued record")?;
+        host.op_reminder_remove("rdrop")?;
+        let snap_rm = host.snapshot();
+        let rdrop_v2_after = snap_rm
+            .records
+            .iter()
+            .find(|r| r.notice.id == rdrop_v2_rec_id)
+            .ok_or("missing rdrop v2")?;
+        assert_eq!(rdrop_v2_after.state, WireRecordState::Applied);
+        assert!(rdrop_v2_after.suppressed);
+        assert!(
+            snap_rm
+                .records
+                .iter()
+                .any(|r| r.notice.id == ronce_rec_id && r.state == WireRecordState::Queued),
+            "one-shot reminder must survive unrelated reminder.remove"
+        );
+
+        // `op_reminder_clear` suppresses remaining active reminder `rkeep`, preserves fired `ronce` and external `rem-manual-1`.
+        host.op_reminder_clear()?;
+        let snap_clr = host.snapshot();
+        assert!(
+            snap_clr.records.iter().any(|r| {
+                r.state == WireRecordState::Applied
+                    && r.suppressed
+                    && r.internal_origin
+                        .as_ref()
+                        .is_some_and(|o| o.kind == "reminder" && o.origin_id == "rkeep")
+            }),
+            "rkeep queued record should be suppressed by reminder.clear"
+        );
+        assert!(
+            snap_clr
+                .records
+                .iter()
+                .any(|r| r.notice.id == ronce_rec_id && r.state == WireRecordState::Queued),
+            "already-fired one-shot reminder must survive reminder.clear"
+        );
+        assert!(
+            snap_clr
+                .records
+                .iter()
+                .any(|r| r.notice.id == "rem-manual-1" && r.state == WireRecordState::Queued),
+            "external rem-manual-1 must survive reminder.clear"
+        );
+
+        // --- Part 3: Interactive suppression, in-flight protection, WaitDelivery wire stripping, release_claim ---
+        let idir = tempfile::Builder::new().prefix("dir239-i-").tempdir_in("/tmp")?;
+        let mut icfg = HostConfig::for_session(idir.path(), "dir239-interactive")?;
+        icfg.mode = WireMode::Interactive;
+        icfg.interactive_backend = WireInteractiveBackend::Native;
+        icfg.burst_coalesce_idle = Duration::ZERO;
+        icfg.unstuck_config = Some(idir.path().join("absent-unstuck.toml"));
+        let ihost = open_host_with_cfg(icfg)?;
+        set_state(&ihost, |s| {
+            s.fence = Some(WireFence::Open);
+            s.input_state = Some(WireInputState::Idle);
+        })?;
+        ihost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "s1".into(),
+                    objective: "INT_OBJ".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let gi = ihost.snapshot().goal.ok_or("missing gi")?;
+        let gi_origin = InternalNoticeOrigin::goal_nudge(&gi.spec.id, gi.generation, 0);
+
+        // External notice with identical prompt AND `nudge-` ID must NOT dedup with internal notice!
+        ihost.enqueue_interactive_inner(
+            Some("nudge-manual-same"),
+            "external",
+            "identical nudge text",
+            false,
+            false,
+            false,
+            "",
+            false,
+            None,
+            None,
+        )?;
+        ihost.enqueue_interactive_inner(
+            Some("iq-claimed"),
+            "goal",
+            "identical nudge text",
+            false,
+            false,
+            false,
+            "",
+            false,
+            Some(gi_origin.clone()),
+            None,
+        )?;
+        assert_eq!(
+            ihost.snapshot().pending_interactive.len(),
+            2,
+            "external and internal items with identical prompts must never merge"
+        );
+
+        // Claim the two items via wait and verify wire WaitDelivery strips `internal_origin`.
+        let offer = ihost
+            .claim_for_wait()
+            .ok_or("expected WaitOffer for interactive items")?;
+        let wire_frame = String::from_utf8(offer.frame.clone())?;
+        assert!(
+            !wire_frame.contains("internal_origin"),
+            "WaitDelivery wire frame must strip internal_origin: {wire_frame}"
+        );
+
+        // Enqueue an unprotected obsolete item and an uncertain item while the claim is active.
+        ihost.enqueue_interactive_inner(
+            Some("iq-unprotected"),
+            "goal",
+            "unprotected nudge",
+            false,
+            false,
+            false,
+            "",
+            false,
+            Some(gi_origin.clone()),
+            None,
+        )?;
+        ihost.enqueue_interactive_inner(
+            Some("iq-uncertain"),
+            "goal",
+            "uncertain nudge",
+            false,
+            false,
+            false,
+            "",
+            false,
+            Some(gi_origin),
+            None,
+        )?;
+        ihost
+            .lock()
+            .uncertain_items
+            .insert("iq-uncertain".to_owned());
+
+        // Clear the goal: ONLY `iq-unprotected` is removed; external, claimed, and uncertain survive!
+        ihost.op_goal_clear(&Request {
+            op: "goal.clear".into(),
+            ..Request::default()
+        })?;
+        let ids_after_clear: Vec<String> = ihost
+            .snapshot()
+            .pending_interactive
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert!(!ids_after_clear.contains(&"iq-unprotected".to_owned()));
+        assert!(ids_after_clear.contains(&"nudge-manual-same".to_owned()));
+        assert!(ids_after_clear.contains(&"iq-claimed".to_owned()));
+        assert!(ids_after_clear.contains(&"iq-uncertain".to_owned()));
+
+        // Releasing the un-acked claim immediately suppresses the now-unprotected `iq-claimed`
+        // while preserving external `nudge-manual-same` and `iq-uncertain`!
+        ihost.release_claim(offer.token);
+        let ids_after_release: Vec<String> = ihost
+            .snapshot()
+            .pending_interactive
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert!(
+            !ids_after_release.contains(&"iq-claimed".to_owned()),
+            "un-acked released obsolete goal notice should be suppressed: {ids_after_release:?}"
+        );
+        assert!(ids_after_release.contains(&"nudge-manual-same".to_owned()));
+        assert!(ids_after_release.contains(&"iq-uncertain".to_owned()));
+
+        // Verify `exclusive_consumer.active_turn_id` also protects an interactive item.
+        ihost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "s1".into(),
+                    objective: "TURN_OBJ".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let gt = ihost.snapshot().goal.ok_or("missing gt")?;
+        ihost.enqueue_interactive_inner(
+            Some("iq-active-turn"),
+            "goal",
+            "active turn nudge",
+            false,
+            false,
+            false,
+            "",
+            false,
+            Some(InternalNoticeOrigin::goal_step(&gt.spec.id, gt.generation, 0)),
+            None,
+        )?;
+        let turn_rev = ihost
+            .snapshot()
+            .pending_interactive
+            .iter()
+            .find(|i| i.id == "iq-active-turn")
+            .map(|i| i.rev)
+            .ok_or("missing iq-active-turn")?;
+        set_state(&ihost, |s| {
+            s.session_id = "sess-dir239".into();
+            s.exclusive_consumer = Some(sanctuary_wire::ExclusiveConsumer {
+                consumer_id: "el-1".into(),
+                active_turn_id: "iq-active-turn".into(),
+                active_turn_rev: turn_rev,
+                ..sanctuary_wire::ExclusiveConsumer::default()
+            });
+        })?;
+        ihost.op_goal_clear(&Request {
+            op: "goal.clear".into(),
+            ..Request::default()
+        })?;
+        assert!(
+            ihost
+                .snapshot()
+                .pending_interactive
+                .iter()
+                .any(|i| i.id == "iq-active-turn"),
+            "active_turn_id item must remain protected on goal.clear"
+        );
+
+        host.close().await;
+        ihost.close().await;
+        Ok(())
+    }
+
+    // Claim (DIR-239 Gate-2 Remediation): covers every concurrency, provenance,
+    // claim-release, restart, coalescing, and starvation-continuity invariant:
+    // 1. Untagged external lookalikes (`rem-tick-3-3000` headless, `reminder:tick`
+    //    interactive) are never overwritten, adopted, or suppressed.
+    // 2. Completed final-step goals remain terminal if `nudge` runs on a stale snapshot.
+    // 3. Protected invalidated reminders latch `invalidated = true` and are suppressed
+    //    on un-acked `release_claim`, `consumer.reconcile`, `consumer.release`, and
+    //    restart recovery while fired one-shots (`once: true`) and durable PTY
+    //    markers stay preserved.
+    // 4. `reminders_inflight` is keyed by `(id, generation)` so replacing generation A
+    //    with B while A is in flight never drops B's event.
+    // 5. Same-ID, same-prompt, same-ms replacement generation headless firing allocates
+    //    a distinct generation-scoped notice ID rather than colliding with suppressed gen A.
+    // 6. Unprotected same-generation interactive reminder duplicates coalesce on
+    //    claim release preserving latest revision and earliest `first_pending_at`.
+    // 7. Suppressing the oldest starved internal item preserves active starvation
+    //    episode identity when surviving items remain starved, and clears when healthy.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dir239_gate2_remediation_regressions() -> TestResult {
+        // --- 1, 2, 4, 5: Headless provenance, terminal nudge, (id, gen) inflight, same-ms replacement ---
+        let hdir = tempfile::Builder::new().prefix("dir239-g2h-").tempdir_in("/tmp")?;
+        let mut hcfg = HostConfig::for_session(hdir.path(), "dir239-g2-headless")?;
+        hcfg.mode = WireMode::Headless;
+        hcfg.unstuck_config = Some(hdir.path().join("absent-unstuck.toml"));
+        let h = open_host_with_cfg(hcfg)?;
+        set_state(&h, |s| {
+            s.fence = Some(WireFence::Open);
+            s.input_state = Some(WireInputState::Idle);
+        })?;
+
+        // 1a. External user notice literally named `rem-tick-3-3000` must never be adopted/suppressed.
+        h.enqueue_record(Notice {
+            id: "rem-tick-3-3000".into(),
+            prompt: "user-literal-lookalike".into(),
+            ..Notice::default()
+        })?;
+        h.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "tick".into(),
+                prompt: "real-reminder".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let tick_r = h
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "tick")
+            .cloned()
+            .ok_or("missing tick reminder")?;
+        h.fire_reminder(&tick_r);
+        h.op_reminder_remove("tick")?;
+        let user_rec = h
+            .snapshot()
+            .records
+            .iter()
+            .find(|r| r.notice.id == "rem-tick-3-3000")
+            .cloned()
+            .ok_or("user lookalike record vanished")?;
+        assert_eq!(user_rec.state, WireRecordState::Queued);
+        assert_eq!(user_rec.notice.prompt, "user-literal-lookalike");
+        assert!(user_rec.internal_origin.is_none());
+        assert!(!user_rec.suppressed);
+
+        // 2. Completed final-step goal must stay terminal when `nudge` runs on a stale active snapshot.
+        h.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "final".into(),
+                    objective: "FINAL_STEP".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                grace_ms: 1,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let stale_active_goal = h.snapshot().goal.ok_or("missing goal")?;
+        let rec_count_before = h.snapshot().records.len();
+        h.advance_goal(&GoalTag::of(&stale_active_goal), true, "")?;
+        assert!(h.snapshot().goal.as_ref().is_some_and(|g| g.completed));
+        h.nudge(&stale_active_goal, 60_000, 0);
+        let after_stale_nudge = h.snapshot();
+        let terminal = after_stale_nudge.goal.as_ref().ok_or("missing terminal goal")?;
+        assert!(terminal.completed, "stale nudge must never un-complete terminal goal");
+        assert_eq!(terminal.state, WireGoalState::Satisfied);
+        assert_eq!(after_stale_nudge.records.len(), rec_count_before);
+
+        // 4. `reminders_inflight` keyed by `(id, generation)`: old gen in flight never drops new gen.
+        h.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "rswap".into(),
+                prompt: "gen-old".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let old_swap = h
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "rswap")
+            .cloned()
+            .ok_or("missing old rswap")?;
+        h.lock()
+            .reminders_inflight
+            .insert(("rswap".to_owned(), old_swap.generation));
+        h.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "rswap".into(),
+                prompt: "gen-new".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let new_swap = h
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "rswap")
+            .cloned()
+            .ok_or("missing new rswap")?;
+        assert!(new_swap.generation > old_swap.generation);
+        h.fire_reminder(&new_swap);
+        assert!(
+            h.snapshot().records.iter().any(|r| {
+                r.state == WireRecordState::Queued
+                    && r.internal_origin
+                        == Some(InternalNoticeOrigin::reminder("rswap", new_swap.generation))
+            }),
+            "replacement generation must fire even while old generation is in flight"
+        );
+        h.lock()
+            .reminders_inflight
+            .remove(&("rswap".to_owned(), old_swap.generation));
+
+        // 5. Same-ID, same-prompt, same-ms replacement generation allocates distinct notice ID.
+        let fixed_ms = 1_798_000_000_000u64;
+        h.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "rsame".into(),
+                prompt: "identical-prompt".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let rsame_v1 = h
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "rsame")
+            .cloned()
+            .ok_or("missing rsame v1")?;
+        assert!(h.enqueue_reminder_record(&rsame_v1, fixed_ms)?);
+        h.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "rsame".into(),
+                prompt: "identical-prompt".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let rsame_v2 = h
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "rsame")
+            .cloned()
+            .ok_or("missing rsame v2")?;
+        assert!(h.enqueue_reminder_record(&rsame_v2, fixed_ms)?);
+        let snap_same = h.snapshot();
+        assert!(
+            snap_same.records.iter().any(|r| {
+                r.state == WireRecordState::Applied
+                    && r.suppressed
+                    && r.internal_origin
+                        == Some(InternalNoticeOrigin::reminder("rsame", rsame_v1.generation))
+            }),
+            "v1 record should be suppressed"
+        );
+        assert!(
+            snap_same.records.iter().any(|r| {
+                r.state == WireRecordState::Queued
+                    && !r.suppressed
+                    && r.internal_origin
+                        == Some(InternalNoticeOrigin::reminder("rsame", rsame_v2.generation))
+            }),
+            "same-ms replacement generation v2 must enqueue cleanly with distinct ID"
+        );
+
+        // 5b. Boundary-length (100-char and 128-char) headless reminder IDs deliver
+        // cleanly without exceeding `MAX_ID_BYTES` (128) and suppress by exact origin.
+        for len in [100usize, 128usize] {
+            let long_id = format!("r{}", "a".repeat(len - 1));
+            h.op_reminder_add(&Request {
+                op: "reminder.add".into(),
+                reminder: Some(Reminder {
+                    id: long_id.clone(),
+                    prompt: format!("long-id-{len}"),
+                    every_seconds: 60,
+                    ..Reminder::default()
+                }),
+                ..Request::default()
+            })?;
+            let long_rem = h
+                .snapshot()
+                .reminders
+                .iter()
+                .find(|r| r.id == long_id)
+                .cloned()
+                .ok_or("missing long-id reminder")?;
+            assert!(
+                h.enqueue_reminder_record(&long_rem, fixed_ms)?,
+                "boundary-length {len}-byte reminder ID must deliver"
+            );
+            let delivered_rec = h
+                .snapshot()
+                .records
+                .iter()
+                .find(|r| {
+                    r.state == WireRecordState::Queued
+                        && r.internal_origin
+                            == Some(InternalNoticeOrigin::reminder(&long_id, long_rem.generation))
+                })
+                .cloned()
+                .ok_or("missing delivered long-id record")?;
+            assert!(delivered_rec.notice.id.len() <= 128);
+            h.op_reminder_remove(&long_id)?;
+            assert!(h.snapshot().records.iter().any(|r| {
+                r.notice.id == delivered_rec.notice.id
+                    && r.state == WireRecordState::Applied
+                    && r.suppressed
+            }));
+        }
+        h.close().await;
+
+        // --- 1b, 3, 6, 7: Interactive provenance, durable reminder invalidation, release/reconcile/restart, coalescing, starvation continuity ---
+        let idir = tempfile::Builder::new().prefix("dir239-g2i-").tempdir_in("/tmp")?;
+        let mut icfg = HostConfig::for_session(idir.path(), "dir239-g2-interactive")?;
+        icfg.mode = WireMode::Interactive;
+        icfg.interactive_backend = WireInteractiveBackend::Native;
+        icfg.interactive_delivery = WireInteractiveDelivery::WaitOnly;
+        icfg.burst_coalesce_idle = Duration::ZERO;
+        icfg.unstuck_config = Some(idir.path().join("absent-unstuck.toml"));
+        let ih = open_host_with_cfg(icfg.clone())?;
+        set_state(&ih, |s| {
+            s.fence = Some(WireFence::Open);
+            s.input_state = Some(WireInputState::Idle);
+            s.session_id = "sess-g2i".into();
+        })?;
+        // Ensure `has_waiters()` is true so `fire_reminder` routes into `pending_interactive`.
+        let (w_id, _w_rx) = ih.register_waiter()?;
+
+        // 1b. Untagged interactive item with `source = "reminder:tick"` must never be adopted/suppressed
+        // by either a new generation (>=1) OR a legacy generation-0 reminder!
+        ih.enqueue_interactive_inner(
+            Some("ext-rem-lookalike"),
+            "reminder:tick",
+            "user-lookalike",
+            false,
+            false,
+            false,
+            "",
+            false,
+            None,
+            None,
+        )?;
+        // Legacy generation-0 reminder firing must NEVER adopt untagged `ext-rem-lookalike`.
+        set_state(&ih, |s| {
+            s.reminders.make_mut().push(Reminder {
+                id: "tick".into(),
+                prompt: "legacy-gen0-tick".into(),
+                every_seconds: 60,
+                enabled: true,
+                generation: 0,
+                ..Reminder::default()
+            });
+        })?;
+        let legacy_tick = ih
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "tick" && r.generation == 0)
+            .cloned()
+            .ok_or("missing legacy gen0 tick")?;
+        ih.fire_reminder(&legacy_tick);
+        assert_eq!(ih.snapshot().pending_interactive.len(), 2);
+        ih.op_reminder_remove("tick")?;
+        assert_eq!(ih.snapshot().pending_interactive.len(), 1);
+        assert_eq!(ih.snapshot().pending_interactive[0].id, "ext-rem-lookalike");
+        assert!(ih.snapshot().pending_interactive[0].internal_origin.is_none());
+
+        // Same check with `op_reminder_add` (generation >= 1).
+        ih.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "tick".into(),
+                prompt: "internal-tick".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let itick = ih
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "tick")
+            .cloned()
+            .ok_or("missing interactive tick")?;
+        ih.fire_reminder(&itick);
+        // Explicit cross-origin ID collision MUST fail closed with `request_conflict` (not `state_corrupt`).
+        let internal_tick_id = ih
+            .snapshot()
+            .pending_interactive
+            .iter()
+            .find(|i| i.internal_origin.is_some())
+            .map(|i| i.id.clone())
+            .ok_or("missing internal tick item")?;
+        let cross_collision = ih.enqueue_interactive_inner(
+            Some(&internal_tick_id),
+            "external",
+            "distinct-external-prompt",
+            false,
+            false,
+            false,
+            "",
+            false,
+            None,
+            None,
+        );
+        assert_eq!(
+            cross_collision.err().map(|e| e.code().to_owned()).as_deref(),
+            Some("request_conflict"),
+            "explicit cross-origin ID collision must fail closed with request_conflict"
+        );
+        // Overlapping external prompt with explicit internal ID MUST still return
+        // `request_conflict` BEFORE prompt-based dedup can upgrade an existing external item!
+        ih.enqueue_interactive_inner(
+            Some("ext-overlap-b"),
+            "external",
+            "overlap-prompt-p",
+            false,
+            false,
+            false,
+            "",
+            false,
+            None,
+            None,
+        )?;
+        let before_queue = ih.snapshot().pending_interactive;
+        let overlap_collision = ih.enqueue_interactive_inner(
+            Some(&internal_tick_id),
+            "external",
+            "overlap-prompt-p",
+            true,
+            false,
+            false,
+            "",
+            false,
+            None,
+            None,
+        );
+        assert_eq!(
+            overlap_collision.err().map(|e| e.code().to_owned()).as_deref(),
+            Some("request_conflict"),
+            "explicit cross-origin ID collision must preempt prompt-based dedup"
+        );
+        assert_eq!(
+            ih.snapshot().pending_interactive,
+            before_queue,
+            "refused cross-origin collision must leave the entire pending queue unchanged"
+        );
+        set_state(&ih, |s| {
+            s.pending_interactive
+                .make_mut()
+                .retain(|i| i.id != "ext-overlap-b");
+        })?;
+        ih.op_reminder_remove("tick")?;
+        assert_eq!(ih.snapshot().pending_interactive.len(), 1);
+        assert_eq!(ih.snapshot().pending_interactive[0].id, "ext-rem-lookalike");
+
+        // 3a. Claimed recurring reminder invalidated by `reminder.remove` latches `invalidated = true`
+        // and is suppressed on `release_claim`, while fired one-shot survives!
+        ih.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "rec1".into(),
+                prompt: "recurring-1".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        ih.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "once1".into(),
+                prompt: "oneshot-1".into(),
+                after_seconds: 60,
+                once: true,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let rec1 = ih
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "rec1")
+            .cloned()
+            .ok_or("missing rec1")?;
+        let once1 = ih
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "once1")
+            .cloned()
+            .ok_or("missing once1")?;
+        ih.fire_reminder(&rec1);
+        ih.fire_reminder(&once1);
+        // Atomic one-shot retirement: `once1` is ALREADY removed from `s.reminders`!
+        assert!(!ih.snapshot().reminders.iter().any(|r| r.id == "once1"));
+        let offer = ih.claim_for_wait().ok_or("expected claim")?;
+        ih.op_reminder_remove("rec1")?;
+        // While claimed, `rec1` stays present with `invalidated == true`; `once1` has `invalidated == false`.
+        let snap_claimed = ih.snapshot();
+        assert!(snap_claimed.pending_interactive.iter().any(|i| {
+            i.internal_origin
+                .as_ref()
+                .is_some_and(|o| o.origin_id == "rec1" && o.invalidated)
+        }));
+        assert!(snap_claimed.pending_interactive.iter().any(|i| {
+            i.internal_origin
+                .as_ref()
+                .is_some_and(|o| o.origin_id == "once1" && !o.invalidated)
+        }));
+        // Release without ACK: `rec1` suppressed, `once1` & `ext-rem-lookalike` survive!
+        ih.release_claim(offer.token);
+        let snap_rel = ih.snapshot();
+        assert!(!snap_rel.pending_interactive.iter().any(|i| {
+            i.internal_origin
+                .as_ref()
+                .is_some_and(|o| o.origin_id == "rec1")
+        }));
+        assert!(snap_rel.pending_interactive.iter().any(|i| {
+            i.internal_origin
+                .as_ref()
+                .is_some_and(|o| o.origin_id == "once1")
+        }));
+
+        // 6. Unprotected same-generation interactive reminder duplicates coalesce on release_claim.
+        set_state(&ih, |s| s.pending_interactive = Default::default())?;
+        ih.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "rdup".into(),
+                prompt: "rdup-v1".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let mut rdup = ih
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "rdup")
+            .cloned()
+            .ok_or("missing rdup")?;
+        ih.fire_reminder(&rdup);
+        let earliest_ts = "2026-01-01T00:00:00Z".to_owned();
+        set_state(&ih, |s| {
+            s.pending_interactive.make_mut()[0].first_pending_at = earliest_ts.clone();
+        })?;
+        let dup_offer = ih.claim_for_wait().ok_or("expected rdup claim")?;
+        rdup.prompt = "rdup-v2".into();
+        ih.fire_reminder(&rdup);
+        assert_eq!(ih.snapshot().pending_interactive.len(), 2);
+        ih.release_claim(dup_offer.token);
+        let after_dup_rel = ih.snapshot();
+        assert_eq!(after_dup_rel.pending_interactive.len(), 1);
+        assert_eq!(after_dup_rel.pending_interactive[0].prompt, "rdup-v2");
+        assert_eq!(after_dup_rel.pending_interactive[0].first_pending_at, earliest_ts);
+        ih.op_reminder_clear()?;
+
+        // 3b. `consumer.reconcile` and `consumer.release` suppress obsolete goal & invalidated reminder on offer revocation!
+        // Unregister the ordinary waiter before acquiring the exclusive consumer lease,
+        // then register an authenticated consumer waiter so `fire_reminder` routes interactively.
+        ih.unregister_waiter(w_id);
+        let my_pid = i64::from(std::process::id());
+        let st = ih.snapshot();
+        ih.op_consumer_acquire(
+            &Request {
+                op: "consumer.acquire".into(),
+                execution: st.execution.clone(),
+                epoch: st.epoch,
+                consumer_id: "el-g2".into(),
+                ..Request::default()
+            },
+            my_pid,
+        )
+        .await?;
+        let consumer_ctx = ConsumerAuth {
+            consumer_id: "el-g2".into(),
+            peer_pid: my_pid,
+            expected_session_id: "sess-g2i".into(),
+        };
+        let (cw_id, _cw_rx) = ih.register_waiter_ex(0, Some(&consumer_ctx))?;
+        ih.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "s1".into(),
+                    objective: "CONS_OBJ".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let cg = ih.snapshot().goal.ok_or("missing cg")?;
+        ih.enqueue_interactive_inner(
+            Some("iq-cons-goal"),
+            "goal",
+            "cons goal nudge",
+            false,
+            false,
+            false,
+            "",
+            false,
+            Some(InternalNoticeOrigin::goal_nudge(&cg.spec.id, cg.generation, 0)),
+            None,
+        )?;
+        let WaitClaim::Offer(cons_offer) =
+            ih.claim_for_wait_with_options(true, Some(1), 0, Some(&consumer_ctx))
+        else {
+            return Err("expected consumer WaitOffer".into());
+        };
+        let cons_item = cons_offer.delivery.items[0].clone();
+        ih.op_goal_clear(&Request {
+            op: "goal.clear".into(),
+            ..Request::default()
+        })?;
+        assert!(ih.snapshot().pending_interactive.iter().any(|i| i.id == "iq-cons-goal"));
+        let st_rec = ih.snapshot();
+        let acked = ih.op_consumer_reconcile(
+            &Request {
+                op: "consumer.reconcile".into(),
+                execution: st_rec.execution.clone(),
+                epoch: st_rec.epoch,
+                consumer_id: "el-g2".into(),
+                expected_session_id: st_rec.session_id.clone(),
+                delivery_id: cons_offer.delivery.delivery_id.clone(),
+                item_id: cons_item.id.clone(),
+                item_rev: cons_item.rev,
+                ..Request::default()
+            },
+            my_pid,
+        )?;
+        assert!(!acked);
+        assert!(
+            !ih.snapshot().pending_interactive.iter().any(|i| i.id == "iq-cons-goal"),
+            "consumer.reconcile revoking offer must suppress obsolete goal item"
+        );
+        // Same check for `consumer.release` with a claimed invalidated reminder.
+        ih.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "crem".into(),
+                prompt: "cons-rem".into(),
+                every_seconds: 60,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        let crem = ih
+            .snapshot()
+            .reminders
+            .iter()
+            .find(|r| r.id == "crem")
+            .cloned()
+            .ok_or("missing crem")?;
+        ih.fire_reminder(&crem);
+        let WaitClaim::Offer(_rel_offer) =
+            ih.claim_for_wait_with_options(true, Some(1), 0, Some(&consumer_ctx))
+        else {
+            return Err("expected consumer reminder WaitOffer".into());
+        };
+        ih.op_reminder_remove("crem")?;
+        let st_rel = ih.snapshot();
+        ih.op_consumer_release(
+            &Request {
+                op: "consumer.release".into(),
+                execution: st_rel.execution.clone(),
+                epoch: st_rel.epoch,
+                consumer_id: "el-g2".into(),
+                expected_session_id: st_rel.session_id.clone(),
+                ..Request::default()
+            },
+            my_pid,
+        )?;
+        assert!(
+            ih.snapshot().pending_interactive.is_empty(),
+            "consumer.release revoking offer must suppress invalidated reminder"
+        );
+
+        // 7. Starvation episode continuity: suppressing oldest obsolete item preserves episode
+        // when surviving item is also starved (>180s), and clears when surviving item is healthy.
+        ih.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "s1".into(),
+                    objective: "STARVE_OBJ".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let sg = ih.snapshot().goal.ok_or("missing sg")?;
+        ih.enqueue_interactive_inner(
+            Some("iq-starve-old-goal"),
+            "goal",
+            "starved goal nudge",
+            false,
+            false,
+            false,
+            "",
+            false,
+            Some(InternalNoticeOrigin::goal_nudge(&sg.spec.id, sg.generation, 0)),
+            None,
+        )?;
+        ih.enqueue_interactive_inner(
+            Some("iq-starve-ext"),
+            "external",
+            "also starved external",
+            false,
+            false,
+            false,
+            "",
+            false,
+            None,
+            None,
+        )?;
+        {
+            let mut inner = ih.lock();
+            let now = Instant::now();
+            inner
+                .first_pending_origin
+                .insert("iq-starve-old-goal".into(), (now, 300_000));
+            inner
+                .first_pending_origin
+                .insert("iq-starve-ext".into(), (now, 240_000));
+        }
+        set_state(&ih, |s| {
+            s.starvation_episode_seq = 7;
+            s.starvation = Some(QueueStarvationFinding {
+                episode_id: 7,
+                oldest_age_ms: 300_000,
+                oldest_item_id: "iq-starve-old-goal".into(),
+                escalated: true,
+                escalation_status: "delivered".into(),
+                escalation_key: "queue_starvation:test:ep7".into(),
+                ..QueueStarvationFinding::default()
+            });
+        })?;
+        ih.op_goal_clear(&Request {
+            op: "goal.clear".into(),
+            ..Request::default()
+        })?;
+        let cont = ih
+            .snapshot()
+            .starvation
+            .ok_or("starvation episode must stay active when surviving item is still starved")?;
+        assert_eq!(cont.episode_id, 7);
+        assert!(cont.escalated);
+        assert_eq!(cont.escalation_key, "queue_starvation:test:ep7");
+        assert_eq!(cont.oldest_item_id, "iq-starve-ext");
+        assert!(cont.oldest_age_ms >= 240_000);
+
+        // Contrast: when the surviving item is healthy (<180s), suppressing the
+        // oldest starved obsolete goal item clears `s.starvation` to `None`.
+        set_state(&ih, |s| {
+            s.pending_interactive = Default::default();
+            s.starvation = None;
+        })?;
+        ih.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "s1".into(),
+                    objective: "HEALTHY_AFTER_OBJ".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let hg = ih.snapshot().goal.ok_or("missing hg")?;
+        ih.enqueue_interactive_inner(
+            Some("iq-starve-old-goal-2"),
+            "goal",
+            "starved goal nudge 2",
+            false,
+            false,
+            false,
+            "",
+            false,
+            Some(InternalNoticeOrigin::goal_nudge(&hg.spec.id, hg.generation, 0)),
+            None,
+        )?;
+        ih.enqueue_interactive_inner(
+            Some("iq-healthy-ext"),
+            "external",
+            "fresh external",
+            false,
+            false,
+            false,
+            "",
+            false,
+            None,
+            None,
+        )?;
+        {
+            let mut inner = ih.lock();
+            let now = Instant::now();
+            inner
+                .first_pending_origin
+                .insert("iq-starve-old-goal-2".into(), (now, 300_000));
+            inner
+                .first_pending_origin
+                .insert("iq-healthy-ext".into(), (now, 1_000));
+        }
+        set_state(&ih, |s| {
+            s.starvation = Some(QueueStarvationFinding {
+                episode_id: 8,
+                oldest_age_ms: 300_000,
+                oldest_item_id: "iq-starve-old-goal-2".into(),
+                escalated: true,
+                escalation_status: "delivered".into(),
+                escalation_key: "queue_starvation:test:ep8".into(),
+                ..QueueStarvationFinding::default()
+            });
+        })?;
+        ih.op_goal_clear(&Request {
+            op: "goal.clear".into(),
+            ..Request::default()
+        })?;
+        assert!(
+            ih.snapshot().starvation.is_none(),
+            "starvation must clear when only healthy surviving items remain"
+        );
+        ih.unregister_waiter(cw_id);
+
+        // 3c. Restart recovery suppresses persisted obsolete goal & invalidated reminder
+        // while retaining durable `pending_pty_submits` item and fired one-shot reminder!
+        let pty_goal_item = InteractiveQueueItem {
+            id: "iq-pty-protected".into(),
+            source: "goal".into(),
+            prompt: "pasted before crash".into(),
+            created_at: "2026-12-26T00:00:00Z".into(),
+            first_pending_at: "2026-12-26T00:00:00Z".into(),
+            rev: 50,
+            internal_origin: Some(InternalNoticeOrigin::goal_nudge("old-goal", 1, 0)),
+            ..InteractiveQueueItem::default()
+        };
+        let pty_digest = item_content_digest(&pty_goal_item);
+        let mut inv_rem_origin = InternalNoticeOrigin::reminder("dead-rem", 2);
+        inv_rem_origin.invalidated = true;
+        let oneshot_origin = InternalNoticeOrigin::reminder("fired-once", 3);
+        set_state(&ih, |s| {
+            s.goal = None;
+            s.starvation = None;
+            s.item_rev_seq = s.item_rev_seq.max(60);
+            s.pending_interactive = vec![
+                InteractiveQueueItem {
+                    id: "iq-restart-obsolete-goal".into(),
+                    source: "goal".into(),
+                    prompt: "drop on restart".into(),
+                    rev: 51,
+                    internal_origin: Some(InternalNoticeOrigin::goal_nudge("old-goal", 1, 0)),
+                    ..InteractiveQueueItem::default()
+                },
+                InteractiveQueueItem {
+                    id: "iq-restart-inv-rem".into(),
+                    source: "reminder:dead-rem".into(),
+                    prompt: "drop inv rem on restart".into(),
+                    rev: 52,
+                    internal_origin: Some(inv_rem_origin),
+                    ..InteractiveQueueItem::default()
+                },
+                InteractiveQueueItem {
+                    id: "iq-restart-oneshot".into(),
+                    source: "reminder:fired-once".into(),
+                    prompt: "keep fired oneshot on restart".into(),
+                    rev: 53,
+                    internal_origin: Some(oneshot_origin),
+                    ..InteractiveQueueItem::default()
+                },
+                pty_goal_item.clone(),
+            ]
+            .into();
+            s.pending_pty_submits = vec![PendingPtySubmit {
+                token: 9,
+                created_at: pty_goal_item.created_at.clone(),
+                phase: PendingSubmitPhase::Pasted,
+                items: vec![PendingPtySubmitItem {
+                    id: pty_goal_item.id.clone(),
+                    rev: pty_goal_item.rev,
+                    created_at: pty_goal_item.created_at.clone(),
+                    prompt_digest: pty_digest,
+                }],
+            }];
+        })?;
+        drop(_w_rx);
+        ih.close().await;
+        let reopened = open_host_with_cfg(icfg)?;
+        let surviving_ids: Vec<String> = reopened
+            .snapshot()
+            .pending_interactive
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert!(!surviving_ids.contains(&"iq-restart-obsolete-goal".to_owned()));
+        assert!(!surviving_ids.contains(&"iq-restart-inv-rem".to_owned()));
+        assert!(surviving_ids.contains(&"iq-restart-oneshot".to_owned()));
+        assert!(surviving_ids.contains(&"iq-pty-protected".to_owned()));
+        reopened.close().await;
         Ok(())
     }
 }

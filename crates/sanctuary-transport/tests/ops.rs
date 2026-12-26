@@ -424,7 +424,7 @@ async fn up_refuses_unsafe_seat_files_and_oversized_plans() -> TestResult {
     let r = run_up(opts.clone()).await?;
     assert!(r.first().is_some_and(|r| !r.ok && r.code == "headless_plan_not_found"), "{r:?}");
 
-    // Valid headless plan.json is preserved verbatim.
+    // Valid headless plan.json is preserved with canonical CURATOR_HOST_EXECUTION injected.
     seat("small", serde_json::json!({"version": "launch-spec/v1", "seat": "small", "harness": "codex", "mode": "headless"}))?;
     std::fs::write(
         sessions.join("small").join("plan.json"),
@@ -438,7 +438,7 @@ async fn up_refuses_unsafe_seat_files_and_oversized_plans() -> TestResult {
             && r.haligward_args.is_empty()
             && r.runner_plan.as_ref().is_some_and(|p| p.binary == "/bin/sh"
                 && p.args.as_slice() == ["-c", "echo hi"]
-                && p.env.as_slice() == ["FOO=bar"])),
+                && p.env.as_slice() == ["FOO=bar", "CURATOR_HOST_EXECUTION=small"])),
         "{r:?}"
     );
 

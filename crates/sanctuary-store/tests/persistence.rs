@@ -775,6 +775,93 @@ fn reject_inconsistent_protocol_and_metadata() -> TestResult {
         }
         code(validate_state(&state), "state_corrupt");
     }
+    // `Record.suppressed` and `internal_origin` validation on both queues.
+    let mut sup_ok = fixture();
+    sup_ok.records[0].state = WireRecordState::Applied;
+    sup_ok.records[0].internal_origin = Some(sanctuary_wire::InternalNoticeOrigin::goal_nudge(
+        "goal-1", 1, 0,
+    ));
+    sup_ok.records[0].suppressed = true;
+    validate_state(&sup_ok)?;
+    for bad_origin in [
+        sanctuary_wire::InternalNoticeOrigin::default(),
+        sanctuary_wire::InternalNoticeOrigin {
+            kind: "bogus".into(),
+            origin_id: "x".into(),
+            generation: 1,
+            step_index: None,
+            invalidated: false,
+        },
+        sanctuary_wire::InternalNoticeOrigin {
+            kind: "goal_nudge".into(),
+            origin_id: "goal-1".into(),
+            generation: 1,
+            step_index: None,
+            invalidated: false,
+        },
+        sanctuary_wire::InternalNoticeOrigin {
+            kind: "goal_step".into(),
+            origin_id: "goal-1".into(),
+            generation: 1,
+            step_index: Some(-1),
+            invalidated: false,
+        },
+        sanctuary_wire::InternalNoticeOrigin {
+            kind: "goal_nudge".into(),
+            origin_id: "goal-1".into(),
+            generation: 1,
+            step_index: Some(0),
+            invalidated: true,
+        },
+        sanctuary_wire::InternalNoticeOrigin {
+            kind: "reminder".into(),
+            origin_id: "rem-1".into(),
+            generation: 1,
+            step_index: Some(0),
+            invalidated: false,
+        },
+    ] {
+        let mut bad_rec = sup_ok.clone();
+        bad_rec.records[0].internal_origin = Some(bad_origin.clone());
+        code(validate_state(&bad_rec), "state_corrupt");
+        let mut bad_iq = fixture();
+        bad_iq.pending_interactive = vec![sanctuary_wire::InteractiveQueueItem {
+            id: "iq-bad".into(),
+            prompt: "p".into(),
+            internal_origin: Some(bad_origin),
+            ..Default::default()
+        }]
+        .into();
+        code(validate_state(&bad_iq), "state_corrupt");
+    }
+    let mut iq_invalidated_rem = fixture();
+    let mut rem_origin = sanctuary_wire::InternalNoticeOrigin::reminder("rem-1", 2);
+    rem_origin.invalidated = true;
+    iq_invalidated_rem.pending_interactive = vec![sanctuary_wire::InteractiveQueueItem {
+        id: "iq-rem-inv".into(),
+        prompt: "p".into(),
+        internal_origin: Some(rem_origin.clone()),
+        ..Default::default()
+    }]
+    .into();
+    validate_state(&iq_invalidated_rem)?;
+    // `invalidated = true` is exclusive to protected interactive reminders;
+    // headless `records` (Queued or Applied) MUST reject it fail-closed.
+    for st in [WireRecordState::Queued, WireRecordState::Applied] {
+        let mut bad_headless_inv = fixture();
+        bad_headless_inv.records[0].state = st;
+        bad_headless_inv.records[0].internal_origin = Some(rem_origin.clone());
+        code(validate_state(&bad_headless_inv), "state_corrupt");
+    }
+    for bad_case in 0..3 {
+        let mut bad = sup_ok.clone();
+        match bad_case {
+            0 => bad.records[0].internal_origin = None,
+            1 => bad.records[0].state = WireRecordState::Queued,
+            _ => bad.records[0].state = WireRecordState::Unknown,
+        }
+        code(validate_state(&bad), "state_corrupt");
+    }
     Ok(())
 }
 

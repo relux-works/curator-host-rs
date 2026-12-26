@@ -771,8 +771,20 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
         } else {
             !record.effective_urgent && !record.effective_interrupt
         };
+        let origin_valid = record
+            .internal_origin
+            .as_ref()
+            .is_none_or(|origin| origin.is_valid() && !origin.invalidated);
+        let suppressed_valid = !record.suppressed
+            || (record.state == sanctuary_wire::WireRecordState::Applied
+                && record
+                    .internal_origin
+                    .as_ref()
+                    .is_some_and(|origin| origin.is_valid() && !origin.invalidated));
         if sanctuary_wire::validate_stored_notice(&record.notice).is_err()
             || !effective_flags_valid
+            || !origin_valid
+            || !suppressed_valid
             || !seen.insert(&record.notice.id)
             || record.sequence == 0
             || (previous != 0 && previous.checked_add(1) != Some(record.sequence))
@@ -785,7 +797,13 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
     }
     let mut pending_ids = HashSet::new();
     for item in state.pending_interactive.iter() {
-        if item.id.is_empty() || !pending_ids.insert(&item.id) {
+        if item.id.is_empty()
+            || !pending_ids.insert(&item.id)
+            || item
+                .internal_origin
+                .as_ref()
+                .is_some_and(|origin| !origin.is_valid())
+        {
             return Err(StoreError::StateCorrupt);
         }
         if item.coalesce_key.is_empty() {

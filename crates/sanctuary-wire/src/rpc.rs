@@ -96,6 +96,21 @@ mod strict {
             ],
         )
     }
+    pub fn serialize_request_reminder<S: serde::Serializer>(
+        value: &Option<Reminder>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(rem) => {
+                let mut wire = rem.clone();
+                // Host-assigned `generation` is persisted in State/Response,
+                // never part of the inbound `Request.reminder` wire contract.
+                wire.generation = 0;
+                serde::Serialize::serialize(&wire, serializer)
+            }
+            None => serializer.serialize_none(),
+        }
+    }
     pub fn steps<'de, D: Deserializer<'de>>(d: D) -> Result<GoSlice<GoalStep>, D::Error> {
         let value = Value::deserialize(d)?;
         if let Value::Array(steps) = &value {
@@ -139,6 +154,7 @@ pub struct Request {
     pub hook_id: String,
     #[serde(
         default,
+        serialize_with = "strict::serialize_request_reminder",
         deserialize_with = "strict::reminder",
         skip_serializing_if = "Option::is_none"
     )]

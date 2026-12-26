@@ -919,6 +919,30 @@ pub fn build_up_launch(
     build_up_launch_with_plan(home, haligward_bin, spec, backend, runtime, plan_cwd, None)
 }
 
+/// Ensures a headless runner plan exports the canonical `CURATOR_HOST_EXECUTION`
+/// for `seat` while preserving all other restored `plan.env` entries (including
+/// legacy compatibility aliases such as `HALIGWARD_SESSION_EXECUTION`).
+/// Always strips any stale/mismatched `CURATOR_HOST_EXECUTION`, and appends the
+/// canonical entry whenever the resulting encoded plan fits within `MAX_FRAME_BYTES`
+/// (a previously valid near-limit plan remains bounded without overflowing the frame
+/// ceiling, because `RunnerServer::start` unconditionally enforces
+/// `CURATOR_HOST_EXECUTION=<cfg.execution>` at spawn time).
+fn ensure_plan_execution_env(plan: &mut RunnerPlan, seat: &str) {
+    if seat.is_empty() {
+        return;
+    }
+    let env = plan.env.make_mut();
+    env.retain(|entry| {
+        entry
+            .split_once('=')
+            .is_none_or(|(key, _)| key != "CURATOR_HOST_EXECUTION")
+    });
+    env.push(format!("CURATOR_HOST_EXECUTION={seat}"));
+    if serde_json::to_vec(plan).is_ok_and(|bytes| bytes.len() > MAX_FRAME_BYTES) {
+        plan.env.make_mut().pop();
+    }
+}
+
 pub fn build_up_launch_with_plan(
     home: &Path,
     haligward_bin: &str,
@@ -949,6 +973,7 @@ pub fn build_up_launch_with_plan(
                     spec.cwd.clone()
                 };
             }
+            ensure_plan_execution_env(&mut plan, seat);
             plan
         });
         (String::new(), Vec::new(), None)
@@ -2795,8 +2820,77 @@ mod tests {
         let plan = h.runner_plan.clone().unwrap_or_default();
         assert_eq!((plan.binary.as_str(), plan.cwd.as_str()), ("/bin/bash", "/cur"));
         assert_eq!(plan.args.as_slice(), strings(&["/tmp/run_lead.sh"]).as_slice());
-        assert_eq!(plan.env.as_slice(), env.as_slice());
+        let mut expected_env = env.clone();
+        expected_env.push("CURATOR_HOST_EXECUTION=cto".to_owned());
+        assert_eq!(plan.env.as_slice(), expected_env.as_slice());
         assert!(h.haligward_args.is_empty());
+
+        // Stale or mismatched CURATOR_HOST_EXECUTION in disk plan.json is normalized
+        // to spec.seat while preserving compatibility aliases and other plan.env entries.
+        let stale_plan = RunnerPlan {
+            binary: "/bin/bash".into(),
+            args: GoSlice::from(strings(&["/tmp/run_lead.sh"])),
+            cwd: "/work/repo".into(),
+            env: GoSlice::from(strings(&[
+                "PATH=/usr/bin",
+                "HALIGWARD_SESSION_EXECUTION=cto",
+                "CURATOR_HOST_EXECUTION=stale-parent",
+            ])),
+        };
+        let normalized = build_up_launch_with_plan(
+            home,
+            "/bin/hw",
+            &headless,
+            "tmux",
+            None,
+            Path::new("/cur"),
+            Some(stale_plan),
+        )
+        .runner_plan
+        .unwrap_or_default();
+        assert_eq!(
+            normalized.env.as_slice(),
+            strings(&[
+                "PATH=/usr/bin",
+                "HALIGWARD_SESSION_EXECUTION=cto",
+                "CURATOR_HOST_EXECUTION=cto",
+            ])
+            .as_slice()
+        );
+        // Previously valid near-MAX_FRAME_BYTES headless plan without canonical env
+        // stays within MAX_FRAME_BYTES so `checked_up_plan` never regresses it
+        // (`RunnerServer::start` still exports `CURATOR_HOST_EXECUTION` at spawn).
+        let mut near_limit_plan = RunnerPlan {
+            binary: "/bin/bash".into(),
+            args: GoSlice::from(strings(&["/tmp/run_lead.sh"])),
+            cwd: "/work/repo".into(),
+            env: GoSlice::from(strings(&["PATH=/usr/bin"])),
+        };
+        let base_len = serde_json::to_vec(&near_limit_plan).map_or(0, |b| b.len());
+        let pad_len = MAX_FRAME_BYTES.saturating_sub(base_len).saturating_sub(14);
+        near_limit_plan
+            .env
+            .make_mut()
+            .push(format!("PAD={}", "x".repeat(pad_len)));
+        let raw_near_len = serde_json::to_vec(&near_limit_plan).map_or(0, |b| b.len());
+        assert!(
+            raw_near_len <= MAX_FRAME_BYTES && raw_near_len + 30 > MAX_FRAME_BYTES,
+            "unexpected near-limit plan length: {raw_near_len}"
+        );
+        let near_launch = build_up_launch_with_plan(
+            home,
+            "/bin/hw",
+            &headless,
+            "tmux",
+            None,
+            Path::new("/cur"),
+            Some(near_limit_plan),
+        );
+        let encoded_near = checked_up_plan(&near_launch);
+        assert!(
+            encoded_near.as_ref().is_ok_and(|o| o.as_ref().is_some_and(|b| b.len() <= MAX_FRAME_BYTES)),
+            "near-limit valid headless plan must remain accepted: {encoded_near:?}"
+        );
         let missing_plan = build_up_launch(home, "/bin/hw", &headless, "tmux", None, Path::new("/cur"), &env);
         assert!(missing_plan.runner_plan.is_none());
         assert_eq!(

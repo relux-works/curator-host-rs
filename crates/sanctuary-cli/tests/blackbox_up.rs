@@ -645,7 +645,12 @@ fn up_dry_run_plans_haligward_run() -> Res<()> {
     assert_eq!(json_strings(&worker["runner_plan"]["args"]), worker_args);
     assert_eq!(
         json_strings(&worker["runner_plan"]["env"]),
-        strings(&["PATH=/usr/bin:/bin", &format!("HOME={home}"), "TMPDIR=/tmp"])
+        strings(&[
+            "PATH=/usr/bin:/bin",
+            &format!("HOME={home}"),
+            "TMPDIR=/tmp",
+            "CURATOR_HOST_EXECUTION=worker",
+        ])
     );
     let worker_sanctuary = json_strings(&worker["sanctuary_args"]);
     assert!(
@@ -1690,6 +1695,10 @@ fn up_live_headless_runner_plan() -> Res<()> {
     let env = sb.recorded_env(pid)?;
     assert!(env.contains(&format!("HOME={home}")), "{env:?}");
     assert!(env.contains(&"PATH=/usr/bin:/bin".to_owned()), "{env:?}");
+    assert!(
+        env.contains(&"CURATOR_HOST_EXECUTION=worker".to_owned()),
+        "headless runner child missing canonical CURATOR_HOST_EXECUTION=worker: {env:?}"
+    );
     assert!(!env.iter().any(|e| e.starts_with("SECRET_TOKEN=") || e.contains("leak")), "{env:?}");
     let status = sb.status("worker")?;
     assert_eq!(status["state"]["mode"], "headless", "{status}");
