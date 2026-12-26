@@ -24,11 +24,46 @@ impl TryFrom<String> for ExecutionId {
     type Error = &'static str;
 
     fn try_from(value: String) -> Result<Self, Self::Error> {
-        if !is_scalar(&value) || value.contains('/') || matches!(value.as_str(), "." | "..") {
+        if !is_scalar(&value)
+            || value.starts_with('-')
+            || value.contains('/')
+            || value.contains("..")
+            || matches!(value.as_str(), "." | "..")
+        {
             return Err("invalid_execution");
         }
         Ok(Self(value))
     }
+}
+
+/// Validates an external tmux session name (`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$`):
+/// forbids whitespace, semicolons, quotes, control characters, `$`, `.`, `:`,
+/// and leading `-` so session names cannot inject tmux commands or flags.
+pub fn validate_tmux_session_name(name: &str) -> Result<(), &'static str> {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return Err("invalid_tmux_session");
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return Err("invalid_tmux_session");
+    }
+    if !bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return Err("invalid_tmux_session");
+    }
+    Ok(())
+}
+
+/// Narrow legacy-upgrade predicate for pre-hardening persisted `state.json`
+/// files where `Host::new` auto-generated `sanctuary-<execution>` for any
+/// valid `ExecutionId` (including dotted/special scalar characters such as
+/// `team.one`, `team+one`, `team@one`, `team:one`, and IDs up to the 128-byte
+/// `is_scalar` limit -> 138 bytes total). Strictly refuses any name that does
+/// not match `sanctuary-<execution>` verbatim or any invalid `ExecutionId`.
+pub fn is_legacy_generated_tmux_session_name(execution: &str, name: &str) -> bool {
+    ExecutionId::parse(execution).is_ok() && name.strip_prefix("sanctuary-") == Some(execution)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

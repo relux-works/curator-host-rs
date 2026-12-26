@@ -362,7 +362,7 @@ pub(crate) async fn execute(
         ControlOp::GoalSet => host.op_goal_set(req),
         ControlOp::GoalClear => host.op_goal_clear(req),
         ControlOp::GoalAdvance => host.op_goal_advance(req).await,
-        ControlOp::SwitchMode => host.op_switch_mode(req).await,
+        ControlOp::SwitchMode => host.op_switch_mode_at(req, Some(req.epoch)).await,
         ControlOp::HookAdd => host.op_hook_add(req),
         ControlOp::HookRemove => host.op_hook_remove(&req.hook_id),
         ControlOp::HookClear => host.op_hook_clear(),
@@ -371,8 +371,8 @@ pub(crate) async fn execute(
         ControlOp::ReminderClear => host.op_reminder_clear(),
         ControlOp::ModelSet => host.op_model_set(req.model_ctrl.as_ref()),
         ControlOp::ModelRevert => host.op_model_revert(),
-        ControlOp::Freeze => host.op_freeze(&req.reason).await,
-        ControlOp::Unfreeze => host.op_unfreeze().await,
+        ControlOp::Freeze => host.op_freeze_at(&req.reason, Some(req.epoch)).await,
+        ControlOp::Unfreeze => host.op_unfreeze_at(Some(req.epoch)).await,
         ControlOp::Wait
         | ControlOp::Drain
         | ControlOp::Attach
@@ -926,9 +926,8 @@ async fn serve_attach<W: AsyncWrite + Unpin + Send + 'static>(
         send(&mut w, &response("stale_session", state), timeout).await;
         return;
     }
-    let feats = state.features.clone().unwrap_or_default();
-    if state.access_mode == Some(WireAccessMode::Locked) || !feats.external_attach {
-        send(&mut w, &response("access_locked", state), timeout).await;
+    if let Err(err) = host.check_attach_admitted() {
+        send(&mut w, &response(error_code(&err), host.snapshot()), timeout).await;
         return;
     }
     let Some(Interactive::Native(session)) = host.interactive() else {
@@ -1065,6 +1064,15 @@ async fn serve_attach<W: AsyncWrite + Unpin + Send + 'static>(
                 };
                 match f.kind.as_str() {
                     "input" => {
+                        if let Err(err) = host.check_attach_admitted() {
+                            break match err.code() {
+                                "security_stopped" => "security_stopped",
+                                "session_stopped" => "shutdown",
+                                "session_frozen" => "session_frozen",
+                                "access_locked" => "access_locked",
+                                _ => "attach_refused",
+                            };
+                        }
                         host.on_attach_input();
                         if let Err(err) = session.write_input(&f.data) {
                             if err.code() == "pty_write_stalled" {

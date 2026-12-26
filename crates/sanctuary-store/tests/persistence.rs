@@ -1264,3 +1264,103 @@ fn interrupted_lock_publication_recovers_while_foreign_hardlink_fails_closed() -
     assert!(!dir_init_foreign.join("host.lock").exists());
     Ok(())
 }
+
+// Claim (DIR-253 F-08, F-07): validate_state enforces the Lean ValidGuard
+// invariant (`frozen => pre_freeze_fence.is_some()` and
+// `frozen && fence == Unknown => pre_freeze_fence == Unknown`) and refuses
+// tampered `tmux_session` names in both `State` and `WakeHook`.
+#[test]
+fn validate_state_enforces_valid_guard_and_tmux_session_names() -> TestResult {
+    let base = fixture();
+
+    // F-08 negative controls: tampered frozen guard states MUST fail closed.
+    let mut missing_saved = base.clone();
+    missing_saved.frozen = true;
+    missing_saved.fence = Some(WireFence::Open);
+    missing_saved.pre_freeze_fence = None;
+    code(validate_state(&missing_saved), "state_corrupt");
+
+    let mut unknown_reopen_open = base.clone();
+    unknown_reopen_open.frozen = true;
+    unknown_reopen_open.fence = Some(WireFence::Unknown);
+    unknown_reopen_open.pre_freeze_fence = Some(WireFence::Open);
+    code(validate_state(&unknown_reopen_open), "state_corrupt");
+
+    let mut unknown_reopen_held = base.clone();
+    unknown_reopen_held.frozen = true;
+    unknown_reopen_held.fence = Some(WireFence::Unknown);
+    unknown_reopen_held.pre_freeze_fence = Some(WireFence::Held);
+    code(validate_state(&unknown_reopen_held), "state_corrupt");
+
+    // F-08 positive controls: valid frozen states pass.
+    for (fence, saved) in [
+        (WireFence::Open, WireFence::Open),
+        (WireFence::Held, WireFence::Held),
+        (WireFence::Held, WireFence::Open),
+        (WireFence::Unknown, WireFence::Unknown),
+    ] {
+        let mut valid = base.clone();
+        valid.frozen = true;
+        valid.fence = Some(fence);
+        valid.pre_freeze_fence = Some(saved);
+        validate_state(&valid)?;
+    }
+
+    // F-07 negative controls: injected tmux_session strings fail closed.
+    let mut bad_state_tmux = base.clone();
+    bad_state_tmux.tmux_session = "seat; run-shell id".into();
+    code(validate_state(&bad_state_tmux), "state_corrupt");
+
+    let mut bad_hook_tmux = base.clone();
+    bad_hook_tmux.wake_hooks = vec![sanctuary_wire::WakeHook {
+        id: "h1".into(),
+        events: vec!["goal_step".into()].into(),
+        tmux_session: "bad session\nrun-shell id".into(),
+        ..Default::default()
+    }]
+    .into();
+    code(validate_state(&bad_hook_tmux), "state_corrupt");
+
+    // F-07 positive control: valid tmux_session names pass.
+    let mut ok_tmux = base.clone();
+    ok_tmux.tmux_session = "sanctuary-seat_1".into();
+    ok_tmux.wake_hooks = vec![sanctuary_wire::WakeHook {
+        id: "h1".into(),
+        events: vec!["goal_step".into()].into(),
+        tmux_session: "supervisor_pane-1".into(),
+        ..Default::default()
+    }]
+    .into();
+    validate_state(&ok_tmux)?;
+
+    // P1-6 upgrade compatibility: legacy pre-hardening `sanctuary-<execution>`
+    // for valid execution IDs (`team.one`, `team+one`, `team@one`, `team:one`)
+    // passes `validate_state` so restart can reconcile and migrate them, while
+    // mismatched or injected names still fail closed with `state_corrupt`.
+    for legacy_exec in ["team.one", "team+one", "team@one", "team:one"] {
+        let mut legacy = base.clone();
+        legacy.execution = legacy_exec.into();
+        legacy.tmux_session = format!("sanctuary-{legacy_exec}");
+        validate_state(&legacy)?;
+    }
+
+    // Maximum-length (128-byte) dotted execution ID -> 138-byte legacy name passes.
+    let long_exec = format!("{}.z", "a".repeat(126));
+    assert_eq!(long_exec.len(), 128);
+    let mut legacy_max = base.clone();
+    legacy_max.execution = long_exec.clone();
+    legacy_max.tmux_session = format!("sanctuary-{long_exec}");
+    assert_eq!(legacy_max.tmux_session.len(), 138);
+    validate_state(&legacy_max)?;
+
+    let mut mismatched_dotted = base.clone();
+    mismatched_dotted.execution = "team.one".into();
+    mismatched_dotted.tmux_session = "sanctuary-other.one".into();
+    code(validate_state(&mismatched_dotted), "state_corrupt");
+
+    let mut injected_dotted = base;
+    injected_dotted.execution = "team.one".into();
+    injected_dotted.tmux_session = "sanctuary-team.one; run-shell id".into();
+    code(validate_state(&injected_dotted), "state_corrupt");
+    Ok(())
+}

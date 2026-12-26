@@ -120,8 +120,9 @@ async fn wait_withheld_while_fence_held() -> TestResult {
     Ok(())
 }
 
-// Claim: a security-stopped session never hands queued items to a Tier-1
-// waiter: the wait times out and the item remains queued.
+// Claim (DIR-253 F-02): a security-stopped session refuses Tier-1 waiter
+// registration and enqueue fail-closed with `security_stopped`, leaving
+// `wait_subscribers == 0` and `pending_interactive` empty.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_withheld_after_security_stop() -> TestResult {
     let home = tmp_home()?;
@@ -130,14 +131,19 @@ async fn wait_withheld_after_security_stop() -> TestResult {
     let host = start(c).await?;
     assert!(status(&host.cfg).await?.state.security_stopped);
     let cl = client(&host.cfg);
-    let parked = tokio::spawn(async move { cl.wait("wait-sec", Duration::from_millis(1500)).await });
-    wait_for_waiters(&host.cfg, 1).await?;
-    assert_eq!(enqueue(&host.cfg, "sec-1", "never after security stop").await?.code, "ok");
-    assert_eq!(status(&host.cfg).await?.state.pending_interactive.len(), 1);
-    match parked.await?? {
-        WaitResult::Timeout { state } => assert_eq!(state.pending_interactive.len(), 1),
-        WaitResult::Delivered { .. } => return Err("delivered after security stop".into()),
-    }
+    let err = cl
+        .wait("wait-sec", Duration::from_millis(1500))
+        .await
+        .err()
+        .ok_or("wait unexpectedly succeeded after security stop")?;
+    assert_eq!(err.code(), "security_stopped");
+    assert_eq!(
+        enqueue(&host.cfg, "sec-1", "never after security stop").await?.code,
+        "security_stopped"
+    );
+    let st = status(&host.cfg).await?.state;
+    assert_eq!(st.wait_subscribers, 0);
+    assert!(st.pending_interactive.is_empty());
     stop(host).await?;
     Ok(())
 }

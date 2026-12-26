@@ -710,6 +710,20 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
         || state.fence.is_none()
         || state.input_state.is_none()
         || (state.input_state == Some(WireInputState::SecurityStop) && !state.security_stopped)
+        || (state.frozen
+            && (state.pre_freeze_fence.is_none()
+                || (state.fence == Some(sanctuary_wire::WireFence::Unknown)
+                    && state.pre_freeze_fence != Some(sanctuary_wire::WireFence::Unknown))))
+        || (!state.tmux_session.is_empty()
+            && sanctuary_wire::validate_tmux_session_name(&state.tmux_session).is_err()
+            && !sanctuary_wire::is_legacy_generated_tmux_session_name(
+                &state.execution,
+                &state.tmux_session,
+            ))
+        || state.wake_hooks.iter().any(|hook| {
+            !hook.tmux_session.is_empty()
+                && sanctuary_wire::validate_tmux_session_name(&hook.tmux_session).is_err()
+        })
         || state.records.len() > MAX_RECORDS
     {
         return Err(StoreError::StateCorrupt);

@@ -190,6 +190,9 @@ fn validate_headless_plan(plan: &RunnerPlan) -> Result<(), String> {
         if key.is_empty() || has_ascii_control(key) || value.contains('\0') {
             return Err(format!("{PLAN_FILE}: invalid env entry for key {key:?}"));
         }
+        if key.starts_with("LD_") || key.starts_with("DYLD_") {
+            return Err(format!("{PLAN_FILE}: loader env key {key:?} is forbidden"));
+        }
     }
     Ok(())
 }
@@ -539,6 +542,35 @@ mod tests {
         nix::unistd::mkfifo(&lock_path, nix::sys::stat::Mode::S_IRUSR)?;
         assert!(quarantine_runtime(dir.path(), SEAT).is_err());
         assert!(!dir.path().join(RUNTIME_FILE).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn validate_headless_plan_refuses_loader_env_injection() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let bin = dir.path().join("runner-bin");
+        std::fs::write(&bin, b"#!/bin/sh\ntrue\n")?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o700))?;
+        let mut plan = RunnerPlan {
+            binary: bin.to_string_lossy().into_owned(),
+            args: vec!["--flag".into()].into(),
+            cwd: dir.path().to_string_lossy().into_owned(),
+            env: vec!["PATH=/usr/bin:/bin".into(), "CUSTOM_OK=1".into()].into(),
+        };
+        assert!(validate_headless_plan(&plan).is_ok());
+
+        for bad in [
+            "LD_PRELOAD=/tmp/evil.so",
+            "LD_LIBRARY_PATH=/tmp/evil",
+            "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib",
+            "DYLD_LIBRARY_PATH=/tmp/evil",
+        ] {
+            plan.env = vec!["PATH=/usr/bin:/bin".into(), bad.into()].into();
+            let err = validate_headless_plan(&plan)
+                .err()
+                .ok_or(format!("accepted loader env {bad}"))?;
+            assert!(err.contains("forbidden"), "{bad}: {err}");
+        }
         Ok(())
     }
 }

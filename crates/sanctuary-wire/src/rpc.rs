@@ -12,12 +12,13 @@ mod strict {
     };
     use serde_json::Value;
 
-    fn fields<E: Error>(value: &Value, allowed: &[&str]) -> Result<(), E> {
-        if let Value::Object(object) = value {
-            for key in object.keys() {
-                if !allowed.contains(&key.as_str()) {
-                    return Err(E::custom(format!("unknown field `{key}`")));
-                }
+    fn require_object<E: Error>(value: &Value, allowed: &[&str]) -> Result<(), E> {
+        let Value::Object(object) = value else {
+            return Err(E::custom("expected JSON object"));
+        };
+        for key in object.keys() {
+            if !allowed.contains(&key.as_str()) {
+                return Err(E::custom(format!("unknown field `{key}`")));
             }
         }
         Ok(())
@@ -28,7 +29,9 @@ mod strict {
         allowed: &[&str],
     ) -> Result<T, D::Error> {
         let value = Value::deserialize(d)?;
-        fields::<D::Error>(&value, allowed)?;
+        if !value.is_null() {
+            require_object::<D::Error>(&value, allowed)?;
+        }
         serde_json::from_value(value).map_err(D::Error::custom)
     }
 
@@ -37,7 +40,7 @@ mod strict {
         if value.is_null() {
             return Ok(Notice::default());
         }
-        fields::<D::Error>(
+        require_object::<D::Error>(
             &value,
             &[
                 "id",
@@ -53,12 +56,26 @@ mod strict {
         serde_json::from_value(value).map_err(D::Error::custom)
     }
     pub fn goal<'de, D: Deserializer<'de>>(d: D) -> Result<Option<GoalControl>, D::Error> {
-        Option::<GoalControl>::deserialize(d)
+        let value = Value::deserialize(d)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        if !value.is_object() {
+            return Err(D::Error::custom("expected JSON object"));
+        }
+        serde_json::from_value(value).map(Some).map_err(D::Error::custom)
     }
     pub fn model_ctrl<'de, D: Deserializer<'de>>(
         d: D,
     ) -> Result<Option<ModelSwitchControl>, D::Error> {
-        Option::<ModelSwitchControl>::deserialize(d)
+        let value = Value::deserialize(d)?;
+        if value.is_null() {
+            return Ok(None);
+        }
+        if !value.is_object() {
+            return Err(D::Error::custom("expected JSON object"));
+        }
+        serde_json::from_value(value).map(Some).map_err(D::Error::custom)
     }
     pub fn hook<'de, D: Deserializer<'de>>(d: D) -> Result<Option<WakeHook>, D::Error> {
         decode(
@@ -113,13 +130,17 @@ mod strict {
     }
     pub fn steps<'de, D: Deserializer<'de>>(d: D) -> Result<GoSlice<GoalStep>, D::Error> {
         let value = Value::deserialize(d)?;
-        if let Value::Array(steps) = &value {
-            for step in steps {
-                fields::<D::Error>(
-                    step,
-                    &["id", "objective", "check_cmd", "axiloom_story", "state"],
-                )?;
-            }
+        if value.is_null() {
+            return Ok(GoSlice::default());
+        }
+        let Value::Array(steps) = &value else {
+            return Err(D::Error::custom("expected JSON array"));
+        };
+        for step in steps {
+            require_object::<D::Error>(
+                step,
+                &["id", "objective", "check_cmd", "axiloom_story", "state"],
+            )?;
         }
         serde_json::from_value(value).map_err(D::Error::custom)
     }

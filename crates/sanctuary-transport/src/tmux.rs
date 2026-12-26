@@ -57,8 +57,19 @@ fn require_resolved_pane_id(target: &str) -> Result<&str, TransportError> {
 }
 
 async fn run(args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, TransportError> {
+    run_with_socket(None, args, stdin).await
+}
+
+async fn run_with_socket(
+    socket_name: Option<&str>,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>, TransportError> {
     let bin = tmux_binary()?;
     let mut command = tokio::process::Command::new(bin);
+    if let Some(sock) = socket_name {
+        command.args(["-L", sock]);
+    }
     command
         .args(args)
         .stdin(if stdin.is_some() {
@@ -96,6 +107,200 @@ pub(crate) struct TmuxBackend {
     pub session: String,
 }
 
+fn is_immutable_tmux_session_id(target: &str) -> bool {
+    let Some(digits) = target.strip_prefix('$') else {
+        return false;
+    };
+    !digits.is_empty() && digits.len() <= 16 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+pub(crate) fn validate_tmux_target(target: &str) -> Result<(), TransportError> {
+    if sanctuary_wire::validate_tmux_session_name(target).is_ok()
+        || is_immutable_tmux_session_id(target)
+    {
+        Ok(())
+    } else {
+        Err(coded("invalid_tmux_session"))
+    }
+}
+
+/// Formats a validated tmux target for session-scoped `-t` commands
+/// (`set-environment`, `kill-session`, `has-session`, `list-clients`, `attach`):
+/// immutable session IDs (`$0`) stay verbatim while session names receive a
+/// leading `=` to force exact-name resolution (preventing tmux prefix matching
+/// between `sanctuary-team_one` and `sanctuary-team_one-<hash>`).
+pub(crate) fn exact_tmux_target(target: &str) -> Result<String, TransportError> {
+    validate_tmux_target(target)?;
+    if is_immutable_tmux_session_id(target) {
+        Ok(target.to_owned())
+    } else {
+        Ok(format!("={target}"))
+    }
+}
+
+/// Formats a validated tmux target for window/pane-scoped `-t` commands
+/// (`display-message`, `list-panes`): immutable session IDs (`$0`) stay
+/// verbatim while session names receive `=<name>:` so tmux unambiguously
+/// qualifies the session component before resolving the active window/pane.
+pub(crate) fn exact_tmux_window_target(target: &str) -> Result<String, TransportError> {
+    validate_tmux_target(target)?;
+    if is_immutable_tmux_session_id(target) {
+        Ok(target.to_owned())
+    } else {
+        Ok(format!("={target}:"))
+    }
+}
+
+/// Maps a pre-hardening stored `sanctuary-<execution>` tmux session name to
+/// the runtime name tmux actually created (`session_check_name` in tmux
+/// replaces `.` and `:` with `_` while leaving `+`, `@`, etc. intact).
+pub(crate) fn legacy_tmux_runtime_name(stored_name: &str) -> String {
+    stored_name
+        .chars()
+        .map(|c| if matches!(c, '.' | ':') { '_' } else { c })
+        .collect()
+}
+
+fn is_confirmed_no_tmux_server_error(err: &TransportError) -> bool {
+    let TransportError::Coded { code, message } = err else {
+        return false;
+    };
+    if code != "tmux_command_failed" {
+        return false;
+    }
+    let msg = message.trim();
+    if msg.contains('\n') || msg.contains('\r') {
+        return false;
+    }
+    let lower = msg.to_ascii_lowercase();
+    lower == "no sessions"
+        || lower.starts_with("no server running on ")
+        || (lower.starts_with("error connecting to ")
+            && lower.ends_with(" (no such file or directory)"))
+}
+
+/// Checks via `tmux show-environment -t <$id>` that at least one recognized
+/// `EXECUTION_ENV_VARS` key on `session_id` equals `execution` and no
+/// recognized key identifies a conflicting execution. Propagates inspection
+/// errors fail-closed.
+async fn session_owned_by(
+    socket_name: Option<&str>,
+    session_id: &str,
+    execution: &str,
+) -> Result<bool, TransportError> {
+    if !is_immutable_tmux_session_id(session_id) {
+        return Err(coded("invalid_tmux_session"));
+    }
+    let env_out =
+        run_with_socket(socket_name, &["show-environment", "-t", session_id], None).await?;
+    let mut matched_self = false;
+    let mut conflicting_owner = false;
+    for entry in String::from_utf8_lossy(&env_out).lines() {
+        for key in sanctuary_store::EXECUTION_ENV_VARS {
+            if let Some(val) = entry.strip_prefix(key).and_then(|r| r.strip_prefix('=')) {
+                if val == execution {
+                    matched_self = true;
+                } else if !val.is_empty() {
+                    conflicting_owner = true;
+                }
+            }
+        }
+    }
+    Ok(matched_self && !conflicting_owner)
+}
+
+/// Reconciles a surviving live legacy tmux session before persisting the
+/// hardened canonical name: lists sessions without interpolating the legacy
+/// name into `-t`, verifies ownership via `show-environment` on the immutable
+/// `$<id>` for both any existing `canonical_name` (refusing foreign conflicts
+/// with `tmux_session_conflict`) and any `legacy_tmux_runtime_name` match, and
+/// renames a verified legacy session to `canonical_name`. Propagates
+/// inconclusive inspection failures (`tmux_unavailable`, `tmux_timeout`,
+/// `show-environment` / unexpected `list-sessions` errors) fail-closed;
+/// returns `Ok(false)` only on confirmed absence.
+pub(crate) async fn reconcile_legacy_session(
+    legacy_stored_name: &str,
+    execution: &str,
+    canonical_name: &str,
+) -> Result<bool, TransportError> {
+    reconcile_legacy_session_on(None, legacy_stored_name, execution, canonical_name).await
+}
+
+async fn reconcile_legacy_session_on(
+    socket_name: Option<&str>,
+    legacy_stored_name: &str,
+    execution: &str,
+    canonical_name: &str,
+) -> Result<bool, TransportError> {
+    if !sanctuary_wire::is_legacy_generated_tmux_session_name(execution, legacy_stored_name) {
+        return Err(coded("invalid_tmux_session"));
+    }
+    sanctuary_wire::validate_tmux_session_name(canonical_name)
+        .map_err(|_| coded("invalid_tmux_session"))?;
+    let list_out = match run_with_socket(
+        socket_name,
+        &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
+        None,
+    )
+    .await
+    {
+        Ok(out) => out,
+        Err(err) if is_confirmed_no_tmux_server_error(&err) => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    let sessions: Vec<(String, String)> = String::from_utf8_lossy(&list_out)
+        .lines()
+        .filter_map(|line| {
+            let (id, name) = line.split_once('\t')?;
+            Some((id.to_owned(), name.to_owned()))
+        })
+        .collect();
+
+    // First check any existing session with `canonical_name`: adopt only after
+    // verifying execution ownership on its immutable `$<id>`, and fail closed
+    // on a foreign or unverified conflict.
+    for (session_id, session_name) in &sessions {
+        if session_name == canonical_name {
+            if !is_immutable_tmux_session_id(session_id) {
+                return Err(coded("tmux_session_conflict"));
+            }
+            if session_owned_by(socket_name, session_id, execution).await? {
+                return Ok(true);
+            }
+            return Err(coded("tmux_session_conflict"));
+        }
+    }
+
+    // Otherwise locate a surviving legacy runtime-named session, verify
+    // execution ownership, and rename it in place to `canonical_name`.
+    let expected_runtime = legacy_tmux_runtime_name(legacy_stored_name);
+    for (session_id, session_name) in &sessions {
+        if *session_name != expected_runtime || !is_immutable_tmux_session_id(session_id) {
+            continue;
+        }
+        if !session_owned_by(socket_name, session_id, execution).await? {
+            continue;
+        }
+        run_with_socket(
+            socket_name,
+            &["rename-session", "-t", session_id, canonical_name],
+            None,
+        )
+        .await?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn is_valid_env_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    !bytes.is_empty()
+        && (bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+}
+
 /// Applies secret environment variables (such as `SELF_TOKEN_ENV_VARS`) to a
 /// tmux session via a private `0600` temporary config file passed to
 /// `tmux source-file`, NEVER serializing secret values into process `argv`
@@ -107,16 +312,22 @@ pub(crate) async fn apply_secret_env_via_source_file(
     use std::io::Write;
     use std::os::unix::fs::PermissionsExt;
 
-    if target_session.is_empty() || secrets.is_empty() {
+    if target_session.is_empty() {
+        return Ok(());
+    }
+    let exact_target = exact_tmux_target(target_session)?;
+    if secrets.is_empty() {
         return Ok(());
     }
     let mut cfg = String::new();
     for (k, v) in secrets {
-        if k.is_empty() || v.contains('\0') || v.contains('\n') || v.contains('\r') {
+        if !is_valid_env_key(k) || v.contains('\0') || v.contains('\n') || v.contains('\r') {
             continue;
         }
         let escaped = v.replace('\'', "'\\''");
-        cfg.push_str(&format!("set-environment -t {target_session} {k} '{escaped}'\n"));
+        cfg.push_str(&format!(
+            "set-environment -t '{exact_target}' {k} '{escaped}'\n"
+        ));
     }
     if cfg.is_empty() {
         return Ok(());
@@ -138,8 +349,11 @@ pub(crate) async fn scrub_detached_env(target_session: &str) {
     if target_session.is_empty() {
         return;
     }
+    let Ok(exact_target) = exact_tmux_target(target_session) else {
+        return;
+    };
     for key in sanctuary_store::DETACHED_ENV_VARS {
-        let _ = run(&["set-environment", "-t", target_session, "-u", key], None).await;
+        let _ = run(&["set-environment", "-t", &exact_target, "-u", key], None).await;
     }
 }
 
@@ -151,9 +365,8 @@ impl TmuxBackend {
         public_env: &[(String, String)],
         secret_env: &[(String, String)],
     ) -> Result<(), TransportError> {
-        if self.session.is_empty() {
-            return Err(coded("invalid_tmux_session"));
-        }
+        sanctuary_wire::validate_tmux_session_name(&self.session)
+            .map_err(|_| coded("invalid_tmux_session"))?;
         let mut args: Vec<String> = vec![
             "new-session".to_owned(),
             "-d".to_owned(),
@@ -174,8 +387,9 @@ impl TmuxBackend {
         args.extend(command.iter().cloned());
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         run(&arg_refs, None).await?;
+        let exact_target = exact_tmux_target(&self.session)?;
         for (k, v) in public_env {
-            let _ = run(&["set-environment", "-t", &self.session, k, v], None).await;
+            let _ = run(&["set-environment", "-t", &exact_target, k, v], None).await;
         }
         scrub_detached_env(&self.session).await;
         let _ = apply_secret_env_via_source_file(&self.session, secret_env).await;
@@ -183,13 +397,17 @@ impl TmuxBackend {
     }
 
     pub(crate) async fn stop(&self) -> Result<(), TransportError> {
-        run(&["kill-session", "-t", &self.session], None)
+        let exact_target = exact_tmux_target(&self.session)?;
+        run(&["kill-session", "-t", &exact_target], None)
             .await
             .map(|_| ())
     }
 
     pub(crate) async fn is_alive(&self) -> bool {
-        run(&["has-session", "-t", &self.session], None)
+        let Ok(exact_target) = exact_tmux_target(&self.session) else {
+            return false;
+        };
+        run(&["has-session", "-t", &exact_target], None)
             .await
             .is_ok()
     }
@@ -198,8 +416,9 @@ impl TmuxBackend {
     /// this session (in which case Sanctuary cannot observe direct user edits
     /// and must hold automatic Tier-2 submission).
     pub(crate) async fn has_attached_client(&self) -> Result<bool, TransportError> {
+        let exact_target = exact_tmux_target(&self.session)?;
         let out = run(
-            &["list-clients", "-t", &self.session, "-F", "#{client_pid}"],
+            &["list-clients", "-t", &exact_target, "-F", "#{client_pid}"],
             None,
         )
         .await?;
@@ -209,8 +428,9 @@ impl TmuxBackend {
     }
 
     pub(crate) async fn active_pane_id(&self) -> Result<String, TransportError> {
+        let exact_target = exact_tmux_window_target(&self.session)?;
         let out = run(
-            &["display-message", "-p", "-t", &self.session, "#{pane_id}"],
+            &["display-message", "-p", "-t", &exact_target, "#{pane_id}"],
             None,
         )
         .await?;
@@ -225,8 +445,9 @@ impl TmuxBackend {
     }
 
     pub(crate) async fn process_pid(&self) -> Option<i64> {
+        let exact_target = exact_tmux_window_target(&self.session).ok()?;
         let out = run(
-            &["list-panes", "-t", &self.session, "-F", "#{pane_pid}"],
+            &["list-panes", "-t", &exact_target, "-F", "#{pane_pid}"],
             None,
         )
         .await
@@ -311,14 +532,12 @@ impl TmuxBackend {
     }
 }
 
-/// Foreground `tmux attach -t <session>` with inherited stdio.
+/// Foreground `tmux attach -t =<session>` (or immutable `$id`) with inherited stdio.
 pub(crate) fn attach(session: &str) -> Result<(), TransportError> {
-    if session.trim().is_empty() {
-        return Err(coded("invalid_tmux_session"));
-    }
+    let exact_target = exact_tmux_target(session)?;
     let bin = tmux_binary()?;
     let status = std::process::Command::new(bin)
-        .args(["attach", "-t", session])
+        .args(["attach", "-t", &exact_target])
         .status()?;
     if status.success() {
         Ok(())
@@ -327,5 +546,565 @@ pub(crate) fn attach(session: &str) -> Result<(), TransportError> {
             "attach_failed",
             format!("tmux attach exited with {status}"),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_tmux_target_and_exact_prefix_isolation() {
+        for (input, expected_session, expected_window) in [
+            ("sanctuary-seat_1", "=sanctuary-seat_1", "=sanctuary-seat_1:"),
+            ("sanctuary-team_one", "=sanctuary-team_one", "=sanctuary-team_one:"),
+            (
+                "sanctuary-team_one-a1b2c3d4e5f6",
+                "=sanctuary-team_one-a1b2c3d4e5f6",
+                "=sanctuary-team_one-a1b2c3d4e5f6:",
+            ),
+            ("pane", "=pane", "=pane:"),
+            ("$0", "$0", "$0"),
+            ("$42", "$42", "$42"),
+        ] {
+            assert!(
+                validate_tmux_target(input).is_ok(),
+                "rejected valid tmux target: {input}"
+            );
+            assert_eq!(
+                exact_tmux_target(input).ok().as_deref(),
+                Some(expected_session),
+                "unexpected exact session target for {input}"
+            );
+            assert_eq!(
+                exact_tmux_window_target(input).ok().as_deref(),
+                Some(expected_window),
+                "unexpected exact window target for {input}"
+            );
+        }
+        for invalid in [
+            "",
+            "$",
+            "$abc",
+            "-flag",
+            "=already",
+            "seat; run-shell id",
+            "seat\nrun-shell id",
+            "seat name",
+            "seat'quote",
+            "team.one",
+            "seat:0",
+        ] {
+            assert_eq!(
+                validate_tmux_target(invalid).err().map(|e| e.code().to_owned()),
+                Some("invalid_tmux_session".to_owned()),
+                "accepted unsafe tmux target: {invalid}"
+            );
+            assert_eq!(
+                exact_tmux_target(invalid).err().map(|e| e.code().to_owned()),
+                Some("invalid_tmux_session".to_owned()),
+                "exact_tmux_target accepted unsafe target: {invalid}"
+            );
+            assert_eq!(
+                exact_tmux_window_target(invalid).err().map(|e| e.code().to_owned()),
+                Some("invalid_tmux_session".to_owned()),
+                "exact_tmux_window_target accepted unsafe target: {invalid}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn apply_secret_env_rejects_injected_target_before_spawning_tmux() {
+        let secrets = vec![("CURATOR_HOST_SELF_TOKEN".to_owned(), "tok-123".to_owned())];
+        for bad in [
+            "seat; run-shell id",
+            "seat\nrun-shell id",
+            "seat name",
+            "-flag",
+            "$notdigits",
+        ] {
+            let err = apply_secret_env_via_source_file(bad, &secrets).await;
+            assert_eq!(
+                err.err().map(|e| e.code().to_owned()),
+                Some("invalid_tmux_session".to_owned()),
+                "expected invalid_tmux_session for {bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn exact_tmux_targets_isolate_overlapping_session_and_window_names()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(bin) = tmux_binary() else {
+            // Build hosts without `tmux` still exercise `exact_tmux_target` and
+            // `exact_tmux_window_target` formatting above.
+            return Ok(());
+        };
+        let sock = format!(
+            "sanctuary-test-{}-{}",
+            std::process::id(),
+            crate::util::now_nanos()
+        );
+        struct TmuxServerGuard {
+            bin: std::path::PathBuf,
+            sock: String,
+        }
+        impl Drop for TmuxServerGuard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new(&self.bin)
+                    .args(["-L", &self.sock, "kill-server"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let _guard = TmuxServerGuard {
+            bin: bin.clone(),
+            sock: sock.clone(),
+        };
+
+        let existing = "sanctuary-team_one-a1b2c3d4e5f6";
+        let prefix_and_window = "sanctuary-team_one";
+        let create = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                existing,
+                "-n",
+                prefix_and_window,
+                "sleep 30",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            create.status.success(),
+            "failed to create private tmux test server: {}",
+            String::from_utf8_lossy(&create.stderr)
+        );
+
+        let missing_sess = exact_tmux_target(prefix_and_window)?;
+        let has_missing = std::process::Command::new(&bin)
+            .args(["-L", &sock, "has-session", "-t", &missing_sess])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            !has_missing.status.success(),
+            "exact_tmux_target matched prefix session unexpectedly"
+        );
+
+        let existing_sess = exact_tmux_target(existing)?;
+        let has_existing = std::process::Command::new(&bin)
+            .args(["-L", &sock, "has-session", "-t", &existing_sess])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            has_existing.status.success(),
+            "exact_tmux_target failed on existing session"
+        );
+
+        let missing_win = exact_tmux_window_target(prefix_and_window)?;
+        let panes_missing = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "list-panes",
+                "-t",
+                &missing_win,
+                "-F",
+                "#{session_name} #{pane_pid}",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            !panes_missing.status.success(),
+            "exact_tmux_window_target matched window inside another session: {}",
+            String::from_utf8_lossy(&panes_missing.stdout)
+        );
+
+        let disp_missing = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "display-message",
+                "-p",
+                "-t",
+                &missing_win,
+                "#{pane_id}",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(
+            require_resolved_pane_id(String::from_utf8_lossy(&disp_missing.stdout).trim()).is_err(),
+            "display-message with missing exact_tmux_window_target resolved a pane: {:?}",
+            String::from_utf8_lossy(&disp_missing.stdout)
+        );
+
+        let existing_win = exact_tmux_window_target(existing)?;
+        let panes_existing = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "list-panes",
+                "-t",
+                &existing_win,
+                "-F",
+                "#{session_name} #{pane_pid}",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(panes_existing.status.success());
+        let panes_out = String::from_utf8_lossy(&panes_existing.stdout);
+        assert!(
+            panes_out.trim().starts_with(existing),
+            "unexpected list-panes output: {panes_out:?}"
+        );
+
+        let disp_existing = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "display-message",
+                "-p",
+                "-t",
+                &existing_win,
+                "#{pane_id}",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(disp_existing.status.success());
+        require_resolved_pane_id(String::from_utf8_lossy(&disp_existing.stdout).trim())?;
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_tmux_runtime_name_and_server_absence_classification() {
+        assert_eq!(
+            legacy_tmux_runtime_name("sanctuary-team.one"),
+            "sanctuary-team_one"
+        );
+        assert_eq!(
+            legacy_tmux_runtime_name("sanctuary-team:one"),
+            "sanctuary-team_one"
+        );
+        assert_eq!(
+            legacy_tmux_runtime_name("sanctuary-team+one"),
+            "sanctuary-team+one"
+        );
+        assert_eq!(
+            legacy_tmux_runtime_name("sanctuary-team@one"),
+            "sanctuary-team@one"
+        );
+        // Confirmed server absence returns true; inconclusive errors fail closed.
+        assert!(is_confirmed_no_tmux_server_error(&TransportError::coded(
+            "tmux_command_failed",
+            "no server running on /tmp/tmux-501/default",
+        )));
+        assert!(is_confirmed_no_tmux_server_error(&TransportError::coded(
+            "tmux_command_failed",
+            "no sessions",
+        )));
+        assert!(is_confirmed_no_tmux_server_error(&TransportError::coded(
+            "tmux_command_failed",
+            "error connecting to /private/tmp/tmux-501/sock (No such file or directory)",
+        )));
+        assert!(!is_confirmed_no_tmux_server_error(&TransportError::coded(
+            "tmux_command_failed",
+            "error connecting to /tmp/tmux-501/default (Permission denied)",
+        )));
+        assert!(!is_confirmed_no_tmux_server_error(&TransportError::coded(
+            "tmux_command_failed",
+            "error connecting to /tmp/no sessions/tmux-501/default (Permission denied)",
+        )));
+        assert!(!is_confirmed_no_tmux_server_error(&TransportError::coded(
+            "tmux_command_failed",
+            "error connecting to /tmp/no server running on/tmux-501/default (Permission denied)",
+        )));
+        assert!(!is_confirmed_no_tmux_server_error(&TransportError::coded(
+            "tmux_command_failed",
+            "error connecting to /tmp/No such file or directory/sock (Permission denied)",
+        )));
+        assert!(!is_confirmed_no_tmux_server_error(&coded("tmux_timeout")));
+        assert!(!is_confirmed_no_tmux_server_error(&coded("tmux_unavailable")));
+    }
+
+    #[tokio::test]
+    async fn reconcile_legacy_session_preserves_verified_owner_and_avoids_foreign_collision()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let Ok(bin) = tmux_binary() else {
+            return Ok(());
+        };
+        let sock = format!(
+            "sanctuary-reconcile-{}-{}",
+            std::process::id(),
+            crate::util::now_nanos()
+        );
+        struct Guard {
+            bin: std::path::PathBuf,
+            sock: String,
+        }
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new(&self.bin)
+                    .args(["-L", &self.sock, "kill-server"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let _guard = Guard {
+            bin: bin.clone(),
+            sock: sock.clone(),
+        };
+
+        // Case 0: Confirmed absent server returns Ok(false).
+        assert!(
+            !reconcile_legacy_session_on(
+                Some(&sock),
+                "sanctuary-team.one",
+                "team.one",
+                "sanctuary-team_one-a1b2c3d4e5f6",
+            )
+            .await?,
+            "absent tmux server must return confirmed Ok(false)"
+        );
+
+        // Case 1: Foreign session `sanctuary-team_one` owned by `team_one` must
+        // NOT be stolen by upgrading `team.one`.
+        let create_foreign = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "sanctuary-team_one",
+                "sleep 30",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(create_foreign.status.success());
+        let set_foreign_env = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "set-environment",
+                "-t",
+                "=sanctuary-team_one",
+                "CURATOR_HOST_EXECUTION",
+                "team_one",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(set_foreign_env.status.success());
+
+        let canonical_dotted = "sanctuary-team_one-a1b2c3d4e5f6";
+        assert!(
+            !reconcile_legacy_session_on(
+                Some(&sock),
+                "sanctuary-team.one",
+                "team.one",
+                canonical_dotted,
+            )
+            .await?,
+            "reconcile must refuse to adopt a foreign seat's tmux session"
+        );
+        assert!(
+            run_with_socket(Some(&sock), &["has-session", "-t", "=sanctuary-team_one"], None)
+                .await
+                .is_ok(),
+            "foreign session must remain intact"
+        );
+
+        // Case 1b: Existing canonical session owned by a foreign execution must
+        // fail closed with `tmux_session_conflict` rather than being adopted.
+        let foreign_canonical = "sanctuary-team_one-deadbeefcafe";
+        let create_foreign_canon = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "new-session",
+                "-d",
+                "-s",
+                foreign_canonical,
+                "sleep 30",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(create_foreign_canon.status.success());
+        run_with_socket(
+            Some(&sock),
+            &[
+                "set-environment",
+                "-t",
+                &exact_tmux_target(foreign_canonical)?,
+                "CURATOR_HOST_EXECUTION",
+                "other_seat",
+            ],
+            None,
+        )
+        .await?;
+        let conflict = reconcile_legacy_session_on(
+            Some(&sock),
+            "sanctuary-team.one",
+            "team.one",
+            foreign_canonical,
+        )
+        .await;
+        assert_eq!(
+            conflict.err().map(|e| e.code().to_owned()),
+            Some("tmux_session_conflict".to_owned()),
+            "foreign-owned canonical session must fail closed"
+        );
+
+        // Case 2: Clear `CURATOR_HOST_EXECUTION` and set recognized legacy
+        // alias `HALIGWARD_SESSION_EXECUTION=team.one` (simulating a real
+        // legacy `sanctuary-team.one` session tmux normalized to
+        // `sanctuary-team_one`) and confirm ownership verification renames it
+        // in place while preserving the exact live pane PID.
+        let pid_before = String::from_utf8_lossy(
+            &run_with_socket(
+                Some(&sock),
+                &["list-panes", "-t", "=sanctuary-team_one:", "-F", "#{pane_pid}"],
+                None,
+            )
+            .await?,
+        )
+        .trim()
+        .to_owned();
+        run_with_socket(
+            Some(&sock),
+            &[
+                "set-environment",
+                "-t",
+                "=sanctuary-team_one",
+                "-u",
+                "CURATOR_HOST_EXECUTION",
+            ],
+            None,
+        )
+        .await?;
+        run_with_socket(
+            Some(&sock),
+            &[
+                "set-environment",
+                "-t",
+                "=sanctuary-team_one",
+                "HALIGWARD_SESSION_EXECUTION",
+                "team.one",
+            ],
+            None,
+        )
+        .await?;
+        assert!(
+            reconcile_legacy_session_on(
+                Some(&sock),
+                "sanctuary-team.one",
+                "team.one",
+                canonical_dotted,
+            )
+            .await?,
+            "verified legacy dotted session must be reconciled in place"
+        );
+        let pid_after = String::from_utf8_lossy(
+            &run_with_socket(
+                Some(&sock),
+                &[
+                    "list-panes",
+                    "-t",
+                    &exact_tmux_window_target(canonical_dotted)?,
+                    "-F",
+                    "#{pane_pid}",
+                ],
+                None,
+            )
+            .await?,
+        )
+        .trim()
+        .to_owned();
+        assert_eq!(pid_before, pid_after, "surviving pane PID must be preserved");
+        // Re-running reconciliation on the now-canonical owned session succeeds.
+        assert!(
+            reconcile_legacy_session_on(
+                Some(&sock),
+                "sanctuary-team.one",
+                "team.one",
+                canonical_dotted,
+            )
+            .await?,
+            "already-canonical session with verified ownership must be adopted idempotently"
+        );
+
+        // Case 3: Legacy `+` and `@` execution names reconcile via immutable `$id`.
+        for (exec, stored, canonical) in [
+            (
+                "team+one",
+                "sanctuary-team+one",
+                "sanctuary-team_one-111111111111",
+            ),
+            (
+                "team@one",
+                "sanctuary-team@one",
+                "sanctuary-team_one-222222222222",
+            ),
+        ] {
+            let created = std::process::Command::new(&bin)
+                .args([
+                    "-L",
+                    &sock,
+                    "-f",
+                    "/dev/null",
+                    "new-session",
+                    "-d",
+                    "-s",
+                    stored,
+                    "sleep 30",
+                ])
+                .stdin(Stdio::null())
+                .output()?;
+            assert!(created.status.success());
+            let list = String::from_utf8_lossy(
+                &run_with_socket(
+                    Some(&sock),
+                    &["list-sessions", "-F", "#{session_id}\t#{session_name}"],
+                    None,
+                )
+                .await?,
+            )
+            .into_owned();
+            let sid = list
+                .lines()
+                .find_map(|l| l.split_once('\t').filter(|(_, n)| *n == stored).map(|(id, _)| id))
+                .ok_or("missing created special legacy tmux session")?;
+            run_with_socket(
+                Some(&sock),
+                &["set-environment", "-t", sid, "CURATOR_HOST_EXECUTION", exec],
+                None,
+            )
+            .await?;
+            assert!(
+                reconcile_legacy_session_on(Some(&sock), stored, exec, canonical).await?,
+                "expected legacy reconciliation for {exec}"
+            );
+            assert!(
+                run_with_socket(
+                    Some(&sock),
+                    &["has-session", "-t", &exact_tmux_target(canonical)?],
+                    None,
+                )
+                .await
+                .is_ok(),
+                "canonical session missing after legacy reconciliation for {exec}"
+            );
+        }
+        Ok(())
     }
 }

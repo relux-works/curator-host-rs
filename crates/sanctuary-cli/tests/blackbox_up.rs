@@ -1257,7 +1257,7 @@ fn up_live_restart_preserves_state() -> Res<()> {
         "--on",
         "goal_stalled",
         "--notify-execution",
-        "cto",
+        "supervisor",
     ])?;
     assert!(hook.status.success(), "{}", text(&hook));
 
@@ -1370,7 +1370,7 @@ fn up_fresh_restarts_live_seat_and_keeps_durable_state() -> Res<()> {
             "--on",
             "goal_stalled",
             "--notify-execution",
-            seat,
+            "supervisor",
         ],
     ] {
         let mut args = args;

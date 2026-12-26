@@ -42,8 +42,17 @@ use std::{
     time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
+use tokio::io::AsyncReadExt;
 use tokio::sync::{Notify, watch};
 use zeroize::Zeroizing;
+
+/// Minimal base environment allowlist forwarded to host-executed helper shells
+/// (`check_cmd` and WakeHook `command`), guaranteeing daemon secrets such as
+/// `SELF_TOKEN_ENV_VARS`, detach markers, and loader variables never leak.
+const SAFE_SUBPROCESS_ENV_VARS: [&str; 10] = [
+    "PATH", "HOME", "USER", "LOGNAME", "TMPDIR", "LANG", "LC_ALL", "LC_CTYPE", "TERM", "TZ",
+];
+const MAX_CHECK_STDERR_BYTES: u64 = 4096;
 
 /// Bounded Tier-2 queue so `state.json` can never exceed its 64 KiB ceiling.
 pub(crate) const MAX_PENDING_ITEMS: usize = 64;
@@ -156,6 +165,7 @@ struct ActiveDeliveryClaim {
 /// The unique right to settle or release an active delivery claim.
 pub(crate) struct DeliveryClaimToken(u64);
 
+#[derive(Clone, Copy)]
 enum GoalAuthority {
     SelfToken,
     External,
@@ -922,6 +932,10 @@ pub(crate) struct Host {
     host_log: Arc<Mutex<()>>,
     ingress_mgr: tokio::sync::Mutex<Option<crate::ingress::IngressManager>>,
     quarantine_io: tokio::sync::Mutex<()>,
+    /// Serializes `switch_mode` against `freeze`/`unfreeze` so a concurrent
+    /// freeze cannot commit after native teardown begins and leave a dead
+    /// workload behind an un-switched durable mode/epoch.
+    mode_freeze_lock: tokio::sync::Mutex<()>,
     self_token: Option<Zeroizing<String>>,
     self_ref: std::sync::Weak<Host>,
     /// `ssh-ed25519 <b64>` of the persistent host key once the remote TLS
@@ -2278,23 +2292,186 @@ fn self_token_from_env() -> Option<Zeroizing<String>> {
         .map(|v| Zeroizing::new(v.trim().to_owned()))
 }
 
-async fn run_check(cmd: &str, workdir: &std::path::Path) -> (bool, String) {
+fn scrubbed_shell_command(cmd: &str) -> tokio::process::Command {
     let mut command = tokio::process::Command::new("/bin/sh");
     command
         .arg("-c")
         .arg(cmd)
+        .env_clear()
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
+        .process_group(0)
         .kill_on_drop(true);
+    let mut has_path = false;
+    for key in SAFE_SUBPROCESS_ENV_VARS {
+        if let Some(val) = std::env::var_os(key) {
+            if key == "PATH" {
+                has_path = true;
+            }
+            command.env(key, val);
+        }
+    }
+    if !has_path {
+        command.env("PATH", "/usr/bin:/bin");
+    }
+    command
+}
+
+async fn kill_process_group_and_reap(child: &mut tokio::process::Child, pid: Option<i32>) {
+    if let Some(pgid) = pid
+        && pgid > 1
+    {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+    let _ = child.start_kill();
+    if tokio::time::timeout(Duration::from_millis(500), child.wait())
+        .await
+        .is_err()
+        && let Some(pgid) = pid
+        && pgid > 1
+    {
+        let _ = nix::sys::signal::killpg(
+            nix::unistd::Pid::from_raw(pgid),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+    }
+}
+
+fn default_tmux_session_name(execution: &str) -> String {
+    let exact = format!("sanctuary-{execution}");
+    if sanctuary_wire::validate_tmux_session_name(&exact).is_ok() {
+        return exact;
+    }
+    let sanitized: String = execution
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '_' | '-') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let digest = hex::encode(&Sha256::digest(execution.as_bytes())[..6]);
+    // "sanctuary-" (10) + prefix (<= 41) + "-" (1) + 12-hex digest = <= 64 bytes.
+    let prefix: String = sanitized.chars().take(41).collect();
+    format!("sanctuary-{prefix}-{digest}")
+}
+
+/// Resolves a path by canonicalizing its longest existing ancestor and joining
+/// any non-existent normal tail components (rejecting `.`/`..` in the tail).
+fn canonicalize_with_missing_tail(path: &std::path::Path) -> Option<PathBuf> {
+    let mut tail = Vec::new();
+    let mut cur = path;
+    loop {
+        if cur.exists() {
+            let mut base = std::fs::canonicalize(cur).ok()?;
+            for comp in tail.into_iter().rev() {
+                base.push(comp);
+            }
+            return Some(base);
+        }
+        let name = cur.file_name()?;
+        if name == "." || name == ".." {
+            return None;
+        }
+        tail.push(name.to_os_string());
+        cur = cur.parent()?;
+    }
+}
+
+/// Ensures no path component strictly below `root` is a symlink, checking the
+/// raw path's components (when `raw` sits under `root`) as well as `rel`.
+fn has_symlink_below_root(
+    canon_root: &std::path::Path,
+    raw_root: &std::path::Path,
+    raw_path: &std::path::Path,
+    rel: &std::path::Path,
+) -> bool {
+    let check_walk = |base: &std::path::Path, sub: &std::path::Path| -> bool {
+        let mut cur = base.to_path_buf();
+        for comp in sub.components() {
+            let std::path::Component::Normal(part) = comp else {
+                return true;
+            };
+            cur.push(part);
+            if let Ok(meta) = std::fs::symlink_metadata(&cur)
+                && meta.file_type().is_symlink()
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if check_walk(canon_root, rel) {
+        return true;
+    }
+    if let Ok(raw_rel) = raw_path.strip_prefix(raw_root)
+        && check_walk(raw_root, raw_rel)
+    {
+        return true;
+    }
+    false
+}
+
+fn check_not_stopped(s: &State) -> Result<(), TransportError> {
+    let g = guard_of(s);
+    core::check_not_security_stopped(g).map_err(core_err)?;
+    core::check_not_stop_requested(g).map_err(core_err)?;
+    Ok(())
+}
+
+async fn run_check(cmd: &str, workdir: &std::path::Path) -> (bool, String) {
+    run_check_with_timeout(cmd, workdir, CHECK_TIMEOUT).await
+}
+
+async fn run_check_with_timeout(
+    cmd: &str,
+    workdir: &std::path::Path,
+    timeout: Duration,
+) -> (bool, String) {
+    let mut command = scrubbed_shell_command(cmd);
+    command
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped());
     if !workdir.as_os_str().is_empty() && workdir.is_dir() {
         command.current_dir(workdir);
     }
-    match tokio::time::timeout(CHECK_TIMEOUT, command.output()).await {
-        Ok(Ok(out)) if out.status.success() => (true, String::new()),
-        Ok(Ok(out)) => {
-            let detail = String::from_utf8_lossy(&out.stderr).trim().to_owned();
-            let code = out.status.code().unwrap_or(-1);
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return (false, format!("check_cmd failed: {e}")),
+    };
+    let pid = child.id().and_then(|p| i32::try_from(p).ok());
+    let stderr = child.stderr.take();
+    let wait_and_read = async {
+        let read_stderr = async {
+            let mut buf = Vec::new();
+            let cap = usize::try_from(MAX_CHECK_STDERR_BYTES).unwrap_or(4096);
+            if let Some(mut err_pipe) = stderr {
+                let mut chunk = [0u8; 1024];
+                loop {
+                    match err_pipe.read(&mut chunk).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() < cap {
+                                let keep = (cap - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..keep]);
+                            }
+                        }
+                    }
+                }
+            }
+            buf
+        };
+        tokio::join!(child.wait(), read_stderr)
+    };
+    match tokio::time::timeout(timeout, wait_and_read).await {
+        Ok((Ok(status), _)) if status.success() => (true, String::new()),
+        Ok((Ok(status), err_bytes)) => {
+            let detail = String::from_utf8_lossy(&err_bytes).trim().to_owned();
+            let code = status.code().unwrap_or(-1);
             let mut reason = format!("check_cmd exit {code}");
             if !detail.is_empty() {
                 reason.push_str(": ");
@@ -2302,8 +2479,11 @@ async fn run_check(cmd: &str, workdir: &std::path::Path) -> (bool, String) {
             }
             (false, reason)
         }
-        Ok(Err(e)) => (false, format!("check_cmd failed: {e}")),
-        Err(_) => (false, "check_cmd timeout".to_owned()),
+        Ok((Err(e), _)) => (false, format!("check_cmd failed: {e}")),
+        Err(_) => {
+            kill_process_group_and_reap(&mut child, pid).await;
+            (false, "check_cmd timeout".to_owned())
+        }
     }
 }
 
@@ -2586,6 +2766,23 @@ impl Host {
                 }
             }
         };
+        // For non-tmux startups, eagerly normalize any legacy persisted
+        // `sanctuary-<execution>` tmux name so later mode switches start clean.
+        // When starting directly on the tmux backend, preserve the legacy name
+        // until `start_interactive` reconciles and renames any surviving live
+        // legacy tmux session (verified by execution environment ownership).
+        let starting_tmux = cfg.mode == WireMode::Interactive
+            && cfg.interactive_backend == WireInteractiveBackend::Tmux;
+        if !starting_tmux
+            && !state.tmux_session.is_empty()
+            && sanctuary_wire::validate_tmux_session_name(&state.tmux_session).is_err()
+            && sanctuary_wire::is_legacy_generated_tmux_session_name(
+                &cfg.execution,
+                &state.tmux_session,
+            )
+        {
+            state.tmux_session = default_tmux_session_name(&cfg.execution);
+        }
         // Access mode: locked is immutable, global ceiling enforced by core.
         let g = core::set_access_mode(
             guard_of(&state),
@@ -2613,9 +2810,21 @@ impl Host {
             state.interactive_delivery = Some(cfg.interactive_delivery);
             if cfg.interactive_backend == WireInteractiveBackend::Tmux {
                 if let Some(explicit) = &cfg.tmux_session {
+                    sanctuary_wire::validate_tmux_session_name(explicit)
+                        .map_err(|_| coded("invalid_tmux_session"))?;
                     state.tmux_session = explicit.clone();
                 } else if state.tmux_session.is_empty() {
-                    state.tmux_session = format!("sanctuary-{}", cfg.execution);
+                    state.tmux_session = default_tmux_session_name(&cfg.execution);
+                } else if sanctuary_wire::validate_tmux_session_name(&state.tmux_session).is_ok()
+                    || sanctuary_wire::is_legacy_generated_tmux_session_name(
+                        &cfg.execution,
+                        &state.tmux_session,
+                    )
+                {
+                    // Valid hardened name or legacy generated name deferred to
+                    // `start_interactive` for live tmux ownership reconciliation.
+                } else {
+                    return Err(coded("invalid_tmux_session"));
                 }
             }
         } else {
@@ -2682,6 +2891,7 @@ impl Host {
             host_log: Arc::new(Mutex::new(())),
             ingress_mgr: tokio::sync::Mutex::new(None),
             quarantine_io: tokio::sync::Mutex::new(()),
+            mode_freeze_lock: tokio::sync::Mutex::new(()),
             self_token: self_token_from_env(),
             tls_host_public_key: std::sync::OnceLock::new(),
             keyed_id_seq: std::sync::atomic::AtomicU64::new(0),
@@ -3077,6 +3287,40 @@ impl Host {
                 Interactive::Native(session)
             }
             WireInteractiveBackend::Tmux => {
+                let (tmux_session, persist_migrated_name) =
+                    if sanctuary_wire::validate_tmux_session_name(&tmux_session).is_err()
+                        && sanctuary_wire::is_legacy_generated_tmux_session_name(
+                            &self.cfg.execution,
+                            &tmux_session,
+                        )
+                    {
+                        let canonical = default_tmux_session_name(&self.cfg.execution);
+                        let reconciled = crate::tmux::reconcile_legacy_session(
+                            &tmux_session,
+                            &self.cfg.execution,
+                            &canonical,
+                        )
+                        .await?;
+                        if reconciled {
+                            // Live session was already renamed to `canonical`
+                            // (or `canonical` already exists); persist now so
+                            // state.json matches live tmux.
+                            self.commit(|_, s| {
+                                s.tmux_session = canonical.clone();
+                                Ok(())
+                            })?;
+                            (canonical, false)
+                        } else {
+                            // Defer persisting `canonical` until `tmux.start`
+                            // succeeds so `tmux_session_missing` / transient
+                            // tmux failures never clobber the legacy name on disk.
+                            (canonical, true)
+                        }
+                    } else {
+                        sanctuary_wire::validate_tmux_session_name(&tmux_session)
+                            .map_err(|_| coded("invalid_tmux_session"))?;
+                        (tmux_session, false)
+                    };
                 let tmux = TmuxBackend {
                     session: tmux_session,
                 };
@@ -3111,6 +3355,13 @@ impl Host {
                         &tmux_secret_env,
                     )
                     .await;
+                }
+                if persist_migrated_name {
+                    let canonical = tmux.session.clone();
+                    self.commit(|_, s| {
+                        s.tmux_session = canonical;
+                        Ok(())
+                    })?;
                 }
                 if let Some(pid) = tmux.process_pid().await {
                     let started_at = self.runner_started_at_for(pid).await;
@@ -3193,8 +3444,8 @@ impl Host {
                 return Ok(None);
             }
             let g = guard_of(s);
-            core::check_not_stop_requested(g).map_err(core_err)?;
             core::check_not_security_stopped(g).map_err(core_err)?;
+            core::check_not_stop_requested(g).map_err(core_err)?;
             if !notice.coalesce_key.is_empty() {
                 if let Some(idx) = s.records.iter().position(|r| {
                     r.notice.coalesce_key == notice.coalesce_key
@@ -3878,6 +4129,7 @@ impl Host {
                 {
                     return Ok(None);
                 }
+                check_not_stopped(s)?;
                 let mut item = item.clone();
                 if coalesce_key.is_empty() {
                     if s.pending_interactive.iter().any(|e| {
@@ -4369,6 +4621,7 @@ impl Host {
             if expected_epoch != 0 && expected_epoch != inner.state.epoch {
                 return Err(coded("stale_session"));
             }
+            check_not_stopped(&inner.state)?;
             Self::check_consumer_wait_access(&inner.state, consumer).map_err(coded)?;
             if inner.waiters.len() >= sanctuary_wire::MAX_WAIT_SUBSCRIBERS {
                 return Err(coded("wait_capacity_exceeded"));
@@ -5865,16 +6118,31 @@ impl Host {
     }
 
     pub(crate) fn op_goal_set(&self, req: &Request) -> Result<(), TransportError> {
+        let s = self.snapshot();
+        check_not_stopped(&s)?;
         let authority = self.goal_auth(&req.self_token)?;
         let Some(goal) = req.goal.as_ref() else {
             return Err(coded("invalid_goal_objective"));
         };
-        if !features(&self.snapshot()).goal_chain {
+        if !features(&s).goal_chain {
             return Err(coded("goal_chain_disabled"));
         }
         let mut status = build_goal(goal, authority)?;
         self.commit_admission_then(
             |inner, s| {
+                check_not_stopped(s)?;
+                if !features(s).goal_chain {
+                    return Err(coded("goal_chain_disabled"));
+                }
+                if matches!(authority, GoalAuthority::SelfToken)
+                    && s.goal.as_ref().is_some_and(|g| {
+                        !g.completed
+                            && g.state != WireGoalState::Completed
+                            && !g.spec.self_goal
+                    })
+                {
+                    return Err(coded("access_locked"));
+                }
                 status.generation = next_internal_gen(s)?;
                 s.goal = Some(status.clone());
                 let _ = suppress_obsolete_goal_notices(inner, s)?;
@@ -5891,10 +6159,21 @@ impl Host {
     }
 
     pub(crate) fn op_goal_clear(&self, req: &Request) -> Result<(), TransportError> {
-        self.goal_auth(&req.self_token)?;
+        check_not_stopped(&self.snapshot())?;
+        let authority = self.goal_auth(&req.self_token)?;
         self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
+                check_not_stopped(s)?;
+                if matches!(authority, GoalAuthority::SelfToken)
+                    && s.goal.as_ref().is_some_and(|g| {
+                        !g.completed
+                            && g.state != WireGoalState::Completed
+                            && !g.spec.self_goal
+                    })
+                {
+                    return Err(coded("access_locked"));
+                }
                 s.goal = None;
                 let _ = suppress_obsolete_goal_notices(inner, s)?;
                 Ok(())
@@ -5908,9 +6187,12 @@ impl Host {
     }
 
     pub(crate) async fn op_goal_advance(&self, req: &Request) -> Result<(), TransportError> {
+        check_not_stopped(&self.snapshot())?;
         self.goal_auth(&req.self_token)?;
         let (check, tag) = {
             let s = &self.lock().state;
+            check_not_stopped(s)?;
+            core::check_not_frozen(guard_of(s)).map_err(core_err)?;
             let goal = s.goal.as_ref().ok_or_else(|| coded("goal_not_active"))?;
             core::check_goal_active(goal.state.into()).map_err(core_err)?;
             let idx = usize::try_from(goal.current_index).unwrap_or(usize::MAX);
@@ -5932,6 +6214,8 @@ impl Host {
         let outcome = self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
+                check_not_stopped(s)?;
+                core::check_not_frozen(guard_of(s)).map_err(core_err)?;
                 let Some(goal) = s.goal.as_mut() else {
                     return Err(coded("goal_not_active"));
                 };
@@ -5990,7 +6274,16 @@ impl Host {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn op_switch_mode(&self, req: &Request) -> Result<(), TransportError> {
+        self.op_switch_mode_at(req, None).await
+    }
+
+    pub(crate) async fn op_switch_mode_at(
+        &self,
+        req: &Request,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), TransportError> {
         let mode = req.parsed_mode().ok_or_else(|| coded("invalid_mode"))?;
         let backend = if req.interactive_backend.is_empty() {
             WireInteractiveBackend::Native
@@ -5998,7 +6291,18 @@ impl Host {
             req.parsed_interactive_backend()
                 .ok_or_else(|| coded("invalid_interactive_backend"))?
         };
+        let _lifecycle = self.mode_freeze_lock.lock().await;
+        if self.is_shutting_down() {
+            return Err(coded("host_unavailable"));
+        }
         let s = self.snapshot();
+        if let Some(exp) = expected_epoch
+            && s.epoch != exp
+        {
+            return Err(coded("stale_session"));
+        }
+        check_not_stopped(&s)?;
+        core::check_not_frozen(guard_of(&s)).map_err(core_err)?;
         self.check_external(&s, features(&s).live_mode_switch)?;
         let current = s.mode.unwrap_or_default();
         if current == mode
@@ -6028,13 +6332,15 @@ impl Host {
         }
         let execution = self.cfg.execution.clone();
         let new_epoch = self.commit(|_, s| {
+            check_not_stopped(s)?;
+            core::check_not_frozen(guard_of(s)).map_err(core_err)?;
             s.epoch = s.epoch.checked_add(1).ok_or_else(|| coded("sequence_exhausted"))?;
             s.mode = Some(mode);
             if mode == WireMode::Interactive {
                 s.interactive_backend = Some(backend);
                 s.interactive_delivery = Some(self.cfg.interactive_delivery);
                 if backend == WireInteractiveBackend::Tmux && s.tmux_session.is_empty() {
-                    s.tmux_session = format!("sanctuary-{execution}");
+                    s.tmux_session = default_tmux_session_name(&execution);
                 }
             } else {
                 s.interactive_backend = None;
@@ -6069,15 +6375,129 @@ impl Host {
         Ok(())
     }
 
-    /// External hook/reminder mutation is refused in `locked` access
-    /// (`SPEC-003`); the in-process supervisor hook never takes this path.
+    /// Guard check for native PTY `attach` admission and live input frames:
+    /// refuses `security_stopped`, `session_stopped`, `session_frozen`, and
+    /// `access_locked` / disabled `external_attach`.
+    pub(crate) fn check_attach_admitted(&self) -> Result<(), TransportError> {
+        let inner = self.lock();
+        let s = &inner.state;
+        check_not_stopped(s)?;
+        core::check_not_frozen(guard_of(s)).map_err(core_err)?;
+        let feats = features(s);
+        if s.access_mode == Some(WireAccessMode::Locked) || !feats.external_attach {
+            return Err(coded("access_locked"));
+        }
+        Ok(())
+    }
+
+    /// Confines WakeHook `target_socket` destinations to trusted Curator Host
+    /// roots (`self.cfg.home_dir`, `/opt/curator/run`, `/opt/haligward/run`, or
+    /// the operator-configured `self.cfg.supervisor_socket`), forbidding
+    /// arbitrary UDS SSRF, symlinks, `runner.sock`, and self-socket loops.
+    fn validate_hook_target_socket(
+        &self,
+        target_socket: &str,
+        target_execution: &str,
+    ) -> Result<PathBuf, TransportError> {
+        let raw = std::path::Path::new(target_socket);
+        sanctuary_store::SocketPath::parse(raw).map_err(|_| coded("invalid_wake_hook"))?;
+        if let Ok(meta) = std::fs::symlink_metadata(raw)
+            && meta.file_type().is_symlink()
+        {
+            return Err(coded("invalid_wake_hook"));
+        }
+        let resolved =
+            canonicalize_with_missing_tail(raw).ok_or_else(|| coded("invalid_wake_hook"))?;
+        // Ensure the resolved socket path itself stays within the Unix socket
+        // length ceiling (e.g. macOS `/tmp` -> `/private/tmp` expansion).
+        sanctuary_store::SocketPath::parse(&resolved).map_err(|_| coded("invalid_wake_hook"))?;
+        if resolved.file_name() == Some(std::ffi::OsStr::new("runner.sock")) {
+            return Err(coded("invalid_wake_hook"));
+        }
+        if canonicalize_with_missing_tail(&self.cfg.host_socket)
+            .is_some_and(|self_sock| resolved == self_sock)
+            || canonicalize_with_missing_tail(&self.cfg.runner_socket)
+                .is_some_and(|self_runner| resolved == self_runner)
+        {
+            return Err(coded("invalid_wake_hook"));
+        }
+        if let Some(sup_sock) = self.cfg.supervisor_socket.as_deref()
+            && canonicalize_with_missing_tail(sup_sock)
+                .is_some_and(|canon_sup| resolved == canon_sup)
+        {
+            return Ok(resolved);
+        }
+        if let Some(canon_home) = canonicalize_with_missing_tail(&self.cfg.home_dir)
+            && let Ok(rel) = resolved.strip_prefix(&canon_home)
+            && !rel.as_os_str().is_empty()
+            && !has_symlink_below_root(&canon_home, &self.cfg.home_dir, raw, rel)
+        {
+            let parts: Vec<&str> = rel
+                .components()
+                .map(|c| match c {
+                    std::path::Component::Normal(s) => s.to_str(),
+                    _ => None,
+                })
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| coded("invalid_wake_hook"))?;
+            let valid = match parts.as_slice() {
+                ["sessions", exec, "host.sock"] => {
+                    sanctuary_wire::ExecutionId::parse(exec).is_ok()
+                        && *exec != self.cfg.execution
+                        && (target_execution.is_empty() || *exec == target_execution)
+                }
+                [single] => *single != "runner.sock",
+                _ => false,
+            };
+            if valid {
+                return Ok(resolved);
+            }
+            return Err(coded("invalid_wake_hook"));
+        }
+        for root in [
+            sanctuary_store::DEFAULT_SHARED_RUN_DIR,
+            sanctuary_store::LEGACY_SHARED_RUN_DIR,
+        ] {
+            let root_path = std::path::Path::new(root);
+            if let Some(canon_root) = canonicalize_with_missing_tail(root_path)
+                && let Ok(rel) = resolved.strip_prefix(&canon_root)
+                && !rel.as_os_str().is_empty()
+                && !has_symlink_below_root(&canon_root, root_path, raw, rel)
+            {
+                let parts: Vec<&str> = rel
+                    .components()
+                    .map(|c| match c {
+                        std::path::Component::Normal(s) => s.to_str(),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .ok_or_else(|| coded("invalid_wake_hook"))?;
+                if let [exec, "host.sock"] = parts.as_slice()
+                    && sanctuary_wire::ExecutionId::parse(exec).is_ok()
+                    && *exec != self.cfg.execution
+                    && (target_execution.is_empty() || *exec == target_execution)
+                {
+                    return Ok(resolved);
+                }
+            }
+        }
+        Err(coded("invalid_wake_hook"))
+    }
+
+    /// External hook/reminder/model mutation is refused in `locked` access
+    /// (`SPEC-003`) and once stopped/security-stopped; the in-process
+    /// supervisor hook never takes this path.
     fn check_external_mutation(&self) -> Result<(), TransportError> {
         let s = self.snapshot();
+        check_not_stopped(&s)?;
         self.check_external(&s, true)
     }
 
     pub(crate) fn op_hook_add(&self, req: &Request) -> Result<(), TransportError> {
         self.check_external_mutation()?;
+        if !features(&self.snapshot()).wake_hooks {
+            return Err(coded("wake_hooks_disabled"));
+        }
         let mut hook = req.hook.clone().ok_or_else(|| coded("invalid_wake_hook"))?;
         hook.id = hook.id.trim().to_owned();
         if hook.id.is_empty() {
@@ -6100,9 +6520,15 @@ impl Host {
         if !hook.target_execution.is_empty() {
             sanctuary_wire::ExecutionId::parse(&hook.target_execution)
                 .map_err(|_| coded("invalid_wake_hook"))?;
+            if hook.target_execution == self.cfg.execution {
+                return Err(coded("invalid_wake_hook"));
+            }
         }
         if !hook.target_socket.is_empty() {
-            sanctuary_store::SocketPath::parse(std::path::Path::new(&hook.target_socket))
+            self.validate_hook_target_socket(&hook.target_socket, &hook.target_execution)?;
+        }
+        if !hook.tmux_session.is_empty() {
+            sanctuary_wire::validate_tmux_session_name(&hook.tmux_session)
                 .map_err(|_| coded("invalid_wake_hook"))?;
         }
         hook.fired_count = 0;
@@ -6112,6 +6538,11 @@ impl Host {
         let id = hook.id.clone();
         self.commit_admission_then(
             |_, s| {
+                check_not_stopped(s)?;
+                self.check_external(s, true)?;
+                if !features(s).wake_hooks {
+                    return Err(coded("wake_hooks_disabled"));
+                }
                 let hooks = s.wake_hooks.make_mut();
                 hooks.retain(|h| h.id != hook.id);
                 if hooks.len() >= MAX_HOOKS {
@@ -6130,6 +6561,8 @@ impl Host {
     pub(crate) fn op_hook_remove(&self, id: &str) -> Result<(), TransportError> {
         self.check_external_mutation()?;
         self.commit(|inner, s| {
+            check_not_stopped(s)?;
+            self.check_external(s, true)?;
             let hooks = s.wake_hooks.make_mut();
             let before = hooks.len();
             hooks.retain(|h| h.id != id);
@@ -6144,6 +6577,8 @@ impl Host {
     pub(crate) fn op_hook_clear(&self) -> Result<(), TransportError> {
         self.check_external_mutation()?;
         self.commit(|inner, s| {
+            check_not_stopped(s)?;
+            self.check_external(s, true)?;
             s.wake_hooks = GoSlice::default();
             inner.hook_gen.clear();
             Ok(())
@@ -6152,6 +6587,9 @@ impl Host {
 
     pub(crate) fn op_reminder_add(&self, req: &Request) -> Result<(), TransportError> {
         self.check_external_mutation()?;
+        if !features(&self.snapshot()).reminders {
+            return Err(coded("reminders_disabled"));
+        }
         let mut r = req.reminder.clone().ok_or_else(|| coded("invalid_reminder"))?;
         r.id = r.id.trim().to_owned();
         if r.id.is_empty() {
@@ -6187,6 +6625,11 @@ impl Host {
         }
         self.commit_admission_then(
             |inner, s| {
+                check_not_stopped(s)?;
+                self.check_external(s, true)?;
+                if !features(s).reminders {
+                    return Err(coded("reminders_disabled"));
+                }
                 let mut replacement = r.clone();
                 replacement.generation = next_internal_gen(s)?;
                 let invalidated: Vec<(String, u64)> = s
@@ -6215,6 +6658,8 @@ impl Host {
         self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
+                check_not_stopped(s)?;
+                self.check_external(s, true)?;
                 let invalidated: Vec<(String, u64)> = s
                     .reminders
                     .iter()
@@ -6239,6 +6684,8 @@ impl Host {
         self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
+                check_not_stopped(s)?;
+                self.check_external(s, true)?;
                 let invalidated: Vec<(String, u64)> = s
                     .reminders
                     .iter()
@@ -6255,6 +6702,7 @@ impl Host {
     }
 
     pub(crate) fn op_model_set(&self, ctrl: Option<&ModelSwitchControl>) -> Result<(), TransportError> {
+        self.check_external_mutation()?;
         let ctrl = ctrl.ok_or_else(|| coded("invalid_model_selection"))?;
         if !features(&self.snapshot()).model_switch {
             return Err(coded("model_switch_disabled"));
@@ -6271,6 +6719,11 @@ impl Host {
         }
         let adapter = self.cfg.adapter.clone();
         self.commit(|_, s| {
+            check_not_stopped(s)?;
+            self.check_external(s, true)?;
+            if !features(s).model_switch {
+                return Err(coded("model_switch_disabled"));
+            }
             if !revert.is_empty() {
                 if s.saved_selection.is_none() {
                     s.saved_selection = Some(s.selection.clone());
@@ -6287,8 +6740,34 @@ impl Host {
     }
 
     pub(crate) fn op_model_revert(&self) -> Result<(), TransportError> {
+        self.check_external_mutation()?;
+        if !features(&self.snapshot()).model_switch {
+            return Err(coded("model_switch_disabled"));
+        }
         let adapter = self.cfg.adapter.clone();
         let selection = self.commit(|_, s| {
+            check_not_stopped(s)?;
+            self.check_external(s, true)?;
+            if !features(s).model_switch {
+                return Err(coded("model_switch_disabled"));
+            }
+            let saved = s.saved_selection.take().ok_or_else(|| coded("no_saved_selection"))?;
+            s.revert_on_event = String::new();
+            set_selection(&adapter, s, saved.clone())?;
+            Ok(saved)
+        })?;
+        let _ = sanctuary_store::write_selection_env(&self.cfg.state_dir, &selection);
+        Ok(())
+    }
+
+    fn revert_model_on_event(&self) -> Result<(), TransportError> {
+        let adapter = self.cfg.adapter.clone();
+        let selection = self.commit(|_, s| {
+            check_not_stopped(s)?;
+            core::check_not_frozen(guard_of(s)).map_err(core_err)?;
+            if !features(s).model_switch {
+                return Err(coded("model_switch_disabled"));
+            }
             let saved = s.saved_selection.take().ok_or_else(|| coded("no_saved_selection"))?;
             s.revert_on_event = String::new();
             set_selection(&adapter, s, saved.clone())?;
@@ -6651,8 +7130,24 @@ impl Host {
 
     /// `freeze`: core `freeze_session` (records `pre_freeze_fence`), then
     /// SIGSTOP the workload and its descendants.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn op_freeze(&self, reason: &str) -> Result<(), TransportError> {
-        core::freeze_session(guard_of(&self.snapshot())).map_err(core_err)?;
+        self.op_freeze_at(reason, None).await
+    }
+
+    pub(crate) async fn op_freeze_at(
+        &self,
+        reason: &str,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), TransportError> {
+        let _lifecycle = self.mode_freeze_lock.lock().await;
+        let snap = self.snapshot();
+        if let Some(exp) = expected_epoch
+            && snap.epoch != exp
+        {
+            return Err(coded("stale_session"));
+        }
+        core::freeze_session(guard_of(&snap)).map_err(core_err)?;
         // Revoke any in-flight Tier-2 paste before awaiting process discovery
         // so Enter cannot fire while freeze is committing.
         self.lock().revoke_pty_claim();
@@ -6683,8 +7178,22 @@ impl Host {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn op_unfreeze(&self) -> Result<(), TransportError> {
+        self.op_unfreeze_at(None).await
+    }
+
+    pub(crate) async fn op_unfreeze_at(
+        &self,
+        expected_epoch: Option<u64>,
+    ) -> Result<(), TransportError> {
+        let _lifecycle = self.mode_freeze_lock.lock().await;
         let pids = self.commit(|_, s| {
+            if let Some(exp) = expected_epoch
+                && s.epoch != exp
+            {
+                return Err(coded("stale_session"));
+            }
             let g = core::unfreeze_session(guard_of(s)).map_err(core_err)?;
             apply_guard(s, g);
             let pids = s.frozen_pids.as_slice().to_vec();
@@ -6727,8 +7236,9 @@ impl Host {
             return 0;
         }
         let fp = util::trigger_fingerprint(key);
-        let (hooks, reminders, frozen, feats) = {
+        let (hooks, reminders, frozen, stopped, feats) = {
             let inner = self.lock();
+            let stopped = check_not_stopped(&inner.state).is_err();
             (
                 inner
                     .state
@@ -6738,9 +7248,13 @@ impl Host {
                     .collect::<Vec<_>>(),
                 inner.state.reminders.as_slice().to_vec(),
                 inner.state.frozen,
+                stopped,
                 features(&inner.state),
             )
         };
+        if stopped {
+            return 0;
+        }
         let mut spawned = 0usize;
         if let Some(arc) = arc {
             for (hook, generation) in hooks {
@@ -6768,7 +7282,7 @@ impl Host {
             }
         }
         if self.lock().state.revert_on_event == event {
-            let _ = self.op_model_revert();
+            let _ = self.revert_model_on_event();
         }
         spawned
     }
@@ -6858,9 +7372,21 @@ impl Host {
                     cancelled = true;
                     break;
                 }
-                if self.lock().state.frozen {
-                    last_error = "session_frozen".to_owned();
-                    break;
+                {
+                    let inner = self.lock();
+                    let g = guard_of(&inner.state);
+                    if core::check_not_security_stopped(g).is_err() {
+                        last_error = "security_stopped".to_owned();
+                        break;
+                    }
+                    if core::check_not_stop_requested(g).is_err() {
+                        last_error = "session_stopped".to_owned();
+                        break;
+                    }
+                    if core::check_not_frozen(g).is_err() {
+                        last_error = "session_frozen".to_owned();
+                        break;
+                    }
                 }
                 attempts += 1;
                 match self
@@ -6968,6 +7494,9 @@ impl Host {
         let is_starvation = key.starts_with("queue_starvation:");
         if !hook.target_execution.is_empty() || !hook.target_socket.is_empty() {
             let (socket, status_res) = if hook.target_socket.is_empty() {
+                if hook.target_execution == self.cfg.execution {
+                    return Err(HookAttemptError::Failed("invalid_wake_hook".to_owned()));
+                }
                 let candidates = sanctuary_store::candidate_host_sockets(
                     Some(&self.cfg.home_dir),
                     &hook.target_execution,
@@ -6984,7 +7513,9 @@ impl Host {
                     Err(e) => (PathBuf::new(), Err(e)),
                 }
             } else {
-                let sock = PathBuf::from(&hook.target_socket);
+                let sock = self
+                    .validate_hook_target_socket(&hook.target_socket, &hook.target_execution)
+                    .map_err(|e| HookAttemptError::Failed(e.code().to_owned()))?;
                 let client = ControlClient::unix(sock.clone(), Duration::from_secs(3));
                 let res = client
                     .request(&Request {
@@ -7004,6 +7535,11 @@ impl Host {
             let status = status_res.map_err(|e| HookAttemptError::Failed(io_code(&e)))?;
             if status.code != "ok" {
                 return Err(HookAttemptError::Failed(status.code));
+            }
+            if sanctuary_wire::ExecutionId::parse(&status.state.execution).is_err()
+                || status.state.execution == self.cfg.execution
+            {
+                return Err(HookAttemptError::Failed("execution_mismatch".to_owned()));
             }
             if !hook.target_execution.is_empty()
                 && status.state.execution != hook.target_execution
@@ -7050,26 +7586,26 @@ impl Host {
             return Err(HookAttemptError::Cancelled);
         }
         if !hook.command.is_empty() {
-            let mut command = tokio::process::Command::new("/bin/sh");
+            let mut command = scrubbed_shell_command(&hook.command);
             command
-                .arg("-c")
-                .arg(&hook.command)
                 .envs(wake_env(event, &self.cfg.execution, &hook.id, message))
-                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .kill_on_drop(true);
-            for key in sanctuary_store::DETACHED_ENV_VARS {
-                command.env_remove(key);
-            }
-            return match tokio::time::timeout(Duration::from_secs(5), command.status()).await {
+                .stderr(std::process::Stdio::null());
+            let mut child = command
+                .spawn()
+                .map_err(|e| HookAttemptError::Failed(format!("command_failed:{e}")))?;
+            let pid = child.id().and_then(|p| i32::try_from(p).ok());
+            return match tokio::time::timeout(Duration::from_secs(5), child.wait()).await {
                 Ok(Ok(st)) if st.success() => Ok(()),
                 Ok(Ok(st)) => Err(HookAttemptError::Failed(format!(
                     "command_failed:{}",
                     st.code().unwrap_or(-1)
                 ))),
                 Ok(Err(e)) => Err(HookAttemptError::Failed(format!("command_failed:{e}"))),
-                Err(_) => Err(HookAttemptError::Failed("command_timeout".to_owned())),
+                Err(_) => {
+                    kill_process_group_and_reap(&mut child, pid).await;
+                    Err(HookAttemptError::Failed("command_timeout".to_owned()))
+                }
             };
         }
         if !hook.tmux_session.is_empty() {
@@ -7167,8 +7703,8 @@ impl Host {
                 return Ok(false);
             }
             let guard = guard_of(s);
-            core::check_not_stop_requested(guard).map_err(core_err)?;
             core::check_not_security_stopped(guard).map_err(core_err)?;
+            core::check_not_stop_requested(guard).map_err(core_err)?;
 
             let replace_index = s.records.iter().position(|record| {
                 record.state == WireRecordState::Queued
@@ -7991,19 +8527,22 @@ impl Host {
         }
         // Timed reminders.
         let now = util::now_ms();
-        let (reminders, frozen, feats) = {
+        let (reminders, frozen, stopped, feats) = {
             let inner = self.lock();
             (
                 inner.state.reminders.as_slice().to_vec(),
                 inner.state.frozen,
+                check_not_stopped(&inner.state).is_err(),
                 features(&inner.state),
             )
         };
-        for r in &reminders {
-            if core::evaluate_reminder_time(reminder_state(r), now, frozen, feats.reminders)
-                == ReminderDecision::Fire
-            {
-                self.fire_reminder(r);
+        if !stopped {
+            for r in &reminders {
+                if core::evaluate_reminder_time(reminder_state(r), now, frozen, feats.reminders)
+                    == ReminderDecision::Fire
+                {
+                    self.fire_reminder(r);
+                }
             }
         }
         // Quiescence + goal supervision.
@@ -8729,6 +9268,12 @@ fn apply_chain(goal: &mut GoalStatus, chain: GoalChainState) {
 }
 
 fn build_goal(ctrl: &GoalControl, authority: GoalAuthority) -> Result<GoalStatus, TransportError> {
+    if matches!(authority, GoalAuthority::SelfToken)
+        && (!ctrl.check_cmd.trim().is_empty()
+            || ctrl.steps.iter().any(|s| !s.check_cmd.trim().is_empty()))
+    {
+        return Err(coded("access_locked"));
+    }
     let objective = if ctrl.objective.trim().is_empty() {
         ctrl.reference.trim().to_owned()
     } else {
@@ -9320,7 +9865,10 @@ mod tests {
         type Guard = fn(&mut State, bool);
         let guards: [(&str, Guard); 4] = [
             ("security_stopped", |s, on| s.security_stopped = on),
-            ("frozen", |s, on| s.frozen = on),
+            ("frozen", |s, on| {
+                s.frozen = on;
+                s.pre_freeze_fence = on.then(|| s.fence.unwrap_or(WireFence::Open));
+            }),
             ("stop_requested", |s, on| s.stop_requested = on),
             ("fence held", |s, on| s.fence = Some(if on { WireFence::Held } else { WireFence::Open })),
         ];
@@ -10184,12 +10732,17 @@ mod tests {
         assert_eq!(q.len(), 1);
         assert!(q[0].interrupt && q[0].urgent);
 
-        // 2. Security stopped: ZERO <Esc> sent.
+        // 2. Security stopped: refused fail-closed with ZERO <Esc> sent.
         set_state(&host, |s| {
             s.fence = Some(WireFence::Open);
             s.security_stopped = true;
         })?;
-        host.op_enqueue(&make_req("i-sec", "sec interrupt")).await?;
+        let sec_err = host
+            .op_enqueue(&make_req("i-sec", "sec interrupt"))
+            .await
+            .err()
+            .ok_or("expected security_stopped refusal")?;
+        assert_eq!(sec_err.code(), "security_stopped");
         tokio::time::sleep(Duration::from_millis(60)).await;
         assert!(typed(&log).await?.is_empty(), "<Esc> sent under security_stopped");
 
@@ -11174,7 +11727,10 @@ mod tests {
         );
 
         // Hard closure (`frozen = true`) MUST revoke Preempt AND bump epoch.
-        set_state(&host, |s| s.frozen = true)?;
+        set_state(&host, |s| {
+            s.frozen = true;
+            s.pre_freeze_fence = s.fence;
+        })?;
         assert!(
             host.lock()
                 .active_claim
@@ -11186,7 +11742,10 @@ mod tests {
             session.current_input_epoch() > epoch_before,
             "hard closure must bump native input epoch"
         );
-        set_state(&host, |s| s.frozen = false)?;
+        set_state(&host, |s| {
+            s.frozen = false;
+            s.pre_freeze_fence = None;
+        })?;
         host.lock().active_claim = None;
 
         // Tmux empty sanitized payload MUST return Err(empty_sanitized_payload)
@@ -13720,6 +14279,343 @@ mod tests {
         assert!(surviving_ids.contains(&"iq-restart-oneshot".to_owned()));
         assert!(surviving_ids.contains(&"iq-pty-protected".to_owned()));
         reopened.close().await;
+        Ok(())
+    }
+
+    // Claim (DIR-253 F-01): `run_check_with_timeout` executes inside its own
+    // process group and kills background grandchildren via `killpg` on timeout.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_check_timeout_kills_process_group_grandchildren() -> TestResult {
+        let dir = tempfile::Builder::new().prefix("chkpg-").tempdir_in("/tmp")?;
+        let pid_file = dir.path().join("child.pid");
+        let cmd = format!(
+            "/bin/sleep 30 & echo $! > '{}'; wait",
+            pid_file.display()
+        );
+        let (ok, reason) =
+            run_check_with_timeout(&cmd, dir.path(), Duration::from_millis(250)).await;
+        assert!(!ok, "expected timeout failure");
+        assert_eq!(reason, "check_cmd timeout");
+        let raw_pid = std::fs::read_to_string(&pid_file)?;
+        let grandchild: i32 = raw_pid.trim().parse()?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while nix::sys::signal::kill(nix::unistd::Pid::from_raw(grandchild), None).is_ok() {
+            if Instant::now() > deadline {
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(grandchild),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+                return Err(format!("grandchild PID {grandchild} survived check_cmd timeout").into());
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
+    }
+
+    // Claim (DIR-253 F-02): `fire_event_on` spawns zero WakeHooks, fires zero
+    // event reminders, and performs zero model auto-revert when
+    // `security_stopped` or `stop_requested` is set (positive control: fires
+    // WakeHook, settles event reminder, and reverts saved model selection when
+    // neither latch is active).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fire_event_on_suppressed_under_security_stop_and_stop_requested() -> TestResult {
+        let dir = tempfile::Builder::new().prefix("fevsec-").tempdir_in("/tmp")?;
+        let cfg = HostConfig::for_session(dir.path(), "fev-guard")?;
+        let host = open_host_with_cfg(cfg)?;
+        let hook = WakeHook {
+            id: "h-guard".into(),
+            events: vec!["goal_step".into()].into(),
+            command: "true".into(),
+            ..WakeHook::default()
+        };
+        let rem = Reminder {
+            id: "r-guard".into(),
+            prompt: "event ping".into(),
+            trigger_event: "goal_step".into(),
+            enabled: true,
+            once: false,
+            generation: 1,
+            ..Reminder::default()
+        };
+        let saved = Selection {
+            vendor: "orig".into(),
+            model: "orig-model".into(),
+            reasoning: "high".into(),
+        };
+        let temp = Selection {
+            vendor: "temp".into(),
+            model: "temp-model".into(),
+            reasoning: "low".into(),
+        };
+        set_state(&host, |s| {
+            s.wake_hooks = vec![hook].into();
+            s.reminders = vec![rem].into();
+            s.selection = temp.clone();
+            s.saved_selection = Some(saved.clone());
+            s.revert_on_event = "goal_step".into();
+            s.security_stopped = true;
+            s.input_state = Some(WireInputState::SecurityStop);
+        })?;
+        assert_eq!(
+            host.fire_event_on(Some(&host), "goal_step", "k1", "blocked"),
+            0,
+            "security_stopped must suppress fire_event_on"
+        );
+        let after_sec = host.snapshot();
+        assert_eq!(after_sec.reminders[0].fired_count, 0);
+        assert_eq!(after_sec.selection, temp);
+        assert_eq!(after_sec.saved_selection.as_ref(), Some(&saved));
+
+        set_state(&host, |s| {
+            s.security_stopped = false;
+            s.input_state = Some(WireInputState::Idle);
+            s.stop_requested = true;
+        })?;
+        assert_eq!(
+            host.fire_event_on(Some(&host), "goal_step", "k2", "blocked"),
+            0,
+            "stop_requested must suppress fire_event_on"
+        );
+        let after_stop = host.snapshot();
+        assert_eq!(after_stop.reminders[0].fired_count, 0);
+        assert_eq!(after_stop.selection, temp);
+        assert_eq!(after_stop.saved_selection.as_ref(), Some(&saved));
+
+        // Positive control: clear stop_requested -> hook spawns, reminder fires,
+        // and model auto-reverts to saved selection.
+        set_state(&host, |s| {
+            s.stop_requested = false;
+        })?;
+        assert_eq!(
+            host.fire_event_on(Some(&host), "goal_step", "k3", "allowed"),
+            1,
+            "open unstopped host should spawn matching WakeHook"
+        );
+        let after_ok = host.snapshot();
+        assert_eq!(after_ok.reminders[0].fired_count, 1, "event reminder did not fire");
+        assert_eq!(after_ok.selection, saved, "model did not auto-revert on goal_step");
+        assert!(after_ok.saved_selection.is_none());
+        host.close().await;
+        Ok(())
+    }
+
+    // Claim (Gate-2 P1-5): `default_tmux_session_name` avoids truncation and
+    // normalization collisions while preserving valid short names unchanged.
+    #[test]
+    fn default_tmux_session_name_avoids_truncation_and_normalization_collisions() {
+        let long_a = format!("{}a", "x".repeat(54));
+        let long_b = format!("{}b", "x".repeat(54));
+        let tmux_a = default_tmux_session_name(&long_a);
+        let tmux_b = default_tmux_session_name(&long_b);
+        assert_ne!(tmux_a, tmux_b);
+        assert!(sanctuary_wire::validate_tmux_session_name(&tmux_a).is_ok());
+        assert!(sanctuary_wire::validate_tmux_session_name(&tmux_b).is_ok());
+        let dotted = default_tmux_session_name("team.one");
+        let underscored = default_tmux_session_name("team_one");
+        assert_ne!(dotted, underscored);
+        assert!(sanctuary_wire::validate_tmux_session_name(&dotted).is_ok());
+        assert_eq!(underscored, "sanctuary-team_one");
+    }
+
+    // Claim (Gate-2 P1-6 & R1-P1-9): legacy persisted `sanctuary-<execution>`
+    // (`team.one`, `team+one`, `team@one`) loads cleanly via `SessionStore`;
+    // `Native` startups eagerly normalize it in `Host::new`, while `Tmux`
+    // startups defer persistence until `start_interactive` reconciles live
+    // tmux session ownership (preventing premature overwrite before adoption).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn legacy_dotted_tmux_session_migrates_across_backends_on_restart() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        for exec in ["team.one", "team+one", "team@one"] {
+            let expected = default_tmux_session_name(exec);
+            let legacy_name = format!("sanctuary-{exec}");
+            for backend in [WireInteractiveBackend::Tmux, WireInteractiveBackend::Native] {
+                let dir = tempfile::Builder::new().prefix("g2mig-").tempdir_in("/tmp")?;
+                let sessions = dir.path().join("sessions");
+                std::fs::create_dir(&sessions)?;
+                std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700))?;
+                let mut cfg = HostConfig::for_session(dir.path(), exec)?;
+                cfg.mode = WireMode::Interactive;
+                cfg.interactive_backend = backend;
+                cfg.tmux_session = None;
+                let legacy = State {
+                    version: 1,
+                    execution: exec.into(),
+                    adapter: "json-fixture".into(),
+                    epoch: 2,
+                    fence: Some(WireFence::Open),
+                    input_state: Some(WireInputState::Idle),
+                    access_mode: Some(WireAccessMode::Local),
+                    mode: Some(WireMode::Interactive),
+                    interactive_backend: Some(WireInteractiveBackend::Tmux),
+                    tmux_session: legacy_name.clone(),
+                    selection: cfg.selection.clone(),
+                    ..State::default()
+                };
+                let store = SessionStore::open(&cfg.state_dir)?;
+                store.write(&legacy)?;
+                let prior = store.read()?;
+                let migrated = Host::new(cfg, store, prior)?;
+                if backend == WireInteractiveBackend::Native {
+                    assert_eq!(migrated.snapshot().tmux_session, expected, "{exec}/{backend:?}");
+                    assert!(
+                        sanctuary_wire::validate_tmux_session_name(
+                            &migrated.snapshot().tmux_session
+                        )
+                        .is_ok()
+                    );
+                } else {
+                    assert_eq!(
+                        migrated.snapshot().tmux_session,
+                        legacy_name,
+                        "tmux startup must preserve legacy name until start_interactive reconciles live ownership"
+                    );
+                    sanctuary_store::validate_state(&migrated.snapshot())?;
+                }
+                migrated.close().await;
+            }
+        }
+        Ok(())
+    }
+
+    // Claim (Gate-2 R1-3): `mode_freeze_lock` serializes `switch_mode` against
+    // `freeze`/`unfreeze` and enforces post-lock epoch checks so a queued
+    // `freeze` from epoch E returns `stale_session` instead of freezing a
+    // replacement epoch E+1, and a frozen session refuses `switch_mode`
+    // without disturbing the running native workload.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn mode_freeze_lock_prevents_stale_freeze_and_preserves_frozen_workload() -> TestResult {
+        let dir = tempfile::Builder::new().prefix("g2mfl-").tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(dir.path(), "mfl-seat")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Native;
+        cfg.unstuck_config = Some(dir.path().join("absent-unstuck.toml"));
+        cfg.cmd = Some("exec /bin/cat".into());
+        let host = open_host_with_cfg(cfg)?;
+        let session = NativeSession::start(&StartSpec {
+            command: vec!["/bin/sh".into(), "-c".into(), "exec /bin/cat".into()],
+            env: Vec::new(),
+            workdir: dir.path().to_path_buf(),
+            rows: 24,
+            cols: 80,
+            scrollback_lines: 200,
+        })?;
+        host.lock().interactive = Some(Interactive::Native(session.clone()));
+        let epoch_before = host.snapshot().epoch;
+
+        // Freeze succeeds at epoch_before; subsequent switch_mode at the same
+        // epoch fails closed with `session_frozen` leaving native workload alive.
+        host.op_freeze_at("hold", Some(epoch_before)).await?;
+        let switch_req = Request {
+            op: "switch_mode".into(),
+            execution: "mfl-seat".into(),
+            epoch: epoch_before,
+            mode: "headless".into(),
+            ..Request::default()
+        };
+        let err = host
+            .op_switch_mode_at(&switch_req, Some(epoch_before))
+            .await
+            .err()
+            .ok_or("expected session_frozen refusal")?;
+        assert_eq!(err.code(), "session_frozen");
+        assert!(session.is_alive(), "frozen workload must stay alive");
+        assert!(host.interactive().is_some(), "interactive handle must remain attached");
+
+        // Stale epoch freeze/unfreeze requests fail closed with `stale_session`.
+        let stale_unfreeze = host
+            .op_unfreeze_at(Some(epoch_before.saturating_add(99)))
+            .await
+            .err()
+            .ok_or("expected stale_session on unfreeze")?;
+        assert_eq!(stale_unfreeze.code(), "stale_session");
+        host.op_unfreeze_at(Some(epoch_before)).await?;
+        let stale_freeze = host
+            .op_freeze_at("stale", Some(epoch_before.saturating_sub(1)))
+            .await
+            .err()
+            .ok_or("expected stale_session on freeze")?;
+        assert_eq!(stale_freeze.code(), "stale_session");
+        assert!(!host.snapshot().frozen);
+
+        session.stop(Duration::from_secs(2)).await?;
+        host.close().await;
+        Ok(())
+    }
+
+    // Claim (Gate-2 P2-3 & R1-P2-3): `validate_hook_target_socket` enforces
+    // `MAX_SOCKET_PATH_BYTES` AFTER symlink canonicalization: a raw path
+    // `<= 100` bytes expanding through a symlinked home to `101` bytes is
+    // refused with `invalid_wake_hook`, while an exact `100`-byte resolved
+    // path succeeds (positive control).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn validate_hook_target_socket_enforces_resolved_path_length_ceiling() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempfile::Builder::new().prefix("g2len-").tempdir_in("/tmp")?;
+        let real_home = root.path().join("r".repeat(48));
+        std::fs::create_dir(&real_home)?;
+        std::fs::set_permissions(&real_home, std::fs::Permissions::from_mode(0o700))?;
+        let sessions = real_home.join("sessions");
+        std::fs::create_dir(&sessions)?;
+        std::fs::set_permissions(&sessions, std::fs::Permissions::from_mode(0o700))?;
+        let short_home = root.path().join("h");
+        std::os::unix::fs::symlink(&real_home, &short_home)?;
+
+        let cfg = HostConfig::for_session(&short_home, "len-check")?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg, store, None)?;
+
+        let canon_home = canonicalize_with_missing_tail(&short_home).ok_or("missing canon home")?;
+        let canon_len = canon_home.as_os_str().len();
+        assert!(
+            canon_len < sanctuary_wire::MAX_SOCKET_PATH_BYTES - 2,
+            "canon home unexpectedly too long: {canon_len}"
+        );
+        let exact_leaf_len = sanctuary_wire::MAX_SOCKET_PATH_BYTES - canon_len - 1;
+        let ok_sock = short_home.join("a".repeat(exact_leaf_len));
+        let over_sock = short_home.join("a".repeat(exact_leaf_len + 1));
+        assert!(
+            over_sock.as_os_str().len() <= sanctuary_wire::MAX_SOCKET_PATH_BYTES,
+            "raw over_sock must be <= 100 to isolate post-resolution check (got {})",
+            over_sock.as_os_str().len()
+        );
+        let over_resolved = canonicalize_with_missing_tail(&over_sock).ok_or("missing over")?;
+        assert_eq!(
+            over_resolved.as_os_str().len(),
+            sanctuary_wire::MAX_SOCKET_PATH_BYTES + 1
+        );
+        let ok_resolved = canonicalize_with_missing_tail(&ok_sock).ok_or("missing ok")?;
+        assert_eq!(
+            ok_resolved.as_os_str().len(),
+            sanctuary_wire::MAX_SOCKET_PATH_BYTES
+        );
+
+        assert_eq!(
+            host.validate_hook_target_socket(&over_sock.to_string_lossy(), "")
+                .err()
+                .map(|e| e.code().to_owned()),
+            Some("invalid_wake_hook".to_owned())
+        );
+        assert!(
+            host.validate_hook_target_socket(&ok_sock.to_string_lossy(), "")
+                .is_ok(),
+            "exact 100-byte resolved path must be admitted"
+        );
+        host.close().await;
+        Ok(())
+    }
+
+    // Claim (Gate-2 P2-1): `run_check_with_timeout` drains >128 KiB of stderr
+    // to EOF without triggering SIGPIPE on a verbose successful check.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn run_check_drains_verbose_stderr_without_sigpipe() -> TestResult {
+        let dir = tempfile::Builder::new().prefix("g2err-").tempdir_in("/tmp")?;
+        let (ok, reason) = run_check_with_timeout(
+            "dd if=/dev/zero bs=1024 count=128 2>/dev/null | tr '\\0' 'e' >&2",
+            dir.path(),
+            Duration::from_secs(5),
+        )
+        .await;
+        assert!(ok, "verbose stderr check failed unexpectedly: {reason}");
         Ok(())
     }
 }

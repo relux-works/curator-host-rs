@@ -468,11 +468,11 @@ impl Drop for Target {
 struct OwnedNativePid(i32);
 pub(super) fn scars(binary: &Path) -> Result<()> {
     let fixture = Fixture::new()?;
-    let target_path = fixture.root.path().join("target.sock");
+    let target_path = fixture.home.join("target.sock");
     let target = Target::start(&target_path)?;
     let mut daemon = Daemon::start(&fixture, binary, "scars", &[])?;
     daemon.request(json!({"op":"hook.add","hook":{"id":"retry","events":["goal_step"],"target_socket":target_path,"target_execution":"target","once":true}}))?;
-    daemon.request(json!({"op":"hook.add","hook":{"id":"failed","events":["goal_step"],"target_socket":fixture.root.path().join("missing.sock"),"target_execution":"missing","once":true}}))?;
+    daemon.request(json!({"op":"hook.add","hook":{"id":"failed","events":["goal_step"],"target_socket":fixture.home.join("missing.sock"),"target_execution":"missing","once":true}}))?;
     daemon.request(json!({"op":"reminder.add","reminder":{"id":"repeat","prompt":"event reminder","trigger_event":"goal_step","enabled":true,"once":false}}))?;
     goal(&daemon, 4)?;
     daemon.request(json!({"op":"goal.advance"}))?;

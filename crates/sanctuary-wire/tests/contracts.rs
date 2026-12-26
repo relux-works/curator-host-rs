@@ -1125,3 +1125,105 @@ fn internal_notice_origin_roundtrip_and_omission_parity() -> TestResult {
     assert!(!state_json.contains("internal_gen_seq"), "{state_json}");
     Ok(())
 }
+
+// Claim (DIR-253 F-09, F-11, F-07): strict inbound Request decoding rejects
+// positional JSON arrays across notice, reminder, hook, goal, model_ctrl, and
+// goal.steps[]; ExecutionId rejects leading `-` and `..`; validate_tmux_session_name
+// accepts safe session names and rejects command-injection metacharacters.
+#[test]
+fn dir253_strict_objects_execution_id_and_tmux_name_boundaries() -> TestResult {
+    // F-09: positional JSON arrays MUST be refused fail-closed with object-shape diagnostics.
+    for (raw, expected_diag) in [
+        (
+            r#"{"op":"reminder.add","reminder":["r-arr","hello",60,0,"","","",0,false,true,999]}"#,
+            "expected JSON object",
+        ),
+        (
+            r#"{"op":"enqueue","notice":["n-arr","","hello",false,false,"",0,false]}"#,
+            "expected JSON object",
+        ),
+        (
+            r#"{"op":"hook.add","hook":["h-arr",["goal_step"],"","","","echo hi","",false,0,"","",""]}"#,
+            "expected JSON object",
+        ),
+        (
+            // Exact 8-field positional tuple matching `GoalControl`'s 8 fields so
+            // failure isolates object-shape enforcement rather than tuple arity.
+            r#"{"op":"goal.set","goal":["ref","obj","","",[],0,0,false]}"#,
+            "expected JSON object",
+        ),
+        (
+            r#"{"op":"goal.set","goal":{"objective":"ok","steps":[["s1","obj","","",null]]}}"#,
+            "expected JSON object",
+        ),
+        (
+            r#"{"op":"model.set","model_ctrl":["v","m","r",""]}"#,
+            "expected JSON object",
+        ),
+        (
+            r#"{"op":"goal.set","goal":{"objective":"ok","steps":"not-an-array"}}"#,
+            "expected JSON array",
+        ),
+    ] {
+        let err = serde_json::from_str::<Request>(raw)
+            .err()
+            .ok_or(format!("positional array / non-object unexpectedly accepted: {raw}"))?;
+        assert!(
+            err.to_string().contains(expected_diag),
+            "unexpected diagnostic for {raw}: {err}"
+        );
+    }
+    // Positive controls: proper JSON objects and explicit nulls succeed.
+    for raw in [
+        r#"{"op":"enqueue","notice":{"id":"n1","prompt":"hi"}}"#,
+        r#"{"op":"enqueue","notice":null}"#,
+        r#"{"op":"reminder.add","reminder":{"id":"r1","prompt":"hi","every_seconds":60}}"#,
+        r#"{"op":"goal.set","goal":{"objective":"ok","steps":[{"id":"s1","objective":"step 1"}]}}"#,
+        r#"{"op":"model.set","model_ctrl":{"vendor":"v","model":"m","reasoning":"high"}}"#,
+        r#"{"op":"status","goal":null,"hook":null,"reminder":null,"model_ctrl":null}"#,
+    ] {
+        assert!(
+            serde_json::from_str::<Request>(raw).is_ok(),
+            "valid strict JSON object rejected: {raw}"
+        );
+    }
+
+    // F-11: ExecutionId rejects leading `-` and `..` substrings while keeping valid names.
+    for valid in ["cto", "curator-host-lead", "team.one", "seat_1", "a.b-c_2"] {
+        assert!(ExecutionId::parse(valid).is_ok(), "rejected valid id: {valid}");
+    }
+    for invalid in ["-dash", "--flag", "-", "..", ".", "a..b", "a/b", "a b", ""] {
+        assert_eq!(
+            ExecutionId::parse(invalid).err(),
+            Some("invalid_execution"),
+            "accepted invalid id: {invalid}"
+        );
+    }
+
+    // F-07: tmux session names forbid spaces, `;`, newlines, quotes, `$`, `.`, `:`, leading `-`.
+    for valid in ["pane", "team_one", "sanctuary-seat-1", "A9_b-2"] {
+        assert!(
+            validate_tmux_session_name(valid).is_ok(),
+            "rejected valid tmux name: {valid}"
+        );
+    }
+    for invalid in [
+        "",
+        "-flag",
+        "$0",
+        "bad space",
+        "ok; run-shell id",
+        "ok\nrun-shell id",
+        "ok'quote",
+        "team.one",
+        "sess:0",
+        &"a".repeat(65),
+    ] {
+        assert_eq!(
+            validate_tmux_session_name(invalid).err(),
+            Some("invalid_tmux_session"),
+            "accepted invalid tmux name: {invalid}"
+        );
+    }
+    Ok(())
+}

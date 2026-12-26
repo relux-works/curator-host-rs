@@ -640,7 +640,11 @@ async fn spawn_child(
         });
     })
     .await?;
-    assert_eq!(add.code, "ok");
+    if status(&host.cfg).await?.state.security_stopped {
+        assert_eq!(add.code, "security_stopped");
+    } else {
+        assert_eq!(add.code, "ok");
+    }
     std::fs::write(&go_flag, b"")?;
     Ok(ModalChild { host, go_flag, clear_flag, input_log, hook_log, _home: home })
 }

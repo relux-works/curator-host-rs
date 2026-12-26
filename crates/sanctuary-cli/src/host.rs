@@ -193,6 +193,11 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
     {
         return Err(CliError::args("invalid_startup_attachments"));
     }
+    let tmux_session = f.optional("tmux-session");
+    if let Some(ref ts) = tmux_session {
+        sanctuary_wire::validate_tmux_session_name(ts)
+            .map_err(|_| CliError::args("invalid_tmux_session"))?;
+    }
     Ok(HostConfig {
         execution,
         home_dir: home,
@@ -215,7 +220,7 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         burst_coalesce_idle: transport::DEFAULT_BURST_COALESCE_IDLE,
         burst_coalesce_max: transport::DEFAULT_BURST_COALESCE_MAX,
         cmd: f.optional("cmd"),
-        tmux_session: f.optional("tmux-session"),
+        tmux_session,
         runner_pid: (runner_pid > 0).then_some(runner_pid),
         access_mode,
         tls_listen: f.optional("listen"),
@@ -435,12 +440,22 @@ mod tests {
             config("start", &flags(&wait_only)?, None)?.interactive_delivery,
             WireInteractiveDelivery::WaitOnly
         );
-        let mut invalid = base;
+        let mut invalid = base.clone();
         invalid.push("--interactive-delivery=invalid".to_owned());
         let err = config("start", &flags(&invalid)?, None)
             .err()
             .ok_or_else(|| CliError::runtime("expected invalid interactive-delivery error"))?;
         assert!(err.to_string().contains("unsupported_interactive_delivery"), "{err}");
+
+        // F-07: `--tmux-session` rejects injected tmux commands / whitespace.
+        let mut bad_tmux = base;
+        bad_tmux.push("--adapter=json-fixture".to_owned());
+        bad_tmux.push("--interactive-backend=tmux".to_owned());
+        bad_tmux.push("--tmux-session=pane; run-shell id".to_owned());
+        let tmux_err = config("start", &flags(&bad_tmux)?, None)
+            .err()
+            .ok_or_else(|| CliError::runtime("expected invalid_tmux_session error"))?;
+        assert!(tmux_err.to_string().contains("invalid_tmux_session"), "{tmux_err}");
         Ok(())
     }
 }

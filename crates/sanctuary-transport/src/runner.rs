@@ -236,6 +236,18 @@ impl RunnerServer {
                     .kill_on_drop(true);
                 for entry in plan.env.iter() {
                     if let Some((k, v)) = entry.split_once('=') {
+                        if sanctuary_store::DETACHED_ENV_VARS.contains(&k)
+                            || k.starts_with("LD_")
+                            || k.starts_with("DYLD_")
+                        {
+                            continue;
+                        }
+                        if sanctuary_store::EXECUTION_ENV_VARS.contains(&k) {
+                            if !cfg.execution.is_empty() {
+                                command.env(k, &cfg.execution);
+                            }
+                            continue;
+                        }
                         command.env(k, v);
                     }
                 }
@@ -1090,6 +1102,69 @@ mod tests {
 
         drop(client);
         server.shutdown().await;
+        Ok(())
+    }
+
+    // Claim (DIR-253 F-12): RunnerServer::start scrubs DETACHED_ENV_VARS and
+    // loader variables (`LD_*`/`DYLD_*`) from `plan.env` and aligns spoofed
+    // legacy `EXECUTION_ENV_VARS` to the authoritative `cfg.execution`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn runner_scrubs_detached_loader_and_spoofed_legacy_execution_env() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::Builder::new().prefix("renv-sec-").tempdir_in("/tmp")?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+        let env_out = dir.path().join("child-env.txt");
+        let script = format!(
+            "printf 'CUR=%s\\nHAL=%s\\nCUR_DET=%s\\nHAL_DET=%s\\nLD=%s\\nDYLD=%s\\nKEEP=%s\\n' \"$CURATOR_HOST_EXECUTION\" \"$HALIGWARD_SESSION_EXECUTION\" \"${{CURATOR_HOST_DETACHED:-}}\" \"${{HALIGWARD_SANCTUARY_DETACHED:-}}\" \"${{LD_PRELOAD:-}}\" \"${{DYLD_INSERT_LIBRARIES:-}}\" \"$CUSTOM_KEEP\" > '{}'; /bin/sleep 10",
+            env_out.display()
+        );
+        let server = RunnerServer::start(RunnerConfig {
+            socket: dir.path().join("r.sock"),
+            execution: "auth-seat".to_owned(),
+            plan: Some(RunnerPlan {
+                binary: "/bin/sh".to_owned(),
+                args: vec!["-c".to_owned(), script].into(),
+                cwd: dir.path().display().to_string(),
+                env: vec![
+                    "PATH=/usr/bin:/bin".to_owned(),
+                    "CURATOR_HOST_DETACHED=1".to_owned(),
+                    "HALIGWARD_SANCTUARY_DETACHED=1".to_owned(),
+                    "LD_PRELOAD=/tmp/evil.so".to_owned(),
+                    "DYLD_INSERT_LIBRARIES=/tmp/evil.dylib".to_owned(),
+                    "HALIGWARD_SESSION_EXECUTION=SPOOFED_SEAT".to_owned(),
+                    "CUSTOM_KEEP=ok".to_owned(),
+                ]
+                .into(),
+            }),
+            io_timeout: Duration::from_secs(3),
+            stop_signal: "term".to_owned(),
+        })
+        .await?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let body = loop {
+            if let Ok(text) = std::fs::read_to_string(&env_out)
+                && text.contains("KEEP=")
+            {
+                break text;
+            }
+            if std::time::Instant::now() > deadline {
+                server.shutdown().await;
+                return Err("runner child did not dump env within 5s".into());
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        };
+        server.shutdown().await;
+        let kv: BTreeMap<&str, &str> = body
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .collect();
+        assert_eq!(kv.get("CUR").copied(), Some("auth-seat"), "wrong canonical exec: {body}");
+        assert_eq!(kv.get("HAL").copied(), Some("auth-seat"), "spoofed legacy exec not aligned: {body}");
+        assert_eq!(kv.get("CUR_DET").copied(), Some(""), "CURATOR_HOST_DETACHED leaked: {body}");
+        assert_eq!(kv.get("HAL_DET").copied(), Some(""), "HALIGWARD_SANCTUARY_DETACHED leaked: {body}");
+        assert_eq!(kv.get("LD").copied(), Some(""), "LD_PRELOAD leaked: {body}");
+        assert_eq!(kv.get("DYLD").copied(), Some(""), "DYLD_INSERT_LIBRARIES leaked: {body}");
+        assert_eq!(kv.get("KEEP").copied(), Some("ok"), "legitimate env dropped: {body}");
         Ok(())
     }
 }
