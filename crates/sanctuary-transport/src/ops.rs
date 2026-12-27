@@ -2048,6 +2048,8 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
         b.push_str("- Tier 2: disabled (`interactive_delivery=wait_only`; prompts stay queued until `curator-host wait` / `drain` claims and ACKs them).\n");
     } else if s.interactive_backend == Some(sanctuary_wire::WireInteractiveBackend::Tmux) {
         b.push_str("- Tier 2: automatic paste is held on unmediated `tmux` sessions (`tmux_unmediated_ownership`); use Tier 1 `curator-host wait` / `drain` for acknowledged delivery.\n");
+    } else if s.interactive_backend == Some(sanctuary_wire::WireInteractiveBackend::Acp) {
+        b.push_str("- Tier 2 (ACP): queued notices dispatch directly over structured ACP JSON-RPC 2.0 (zero wait polling, zero PTY paste; split-input attach isolates human drafts).\n");
     } else {
         b.push_str("- Tier 2: in `interactive` mode, reminders, WakeHooks and nudges wait in `PendingInteractive` until the input box is empty.\n");
     }

@@ -13,8 +13,9 @@ use crate::{
     util::coded,
 };
 use sanctuary_wire::{
-    AttachFrame, ControlOp, GoBytes, GoSlice, MAX_CONCURRENT_RPC, MAX_FRAME_BYTES, Request,
-    Response, State, WaitAck, WireAccessMode,
+    AcpAttachEvent, AcpPromptSubmit, AttachFrame, ControlOp, GoBytes, GoSlice, MAX_CONCURRENT_RPC,
+    MAX_FRAME_BYTES, Request, Response, State, WaitAck, WireAccessMode, encode_acp_attach_frame,
+    validate_acp_req_id,
 };
 use std::{
     collections::VecDeque,
@@ -357,6 +358,7 @@ pub(crate) async fn execute(
                     Err(coded("stop_unknown"))
                 }
             }
+            Err(err) if err.code() == "acp_cleanup_failed" => Err(err),
             Err(_) => Err(coded("stop_unknown")),
         },
         ControlOp::GoalSet => host.op_goal_set(req),
@@ -930,6 +932,10 @@ async fn serve_attach<W: AsyncWrite + Unpin + Send + 'static>(
         send(&mut w, &response(error_code(&err), host.snapshot()), timeout).await;
         return;
     }
+    if host.is_acp_backend() {
+        serve_attach_acp(host, reader, w, req).await;
+        return;
+    }
     let Some(Interactive::Native(session)) = host.interactive() else {
         send(&mut w, &response("attach_unsupported", state), timeout).await;
         return;
@@ -1166,6 +1172,226 @@ async fn serve_attach<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
+/// Structured ACP `attach` (`HS-ACP-008`): single-seat `attach_in_use`,
+/// lock-symmetric transcript snapshot + subscribe + private `ReplayEnd`,
+/// validated `prompt` (`req_id` + `PromptAck`) and `cancel` frames.
+async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
+    host: Arc<Host>,
+    reader: BufReader<ReadHalf<BoxIo>>,
+    mut w: W,
+    req: Request,
+) {
+    let timeout = io_timeout(&host);
+    let write_timeout = attach_write_timeout(&host);
+    let execution = host.snapshot().execution;
+    let busy = {
+        let mut inner = host.lock();
+        let busy = inner.attach_active;
+        inner.attach_active = true;
+        busy
+    };
+    if busy {
+        send(&mut w, &response("attach_in_use", host.snapshot()), timeout).await;
+        return;
+    }
+    let guard = AttachGuard { host: host.clone() };
+    let transcript = host.acp_transcript();
+    let (replay, replay_end_seq, mut rx) = transcript.snapshot_and_subscribe();
+    let replay_end_event = host.current_acp_replay_end_event(replay_end_seq);
+    let initial_status = host.current_acp_status_event(None);
+    if let Err(reason) = send_attach(&mut w, &response("ok", host.snapshot()), write_timeout).await
+    {
+        drop(guard);
+        host.append_host_log(&format!(
+            "attach event=disconnected backend=acp execution={execution} reason={reason}"
+        ));
+        return;
+    }
+    host.append_host_log(&format!(
+        "attach event=attached backend=acp execution={execution} rows={} cols={} replay_events={}",
+        req.attach_rows,
+        req.attach_cols,
+        replay.len()
+    ));
+    let (out_tx, mut out_rx) = mpsc::channel::<AttachFrame>(ATTACH_QUEUE_FRAMES);
+    let mut writer_task = tokio::spawn(async move {
+        for ev in replay {
+            let Ok(af) = encode_acp_attach_frame(&ev) else {
+                return Err("encode_err");
+            };
+            send_attach(&mut w, &af, write_timeout).await?;
+        }
+        let Ok(end_frame) = encode_acp_attach_frame(&replay_end_event) else {
+            return Err("encode_err");
+        };
+        send_attach(&mut w, &end_frame, write_timeout).await?;
+        let Ok(status_frame) = encode_acp_attach_frame(&initial_status) else {
+            return Err("encode_err");
+        };
+        send_attach(&mut w, &status_frame, write_timeout).await?;
+        while let Some(af) = out_rx.recv().await {
+            send_attach(&mut w, &af, write_timeout).await?;
+        }
+        Ok::<(), &'static str>(())
+    });
+    let mut pending_out: VecDeque<AttachFrame> = VecDeque::with_capacity(ATTACH_QUEUE_FRAMES);
+    let (mut frames, reader_task) = spawn_attach_frame_reader(reader);
+    let mut shutdown = host.shutdown_rx();
+
+    let disconnect_reason = loop {
+        tokio::select! {
+            done = &mut writer_task => {
+                break done.ok().and_then(Result::err).unwrap_or("eof");
+            }
+            permit = out_tx.reserve(), if !pending_out.is_empty() && !out_tx.is_closed() => {
+                if let Ok(permit) = permit
+                    && let Some(next) = pending_out.pop_front()
+                {
+                    permit.send(next);
+                }
+            }
+            ev = rx.recv(), if pending_out.len() < ATTACH_QUEUE_FRAMES => match ev {
+                Ok(event) => {
+                    let Ok(af) = encode_acp_attach_frame(&event) else {
+                        host.append_host_log(&format!(
+                            "attach event=encode_err backend=acp execution={execution}"
+                        ));
+                        break "encode_err";
+                    };
+                    pending_out.push_back(af);
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    host.append_host_log(&format!(
+                        "attach event=lagged backend=acp execution={execution} skipped={skipped}"
+                    ));
+                    let notice = AcpAttachEvent::SystemNotice {
+                        seq: transcript.next_private_seq(),
+                        level: "warn".to_owned(),
+                        text: format!("attach transcript lagged; skipped {skipped} events"),
+                    };
+                    if let Ok(af) = encode_acp_attach_frame(&notice) {
+                        pending_out.push_back(af);
+                    }
+                }
+                Err(RecvError::Closed) => break "transcript_closed",
+            },
+            // Apply symmetric backpressure to inbound client frames whenever
+            // `pending_out` is full so private ACKs cannot grow the buffer
+            // unboundedly on a slow attach reader (`HS-ACP-008`).
+            incoming = frames.recv(), if pending_out.len() < ATTACH_QUEUE_FRAMES => {
+                let raw = match incoming {
+                    None => break "eof",
+                    Some(Err(reason)) => break reason,
+                    Some(Ok(raw)) => raw,
+                };
+                let Ok(f) = ipc::decode::<AttachFrame>(&raw) else {
+                    break "decode_err";
+                };
+                match f.kind.as_str() {
+                    "prompt" => {
+                        let Ok(submit) = serde_json::from_slice::<AcpPromptSubmit>(&f.data) else {
+                            break "decode_err";
+                        };
+                        if validate_acp_req_id(&submit.req_id).is_err() {
+                            break "decode_err";
+                        }
+                        let ack_seq = transcript.next_private_seq();
+                        match host.enqueue_acp_human_prompt(&submit.text) {
+                            Ok((item_id, item_rev)) => {
+                                let ack = AcpAttachEvent::prompt_ack(
+                                    ack_seq,
+                                    submit.req_id,
+                                    true,
+                                    "ok",
+                                    &format!("queued {item_id} rev={item_rev}"),
+                                );
+                                if let Ok(af) = encode_acp_attach_frame(&ack) {
+                                    pending_out.push_back(af);
+                                }
+                            }
+                            Err(err) => {
+                                let code = error_code(&err);
+                                let raw_code = err.code().to_owned();
+                                let detail = err.to_string();
+                                let ack = AcpAttachEvent::prompt_ack(
+                                    ack_seq,
+                                    submit.req_id,
+                                    false,
+                                    &code,
+                                    &detail,
+                                );
+                                if let Ok(af) = encode_acp_attach_frame(&ack) {
+                                    pending_out.push_back(af);
+                                }
+                                let hard_disconnect = match raw_code.as_str() {
+                                    "security_stopped" => Some("security_stopped"),
+                                    "session_stopped" => Some("shutdown"),
+                                    "session_frozen" => Some("session_frozen"),
+                                    "access_locked" => Some("access_locked"),
+                                    "host_unavailable" | "host_storage_unavailable" => {
+                                        Some("shutdown")
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(reason) = hard_disconnect {
+                                    break reason;
+                                }
+                            }
+                        }
+                    }
+                    "cancel" => {
+                        if let Err(err) = host.cancel_active_acp_turn_from_attach() {
+                            break match err.code() {
+                                "security_stopped" => "security_stopped",
+                                "session_stopped" => "shutdown",
+                                "session_frozen" => "session_frozen",
+                                "access_locked" => "access_locked",
+                                _ => "attach_refused",
+                            };
+                        }
+                    }
+                    "resize" => {}
+                    "detach" => break "detach",
+                    _ => break "decode_err",
+                }
+            }
+            () = crate::util::until_true(&mut shutdown) => break "shutdown",
+        }
+    };
+    reader_task.abort();
+    drop(guard);
+    host.append_host_log(&format!(
+        "attach event=disconnected backend=acp execution={execution} reason={disconnect_reason}"
+    ));
+
+    let deadline = Instant::now() + ATTACH_CLOSE_TIMEOUT;
+    let finish = async {
+        for next in pending_out {
+            out_tx.send(next).await.ok()?;
+        }
+        let kind = match disconnect_reason {
+            "detach" => "detach",
+            "shutdown"
+            | "security_stopped"
+            | "session_frozen"
+            | "access_locked"
+            | "attach_refused" => "exit",
+            _ => return None,
+        };
+        out_tx.send(frame(kind, Vec::new())).await.ok()
+    };
+    let _ = tokio::time::timeout_at(deadline, finish).await;
+    drop(out_tx);
+    if !writer_task.is_finished()
+        && tokio::time::timeout_at(deadline, &mut writer_task)
+            .await
+            .is_err()
+    {
+        writer_task.abort();
+        let _ = writer_task.await;
+    }
+}
+
 async fn accept_loop(
     host: Arc<Host>,
     listener: UnixListener,
@@ -1248,7 +1474,7 @@ async fn dispatcher(host: Arc<Host>) {
             () = tokio::time::sleep(sleep_dur) => {}
             () = crate::util::until_true(&mut shutdown) => break,
         }
-        if host.interactive().is_some() {
+        if host.is_interactive_mode() {
             let _ = host.flush_interactive().await;
         } else {
             for _ in 0..64 {
@@ -1399,62 +1625,123 @@ async fn watch_osc7501(host: Arc<Host>) {
 
 async fn watch_workload(host: Arc<Host>) {
     let mut shutdown = host.shutdown_rx();
-    let runner = host.runner_exited();
-    let native = match host.interactive() {
-        Some(Interactive::Native(s)) => {
-            let gen_rx = host.interactive_gen();
-            let expected_gen = *gen_rx.borrow();
-            Some((s, expected_gen))
+    let mut gen_rx = host.interactive_gen();
+    loop {
+        if *shutdown.borrow() {
+            break;
         }
-        _ => None,
-    };
-    let wait_runner = async {
-        match runner {
-            Some(mut rx) => {
-                let _ = rx.wait_for(|e| *e).await;
+        let expected_gen = *gen_rx.borrow_and_update();
+        let expected_runner_gen = host.runner_gen();
+        let interactive = host.interactive();
+        let interactive_mode = host.is_interactive_mode();
+        let native = match &interactive {
+            Some(Interactive::Native(s)) => Some(s.clone()),
+            _ => None,
+        };
+        let native_exited = native.as_ref().map(|s| s.exited());
+        let acp_exit_info = match &interactive {
+            Some(Interactive::Acp(s)) => Some((s.exited(), s.generation())),
+            _ => None,
+        };
+        let (acp_exited, acp_gen_opt) = match acp_exit_info {
+            Some((rx, g)) => (Some(rx), Some(g)),
+            None => (None, None),
+        };
+        // Subscribe ONLY to the active workload's exit notification so an exited
+        // headless runner receiver retained during interactive mode never causes
+        // repeated wakeups (`HS-ACP-006`).
+        let runner = if !interactive_mode && interactive.is_none() {
+            host.runner_exited()
+        } else {
+            None
+        };
+        let wait_runner = async {
+            match runner {
+                Some(mut rx) => {
+                    let _ = rx.wait_for(|e| *e).await;
+                }
+                None => std::future::pending::<()>().await,
             }
-            None => std::future::pending::<()>().await,
-        }
-    };
-    let wait_native = async {
-        match &native {
-            Some((s, _)) => {
-                let mut exited = s.exited();
-                let _ = exited.wait_for(|e| *e).await;
+        };
+        let wait_native = async {
+            match native_exited {
+                Some(mut exited) => {
+                    let _ = exited.wait_for(|e| *e).await;
+                }
+                None => std::future::pending::<()>().await,
             }
-            None => std::future::pending::<()>().await,
-        }
-    };
-    tokio::select! {
-        () = wait_runner => {
-            let _ = host.poll_runner_output(true).await;
-            host.trigger_shutdown();
-        }
-        () = wait_native => {
-            if let Some((session, expected_gen)) = native {
-                let mut reader_done = session.reader_done();
-                let _ = tokio::time::timeout(
-                    Duration::from_millis(250),
-                    crate::util::until_true(&mut reader_done),
-                )
-                .await;
-                drain_osc_reports(&host, &session, expected_gen);
+        };
+        let wait_acp = async {
+            match acp_exited {
+                Some(mut exited) => {
+                    let _ = exited.wait_for(|e| *e).await;
+                }
+                None => std::future::pending::<()>().await,
             }
-            host.clear_transient_program_status();
-            host.trigger_shutdown();
+        };
+        tokio::select! {
+            () = wait_runner => {
+                if !host.confirm_headless_runner_exit(expected_gen, expected_runner_gen).await {
+                    continue;
+                }
+                let _ = host.poll_runner_output(true).await;
+                if host
+                    .retire_headless_runner_exit_if_current(expected_gen, expected_runner_gen)
+                    .await
+                {
+                    break;
+                }
+            }
+            () = wait_native => {
+                if !host.confirm_native_workload_exit(expected_gen).await {
+                    continue;
+                }
+                if let Some(session) = native {
+                    let mut reader_done = session.reader_done();
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        crate::util::until_true(&mut reader_done),
+                    )
+                    .await;
+                    drain_osc_reports(&host, &session, expected_gen);
+                }
+                if host
+                    .retire_native_workload_exit_if_current(expected_gen)
+                    .await
+                {
+                    break;
+                }
+            }
+            () = wait_acp => {
+                if let Some(expected_acp_gen) = acp_gen_opt
+                    && !host.handle_acp_child_exit(expected_acp_gen).await
+                {
+                    break;
+                }
+            }
+            res = gen_rx.changed() => {
+                if res.is_err() {
+                    break;
+                }
+            }
+            () = crate::util::until_true(&mut shutdown) => break,
         }
-        () = crate::util::until_true(&mut shutdown) => {}
     }
 }
 
-async fn watch_signals(host: Arc<Host>) {
+fn register_shutdown_signals()
+-> Result<(tokio::signal::unix::Signal, tokio::signal::unix::Signal), TransportError> {
     use tokio::signal::unix::{SignalKind, signal};
-    let (Ok(mut term), Ok(mut int)) = (
-        signal(SignalKind::terminate()),
-        signal(SignalKind::interrupt()),
-    ) else {
-        return;
-    };
+    let term = signal(SignalKind::terminate())?;
+    let int = signal(SignalKind::interrupt())?;
+    Ok((term, int))
+}
+
+async fn watch_signals(
+    host: Arc<Host>,
+    mut term: tokio::signal::unix::Signal,
+    mut int: tokio::signal::unix::Signal,
+) {
     let mut shutdown = host.shutdown_rx();
     tokio::select! {
         _ = term.recv() => host.trigger_shutdown(),
@@ -1505,6 +1792,56 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
         sanctuary_store::acquire_cross_root_admission_lock(&cfg.home_dir, &cfg.execution)?;
     crate::detach::check_alternate_home_conflict(&cfg.home_dir, &cfg.execution, &cfg.host_socket)
         .await?;
+    // Option B (`HS-ACP-010`): ACP seats MUST store state at `<home>/sessions/<exec>`
+    // (no relocated `--state` override) so ONE exclusive `host.lock` owns
+    // execution-scoped custody across same-root and cross-root admission (even
+    // on frozen startup), without touching non-ACP relocated `--state` seats.
+    if cfg.mode == sanctuary_wire::WireMode::Interactive
+        && cfg.interactive_backend == sanctuary_wire::WireInteractiveBackend::Acp
+    {
+        if cfg.home_dir.as_os_str().is_empty() {
+            return Err(sanctuary_store::StoreError::InvalidStateDirectory.into());
+        }
+        let trim_slashes = |p: &std::path::Path| -> std::path::PathBuf {
+            use std::os::unix::ffi::OsStrExt;
+            let bytes = p.as_os_str().as_bytes();
+            let mut end = bytes.len();
+            while end > 1 && bytes[end - 1] == b'/' {
+                end -= 1;
+            }
+            std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes[..end]))
+        };
+        let default_state = sanctuary_store::resolve_session_paths(
+            Some(&cfg.home_dir),
+            &cfg.execution,
+            None,
+            None,
+            None,
+        )?
+        .state_dir;
+        let resolved_state = if cfg.home_dir.is_absolute() {
+            sanctuary_store::resolve_home_dir(&cfg.home_dir, false)?
+                .map(|h| {
+                    sanctuary_store::resolve_session_paths(
+                        Some(&h),
+                        &cfg.execution,
+                        None,
+                        None,
+                        None,
+                    )
+                    .map(|p| trim_slashes(&p.state_dir))
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let actual_state = trim_slashes(&cfg.state_dir);
+        if actual_state != trim_slashes(&default_state)
+            && resolved_state.as_deref() != Some(actual_state.as_path())
+        {
+            return Err(sanctuary_store::StoreError::InvalidStateDirectory.into());
+        }
+    }
     if let Some(parent) = cfg.state_dir.parent() {
         crate::detach::create_private_dir_tree(parent)?;
     }
@@ -1524,8 +1861,27 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
             return Err(e);
         }
     };
+    // Register SIGTERM/SIGINT signal streams SYNCHRONOUSLY BEFORE `host.start()`
+    // so signal handling is active before any candidate ACP child can spawn, and
+    // propagate registration failures fail-closed (`HS-ACP-002`, `HS-ACP-010`).
+    let (term_sig, int_sig) = match register_shutdown_signals() {
+        Ok(pair) => pair,
+        Err(e) => {
+            host.trigger_shutdown();
+            host.close().await;
+            drop(host);
+            return Err(e);
+        }
+    };
+    let signal_task = tokio::spawn(watch_signals(host.clone(), term_sig, int_sig));
+    let mut start_shutdown = host.shutdown_rx();
     let started = async {
-        let resolved = crate::ingress::resolve_seat_attachments(&host.cfg, &host).await?;
+        let resolved = tokio::select! {
+            () = crate::util::until_true(&mut start_shutdown) => {
+                return Err(coded("host_unavailable"));
+            }
+            res = crate::ingress::resolve_seat_attachments(&host.cfg, &host) => res?,
+        };
         let ingress_entries = if let Some(resolved) = resolved {
             if let Some(summary) = resolved.startup_attachments {
                 host.apply_resolved_startup_attachments(summary);
@@ -1535,6 +1891,9 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
             Vec::new()
         };
         host.start().await?;
+        if *start_shutdown.borrow() {
+            return Err(coded("host_unavailable"));
+        }
         if !ingress_entries.is_empty() {
             host.set_ingress_manager(crate::ingress::IngressManager::spawn(
                 host.clone(),
@@ -1542,14 +1901,24 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
             ))
             .await;
         }
-        setup_tls(&host).await
+        tokio::select! {
+            () = crate::util::until_true(&mut start_shutdown) => Err(coded("host_unavailable")),
+            res = setup_tls(&host) => res,
+        }
     }
     .await;
     let tls = match started {
         Ok(tls) => tls,
         Err(e) => {
+            host.trigger_shutdown();
+            signal_task.abort();
+            let _ = signal_task.await;
             host.close().await;
+            let unresolved = host.has_unresolved_custody();
             drop(host);
+            if unresolved {
+                return Err(coded("acp_cleanup_failed"));
+            }
             return Err(e);
         }
     };
@@ -1557,20 +1926,50 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
         && let Ok(addr) = l.local_addr() {
             let _ = std::fs::write(tls_local_addr_file(&host.cfg), addr.to_string());
         }
+    let mut dispatcher_task = tokio::spawn(dispatcher(host.clone()));
+    let mut workload_task = tokio::spawn(watch_workload(host.clone()));
     let tasks = [
-        tokio::spawn(dispatcher(host.clone())),
         tokio::spawn(ticker(host.clone())),
         tokio::spawn(starvation_watchdog(host.clone())),
         tokio::spawn(watch_osc7501(host.clone())),
-        tokio::spawn(watch_workload(host.clone())),
-        tokio::spawn(watch_signals(host.clone())),
+        signal_task,
     ];
     accept_loop(host.clone(), listener, acl, tls).await;
     host.trigger_shutdown();
     for task in &tasks {
         task.abort();
     }
+    // Stop any published ACP actor BEFORE awaiting `dispatcher` and `watch_workload`
+    // so an active `flush_acp` receives `Indeterminate` and commits durable
+    // `fence = Unknown` + `input_state = Unknown` AND any in-flight restart or
+    // detached `op_unfreeze_at` candidate owner finishes its cleanup epilogue
+    // BEFORE releasing `SessionStore` (`HS-ACP-005`, `HS-ACP-010`). Never abort
+    // ACP cleanup/settlement owners.
+    let _ = host.stop_published_acp().await;
+    if host.is_acp_backend() {
+        let _ = dispatcher_task.await;
+        let _ = workload_task.await;
+        host.drain_acp_lifecycle().await;
+    } else {
+        if tokio::time::timeout(Duration::from_secs(5), &mut dispatcher_task)
+            .await
+            .is_err()
+        {
+            dispatcher_task.abort();
+            let _ = dispatcher_task.await;
+        }
+        if tokio::time::timeout(Duration::from_secs(5), &mut workload_task)
+            .await
+            .is_err()
+        {
+            workload_task.abort();
+            let _ = workload_task.await;
+        }
+    }
     host.close().await;
+    if host.has_unresolved_custody() {
+        return Err(coded("acp_cleanup_failed"));
+    }
     Ok(())
 }
 
@@ -1655,6 +2054,306 @@ mod tests {
         };
         let bounded = bound_observe_response(small.clone(), true, 0);
         assert_eq!(bounded, small);
+        Ok(())
+    }
+
+    // Claim (CONF-009 P1-8 / HS-ACP-008): independent live-attach `prompt` and
+    // `cancel` streams over real UDS frames with a genuinely executing turn
+    // refuse ALL 4 mid-attach guards (`session_frozen` incl. whitespace-only,
+    // `access_locked`, `security_stopped`, `session_stopped`), disconnect cleanly,
+    // leave the queue unchanged, and never cancel the active turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn live_acp_attach_refuses_prompt_and_cancel_across_all_guards_with_active_turn()
+    -> TestResult {
+        use crate::{
+            HostConfig,
+            host::{Host, Interactive},
+            structured::{MockStructuredBackend, StructuredEventSink},
+        };
+        use sanctuary_store::SessionStore;
+        use sanctuary_wire::{
+            AcpAttachEvent, AcpPromptSubmit, AttachFrame, Request, Selection, WireAccessMode,
+            WireFence, WireInputState, WireInteractiveBackend, WireMode, encode_acp_prompt_frame,
+        };
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use tokio::io::BufReader;
+        use tokio::sync::Semaphore;
+
+        let dir = tempfile::Builder::new().prefix("srv-acp-guard-").tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(dir.path(), "srv-acp-guard")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Acp;
+        cfg.cmd = Some("true".to_owned());
+        cfg.selection = Selection {
+            vendor: "fixture".to_owned(),
+            model: "fixture-model".to_owned(),
+            reasoning: "medium".to_owned(),
+        };
+        crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg, store, None)?;
+        host.commit(|_, s| {
+            s.fence = Some(WireFence::Open);
+            s.input_state = Some(WireInputState::Idle);
+            Ok(())
+        })?;
+        let sink: Arc<dyn StructuredEventSink> = host.acp_transcript();
+        let mock = MockStructuredBackend::new(1, "live-guard-sid", 3, Duration::from_secs(10), Some(sink));
+        host.lock().interactive = Some(Interactive::Acp(mock.clone()));
+        let (turn_id, _) = host.enqueue_acp_human_prompt("active-long-turn")?;
+
+        // Drive the REAL production `flush_acp` so claim + `acp_inflight` + turn gate are live!
+        let flush_host = Arc::clone(&host);
+        let flush_mock = mock.clone();
+        let flush_task = tokio::spawn(async move { flush_host.flush_acp(flush_mock).await });
+        let dl = Instant::now() + Duration::from_secs(3);
+        while host.snapshot().acp_inflight.is_none() && Instant::now() < dl {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            host.snapshot().acp_inflight.as_ref().map(|t| t.item_id.as_str()),
+            Some(turn_id.as_str())
+        );
+
+        let open_attach = async |h: Arc<Host>| -> Result<
+            (BufReader<tokio::net::UnixStream>, tokio::task::JoinHandle<()>),
+            Box<dyn std::error::Error>,
+        > {
+            let (client_io, server_io) = tokio::net::UnixStream::pair()?;
+            let permit = Arc::new(Semaphore::new(1)).acquire_owned().await?;
+            let task = tokio::spawn(super::handle(
+                h,
+                ipc::peer_allowed(server_io, ipc::ListenAcl::Private)?,
+                permit,
+                Arc::new(super::StreamTracker::default()),
+            ));
+            let mut wire = BufReader::new(client_io);
+            ipc::write_frame(
+                wire.get_mut(),
+                &Request {
+                    op: "attach".into(),
+                    execution: "srv-acp-guard".into(),
+                    attach_rows: 24,
+                    attach_cols: 80,
+                    ..Request::default()
+                },
+            )
+            .await?;
+            let resp_bytes = ipc::read_frame(&mut wire)
+                .await?
+                .ok_or("missing attach handshake response")?;
+            let resp: Response = serde_json::from_slice(&resp_bytes)?;
+            assert_eq!(resp.code, "ok");
+            Ok((wire, task))
+        };
+
+        type GuardMutator = fn(&mut State);
+        let guards: [(&str, &str, GuardMutator); 5] = [
+            ("session_frozen", "   \t  ", |s| {
+                s.frozen = true;
+                s.pre_freeze_fence = Some(WireFence::Open);
+            }),
+            ("session_frozen", "blocked-text", |s| {
+                s.frozen = true;
+                s.pre_freeze_fence = Some(WireFence::Open);
+            }),
+            ("access_locked", "locked-text", |s| {
+                s.access_mode = Some(WireAccessMode::Locked);
+            }),
+            ("security_stopped", "sec-text", |s| {
+                s.security_stopped = true;
+                s.input_state = Some(WireInputState::SecurityStop);
+            }),
+            ("session_stopped", "stopped-text", |s| {
+                s.stop_requested = true;
+            }),
+        ];
+
+        let orig_queue = host.snapshot().pending_interactive.as_slice().to_vec();
+        assert_eq!(orig_queue.len(), 1);
+        assert_eq!(mock.cancel_count(), 0);
+
+        for (idx, (expected_code, text, mutate)) in guards.iter().enumerate() {
+            // Stream A: attach while open with active turn running, activate guard,
+            // send real `prompt` frame -> MUST get refusal `PromptAck`, disconnect,
+            // leave queue identity unchanged, and keep active turn running!
+            let (mut stream_a, task_a) = open_attach(Arc::clone(&host)).await?;
+            let saved = host.lock().state.clone();
+            mutate(&mut host.lock().state);
+
+            let req_id = format!("live-req-{idx}");
+            let prompt_frame = encode_acp_prompt_frame(&AcpPromptSubmit {
+                req_id: req_id.clone(),
+                text: (*text).to_owned(),
+            })?;
+            ipc::write_frame(stream_a.get_mut(), &prompt_frame).await?;
+            let mut saw_refusal = false;
+            let mut a_closed = false;
+            let d = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < d && (!saw_refusal || !a_closed) {
+                match tokio::time::timeout(Duration::from_millis(300), ipc::read_frame(&mut stream_a))
+                    .await
+                {
+                    Ok(Ok(Some(raw))) => {
+                        let f: AttachFrame = serde_json::from_slice(&raw)?;
+                        if f.kind == "acp_event"
+                            && let Ok(AcpAttachEvent::PromptAck {
+                                req_id: rid,
+                                accepted,
+                                code,
+                                ..
+                            }) = serde_json::from_slice::<AcpAttachEvent>(&f.data)
+                            && rid == req_id
+                        {
+                            assert!(!accepted);
+                            assert_eq!(code, *expected_code);
+                            saw_refusal = true;
+                        } else if f.kind == "detach" || f.kind == "exit" {
+                            a_closed = true;
+                        }
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) => a_closed = true,
+                    Err(_) => {}
+                }
+            }
+            assert!(saw_refusal, "Stream A must receive {expected_code} PromptAck");
+            assert!(a_closed, "Stream A must disconnect on {expected_code}");
+            let _ = tokio::time::timeout(Duration::from_secs(2), task_a).await;
+            assert_eq!(
+                host.snapshot().pending_interactive.as_slice(),
+                orig_queue.as_slice(),
+                "Stream A {expected_code} must leave queue identity unchanged"
+            );
+            assert_eq!(mock.cancel_count(), 0, "{expected_code} prompt must not invoke backend cancel");
+            assert!(!flush_task.is_finished(), "{expected_code} prompt must not cancel active turn");
+
+            // Restore open so independent Stream B can attach (exclusive single-client attach),
+            // then activate guard and send real `cancel` frame -> MUST disconnect WITHOUT cancelling!
+            host.lock().state = saved.clone();
+            let (mut stream_b, task_b) = open_attach(Arc::clone(&host)).await?;
+            mutate(&mut host.lock().state);
+            ipc::write_frame(
+                stream_b.get_mut(),
+                &AttachFrame {
+                    kind: "cancel".to_owned(),
+                    ..AttachFrame::default()
+                },
+            )
+            .await?;
+            let mut b_closed = false;
+            let d = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < d && !b_closed {
+                match tokio::time::timeout(Duration::from_millis(300), ipc::read_frame(&mut stream_b))
+                    .await
+                {
+                    Ok(Ok(Some(raw))) => {
+                        let f: AttachFrame = serde_json::from_slice(&raw)?;
+                        if f.kind == "detach" || f.kind == "exit" {
+                            b_closed = true;
+                        }
+                    }
+                    Ok(Ok(None)) | Ok(Err(_)) => b_closed = true,
+                    Err(_) => {}
+                }
+            }
+            assert!(b_closed, "Stream B must disconnect on {expected_code} cancel");
+            let _ = tokio::time::timeout(Duration::from_secs(2), task_b).await;
+            assert_eq!(
+                host.snapshot().pending_interactive.as_slice(),
+                orig_queue.as_slice(),
+                "Stream B {expected_code} must leave queue identity unchanged before state restore"
+            );
+            assert_eq!(mock.cancel_count(), 0, "{expected_code} cancel must NOT invoke backend cancel");
+            assert!(!flush_task.is_finished(), "{expected_code} cancel must NOT cancel active turn");
+
+            host.lock().state = saved;
+        }
+
+        // Control: once open again, a live `cancel` frame cancels the active turn cleanly!
+        let (mut stream_c, task_c) = open_attach(Arc::clone(&host)).await?;
+        ipc::write_frame(
+            stream_c.get_mut(),
+            &AttachFrame {
+                kind: "cancel".to_owned(),
+                ..AttachFrame::default()
+            },
+        )
+        .await?;
+        assert!(tokio::time::timeout(Duration::from_secs(4), flush_task).await???);
+        assert_eq!(mock.cancel_count(), 1, "control cancel must invoke backend cancel exactly once");
+        assert!(host.snapshot().pending_interactive.is_empty());
+        assert!(host.snapshot().acp_inflight.is_none());
+        ipc::write_frame(
+            stream_c.get_mut(),
+            &AttachFrame {
+                kind: "detach".to_owned(),
+                ..AttachFrame::default()
+            },
+        )
+        .await?;
+        let _ = tokio::time::timeout(Duration::from_secs(2), task_c).await;
+        host.close().await;
+        Ok(())
+    }
+
+    // Claim (Option B / HS-ACP-010): `server::run` rejects relocated `--state`
+    // on `interactive_backend = acp` fail-closed before creating directories,
+    // while a native seat with relocated `--state` + `0770` group-shared socket
+    // dir shuts down cleanly with ZERO false `custody.unresolved`!
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_rejects_relocated_state_and_native_shared_socket_shutdown_is_clean() -> TestResult {
+        use crate::{HostConfig, host::Host};
+        use sanctuary_store::SessionStore;
+        use sanctuary_wire::{Selection, WireInteractiveBackend, WireMode};
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::Builder::new().prefix("srv-optb-").tempdir_in("/tmp")?;
+
+        // 1. Direct `server::run` refuses relocated `--state` on `acp` fail-closed!
+        let mut acp_cfg = HostConfig::for_session(dir.path(), "acp-reloc")?;
+        acp_cfg.mode = WireMode::Interactive;
+        acp_cfg.interactive_backend = WireInteractiveBackend::Acp;
+        acp_cfg.cmd = Some("true".to_owned());
+        acp_cfg.state_dir = dir.path().join("relocated-acp-state");
+        acp_cfg.selection = Selection {
+            vendor: "fixture".to_owned(),
+            model: "fixture-model".to_owned(),
+            reasoning: "medium".to_owned(),
+        };
+        let err = super::run(acp_cfg.clone())
+            .await
+            .err()
+            .ok_or("server::run must refuse relocated --state for ACP")?;
+        assert_eq!(err.code(), "invalid_state_directory");
+        assert!(
+            !acp_cfg.state_dir.exists(),
+            "refused ACP relocated --state must not create state_dir"
+        );
+
+        // 2. Native seat with relocated `--state` + `0770` default session dir
+        //    (shared-socket layout) shuts down cleanly without arming/failing custody!
+        let mut nat_cfg = HostConfig::for_session(dir.path(), "nat-shared")?;
+        nat_cfg.mode = WireMode::Interactive;
+        nat_cfg.interactive_backend = WireInteractiveBackend::Native;
+        nat_cfg.state_dir = dir.path().join("private-native-state");
+        nat_cfg.selection = Selection {
+            vendor: "fixture".to_owned(),
+            model: "fixture-model".to_owned(),
+            reasoning: "medium".to_owned(),
+        };
+        let shared_sock_dir = dir.path().join("sessions/nat-shared");
+        std::fs::create_dir_all(&shared_sock_dir)?;
+        std::fs::set_permissions(&shared_sock_dir, std::fs::Permissions::from_mode(0o770))?;
+        let store = SessionStore::open(&nat_cfg.state_dir)?;
+        let nat_host = Host::new(nat_cfg.clone(), store, None)?;
+        nat_host.close().await;
+        assert!(
+            !nat_host.has_unresolved_custody(),
+            "native shutdown must never record false unresolved ACP custody"
+        );
+        assert!(!sanctuary_store::has_unresolved_custody(&nat_cfg.state_dir)?);
+        let _reopened = SessionStore::open(&nat_cfg.state_dir)?;
         Ok(())
     }
 }

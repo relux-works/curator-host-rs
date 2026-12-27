@@ -5,7 +5,11 @@ use crate::{
     ipc::{self, SocketProbe},
     util,
 };
-use nix::fcntl::{FcntlArg, FdFlag, fcntl};
+use nix::{
+    fcntl::{FcntlArg, FdFlag, fcntl},
+    sys::signal::{Signal, kill},
+    unistd::Pid,
+};
 use sanctuary_wire::Request;
 use std::{
     fs::{DirBuilder, OpenOptions},
@@ -48,15 +52,26 @@ pub(crate) fn create_private_dir_tree(dir: &Path) -> Result<(), TransportError> 
 }
 
 /// Checks every alternate default `$HOME` migration root for an already-live
-/// instance of `execution` (both default `host.sock` liveness AND held
-/// `host.lock`, which also detects hosts whose socket was relocated via
-/// `--socket`). Must run BEFORE creating detached logs or opening `SessionStore`.
+/// instance of `execution` OR an unresolved process-group custody interlock
+/// (`custody.unresolved`, `HS-ACP-010`). Must run under the cross-root
+/// admission lock BEFORE creating detached logs or opening `SessionStore`.
 pub(crate) async fn check_alternate_home_conflict(
     active_home: &Path,
     execution: &str,
     own_socket: &Path,
 ) -> Result<(), TransportError> {
-    for alt_home in sanctuary_store::alternate_default_home_roots(active_home) {
+    let user_home = std::env::var_os("HOME");
+    check_alternate_home_conflict_with_home(active_home, user_home.as_deref(), execution, own_socket)
+        .await
+}
+
+pub(crate) async fn check_alternate_home_conflict_with_home(
+    active_home: &Path,
+    user_home: Option<&std::ffi::OsStr>,
+    execution: &str,
+    own_socket: &Path,
+) -> Result<(), TransportError> {
+    for alt_home in sanctuary_store::alternate_default_home_roots_with(active_home, user_home) {
         let Ok(alt_paths) =
             sanctuary_store::resolve_session_paths(Some(&alt_home), execution, None, None, None)
         else {
@@ -76,8 +91,67 @@ pub(crate) async fn check_alternate_home_conflict(
                 ),
             ));
         }
+        if sanctuary_store::has_unresolved_custody(&alt_paths.state_dir).unwrap_or(true) {
+            return Err(TransportError::coded(
+                "acp_cleanup_failed",
+                format!(
+                    "execution {:?} has unresolved process-group custody under alternate home {}",
+                    execution,
+                    alt_home.display()
+                ),
+            ));
+        }
     }
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChildPoll {
+    /// Positive kernel confirmation (`waitpid(WNOHANG) == 0`) that our direct
+    /// child is still unreaped and owns its numeric PID.
+    Alive,
+    /// Direct child was reaped (`Ok(Some(_))`) OR wait ownership was lost
+    /// (`ECHILD`/non-`EINTR` error): treat as terminal and NEVER issue any
+    /// numeric signal to the cached PID.
+    GoneOrUnowned,
+}
+
+fn poll_child_alive(child: &mut std::process::Child) -> ChildPoll {
+    loop {
+        match child.try_wait() {
+            Ok(None) => return ChildPoll::Alive,
+            Ok(Some(_)) => return ChildPoll::GoneOrUnowned,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return ChildPoll::GoneOrUnowned,
+        }
+    }
+}
+
+/// Cooperatively cancels a detached daemon child with `SIGTERM` so its
+/// synchronous shutdown handler can abort and reap any owned ACP child process
+/// group before escalating to `SIGKILL` (`HS-ACP-002`, `HS-ACP-010`).
+/// Requires positive unreaped-child confirmation (`ChildPoll::Alive`) before
+/// BOTH `SIGTERM` and `SIGKILL`; lost ownership (`ECHILD`) is terminal.
+async fn terminate_detached_child(child: &mut std::process::Child) {
+    if poll_child_alive(child) != ChildPoll::Alive {
+        return;
+    }
+    if let Ok(raw_pid) = i32::try_from(child.id())
+        && raw_pid > 1
+    {
+        let _ = kill(Pid::from_raw(raw_pid), Signal::SIGTERM);
+    }
+    let grace_deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < grace_deadline {
+        if poll_child_alive(child) != ChildPoll::Alive {
+            return;
+        }
+        tokio::time::sleep(POLL).await;
+    }
+    if poll_child_alive(child) == ChildPoll::Alive {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
 }
 
 /// Marks every open descriptor `>= 3` close-on-exec so no caller pipe or
@@ -227,33 +301,47 @@ pub(crate) async fn spawn_detached(cfg: DetachConfig) -> Result<DetachReceipt, T
         {
             // Only our own child may vouch for readiness: the kernel peer PID
             // of the listener must be the spawned child, and it must still be
-            // running (an early exit means someone else answered).
+            // positively unreaped (`ChildPoll::Alive`) so an already-reaped or
+            // unowned PID is NEVER signaled again!
             let peer = listener_peer_pid(&cfg.socket_path).await;
-            let alive = matches!(child.try_wait(), Ok(None));
-            if alive && peer_matches(peer, child.id()) {
-                cleanup(&plan_file);
-                return Ok(DetachReceipt {
-                    host_pid: child.id(),
-                    socket: cfg.socket_path.clone(),
-                    status: resp,
-                });
+            match poll_child_alive(&mut child) {
+                ChildPoll::Alive if peer_matches(peer, child.id()) => {
+                    cleanup(&plan_file);
+                    return Ok(DetachReceipt {
+                        host_pid: child.id(),
+                        socket: cfg.socket_path.clone(),
+                        status: resp,
+                    });
+                }
+                ChildPoll::GoneOrUnowned => {
+                    cleanup(&plan_file);
+                    return Err(fail_with(
+                        "host_already_active",
+                        &cfg.log_path,
+                        &format!(
+                            "host.sock answered from pid {} instead of the spawned daemon {} (exited early)",
+                            peer.map_or_else(|| "unknown".to_owned(), |p| p.to_string()),
+                            child.id()
+                        ),
+                    ));
+                }
+                ChildPoll::Alive => {
+                    terminate_detached_child(&mut child).await;
+                    cleanup(&plan_file);
+                    return Err(fail_with(
+                        "host_already_active",
+                        &cfg.log_path,
+                        &format!(
+                            "host.sock answered from pid {} instead of the spawned daemon {}",
+                            peer.map_or_else(|| "unknown".to_owned(), |p| p.to_string()),
+                            child.id()
+                        ),
+                    ));
+                }
             }
-            let _ = child.kill();
-            let _ = child.wait();
-            cleanup(&plan_file);
-            return Err(fail_with(
-                "host_already_active",
-                &cfg.log_path,
-                &format!(
-                    "host.sock answered from pid {} instead of the spawned daemon {}",
-                    peer.map_or_else(|| "unknown".to_owned(), |p| p.to_string()),
-                    child.id()
-                ),
-            ));
         }
         if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_detached_child(&mut child).await;
             cleanup(&plan_file);
             return Err(fail(&cfg.log_path, "host.sock never became healthy"));
         }

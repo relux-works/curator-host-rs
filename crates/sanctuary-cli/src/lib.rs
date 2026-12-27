@@ -2,6 +2,7 @@
 //! Go-compatible frontend. Runtime and durable state remain owned by the
 //! pinned transport/store APIs; argument validation has no side effects.
 
+pub mod acp_tui;
 pub mod args;
 mod bootstrap;
 mod commands;

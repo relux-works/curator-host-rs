@@ -1227,3 +1227,87 @@ fn dir253_strict_objects_execution_id_and_tmux_name_boundaries() -> TestResult {
     }
     Ok(())
 }
+
+// Claim (SPEC-013 ACP-V01): WireInteractiveBackend::Acp round-trips cleanly;
+// req_id/session_id validators fail closed; PromptAck stays within 1024 B even
+// under adversarial 512-quote JSON escaping; encode_acp_prompt_frame rejects
+// adversarial 24,576-quote prompts exceeding the 65,536 B IPC frame ceiling.
+#[test]
+fn acp_v01_wire_enum_session_id_prompt_ack_and_escaped_frame_bounds() -> TestResult {
+    assert_eq!("acp".parse::<WireInteractiveBackend>()?, WireInteractiveBackend::Acp);
+    assert_eq!(WireInteractiveBackend::Acp.as_str(), "acp");
+    assert_eq!(WireInteractiveBackend::default(), WireInteractiveBackend::Native);
+
+    // Session ID validation
+    validate_acp_session_id("sess_abc-123.xyz")?;
+    assert!(validate_acp_session_id(&"s".repeat(MAX_ACP_SESSION_ID_BYTES)).is_ok());
+    assert!(validate_acp_session_id("").is_err());
+    assert!(validate_acp_session_id(&"s".repeat(MAX_ACP_SESSION_ID_BYTES + 1)).is_err());
+    assert!(validate_acp_session_id("bad\nsess").is_err());
+    assert!(validate_acp_session_id("bad\x1bsess").is_err());
+
+    // req_id validation
+    validate_acp_req_id("req-1_2.3")?;
+    assert!(validate_acp_req_id(&"r".repeat(MAX_ACP_REQ_ID_BYTES)).is_ok());
+    assert!(validate_acp_req_id("").is_err());
+    assert!(validate_acp_req_id(&"r".repeat(MAX_ACP_REQ_ID_BYTES + 1)).is_err());
+    assert!(validate_acp_req_id("bad req").is_err());
+    assert!(validate_acp_req_id("bad\"req").is_err());
+
+    // Adversarial 512-quote detail in PromptAck still fits <= 1024 B serialized JSON
+    // and encodes into a valid AttachFrame well inside MAX_FRAME_BYTES.
+    let quotes_512 = "\"".repeat(512);
+    let ack = AcpAttachEvent::prompt_ack(
+        7,
+        "r".repeat(MAX_ACP_REQ_ID_BYTES),
+        false,
+        "input_guard_blocked",
+        &quotes_512,
+    );
+    let ack_json = serde_json::to_vec(&ack)?;
+    assert!(
+        ack_json.len() <= MAX_ACP_PROMPT_ACK_JSON_BYTES,
+        "PromptAck exceeded 1024 B budget: {}",
+        ack_json.len()
+    );
+    let ack_frame = encode_acp_attach_frame(&ack)?;
+    assert!(to_go_json(&ack_frame)?.len() < MAX_FRAME_BYTES);
+
+    // Adversarial 24,576-quote prompt (~49 KiB escaped JSON -> ~65,680 B base64 AttachFrame)
+    // is caught fail-closed by encode_acp_prompt_frame BEFORE transmission.
+    let hostile_prompt = AcpPromptSubmit {
+        req_id: "req-1".into(),
+        text: "\"".repeat(24_576),
+    };
+    assert_eq!(
+        encode_acp_prompt_frame(&hostile_prompt).err(),
+        Some("frame_too_large")
+    );
+
+    // Positive prompt frame fits cleanly within MAX_FRAME_BYTES.
+    let ok_prompt = AcpPromptSubmit {
+        req_id: "req-42".into(),
+        text: "  keep leading/trailing whitespace  \n".into(),
+    };
+    let ok_frame = encode_acp_prompt_frame(&ok_prompt)?;
+    assert_eq!(ok_frame.kind, "prompt");
+    assert!(to_go_json(&ok_frame)?.len() < MAX_FRAME_BYTES);
+    let decoded: AcpPromptSubmit = serde_json::from_slice(ok_frame.data.0.as_deref().unwrap_or(&[]))?;
+    assert_eq!(decoded, ok_prompt);
+
+    // Chunk splitting preserves UTF-8 boundaries and every chunk fits encode_acp_attach_frame.
+    let big_utf8 = "ж".repeat(20_000); // 40,000 bytes
+    let chunks = split_utf8_chunks(&big_utf8, MAX_ACP_TEXT_CHUNK_BYTES);
+    assert!(chunks.len() >= 3);
+    assert_eq!(chunks.concat(), big_utf8);
+    for (idx, chunk) in chunks.into_iter().enumerate() {
+        let ev = AcpAttachEvent::AssistantChunk {
+            seq: idx as u64 + 1,
+            turn_id: "t-1".into(),
+            text: chunk.to_owned(),
+        };
+        let frame = encode_acp_attach_frame(&ev)?;
+        assert!(to_go_json(&frame)?.len() < MAX_FRAME_BYTES);
+    }
+    Ok(())
+}

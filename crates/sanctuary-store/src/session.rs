@@ -104,6 +104,32 @@ impl PrivateDirHandle {
         Ok(file)
     }
 
+    /// Exclusively creates `name` (`O_CREAT | O_EXCL | O_NOFOLLOW`), enforces
+    /// `0600` private-leaf ownership, and if ANY setup step fails AFTER the
+    /// directory entry was created, unlinks `name` + syncs parent dir (returning
+    /// definite `StateWriteFailed` if cleanup succeeds, or escalating to
+    /// `StateUpdateUnknown` if cleanup itself fails so storage poisons fail-closed).
+    fn create_checked_pending(&self, name: &str) -> Result<File, StoreError> {
+        let file = self
+            .open(name, OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL)
+            .map_err(StoreError::StateWriteFailed)?;
+        let setup = (|| -> io::Result<()> {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+            if !private_leaf(&file)? {
+                return Err(io::Error::other("invalid private file"));
+            }
+            Ok(())
+        })();
+        if let Err(io_err) = setup {
+            let cleaned = self.unlink(name).and_then(|()| self.sync());
+            if cleaned.is_err() {
+                return Err(StoreError::StateUpdateUnknown);
+            }
+            return Err(StoreError::StateWriteFailed(io_err));
+        }
+        Ok(file)
+    }
+
     /// When a descriptor is supplied, require its original directory entry.
     fn check_destination(&self, name: &str, expected: Option<&File>) -> Result<bool, StoreError> {
         let fd = match openat(
@@ -141,6 +167,10 @@ impl PrivateDirHandle {
     }
 
     fn replace(&self, name: &str, bytes: &[u8]) -> Result<(), StoreError> {
+        self.replace_phased(name, bytes).map_err(|(_, err)| err)
+    }
+
+    fn replace_phased(&self, name: &str, bytes: &[u8]) -> Result<(), (bool, StoreError)> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let (temp, mut file) = loop {
@@ -149,7 +179,7 @@ impl PrivateDirHandle {
             match self.create(&temp) {
                 Ok(file) => break (temp, file),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(e) => return Err(StoreError::StateWriteFailed(e)),
+                Err(e) => return Err((false, StoreError::StateWriteFailed(e))),
             }
         };
         let result = (|| {
@@ -163,11 +193,13 @@ impl PrivateDirHandle {
             renameat(dir, temp.as_str(), dir, name)
                 .map_err(|e| StoreError::StateWriteFailed(e.into()))
         })();
-        if result.is_err() && self.check_destination(&temp, Some(&file)).is_ok() {
-            let _ = self.unlink(&temp);
+        if let Err(err) = result {
+            if self.check_destination(&temp, Some(&file)).is_ok() {
+                let _ = self.unlink(&temp);
+            }
+            return Err((false, err));
         }
-        result?;
-        self.sync()
+        self.sync().map_err(|err| (true, err))
     }
 }
 
@@ -537,31 +569,144 @@ pub fn resolve_home_dir(dir: &Path, create: bool) -> Result<Option<PathBuf>, Sto
     Ok(Some(trimmed))
 }
 
+/// Durable on-disk interlock written BEFORE spawning an owned ACP process
+/// group and cleared ONLY after confirmed extinction (`HS-ACP-010`).
+/// Survives `ENOSPC` during teardown, forced daemon termination, and host
+/// drops, blocking reacquisition across BOTH same-root and cross-root homes
+/// until operator clearance.
+const CUSTODY_UNRESOLVED_FILE: &str = "custody.unresolved";
+
+/// Checks whether `state_dir` carries an unresolved custody interlock without
+/// acquiring `host.lock` (used by cross-root admission checks under the
+/// cross-root admission lock, `HS-ACP-010`). Fails closed if `state_dir`
+/// exists with an unreadable or non-private `custody.unresolved` entry.
+pub fn has_unresolved_custody(state_dir: &Path) -> Result<bool, StoreError> {
+    match fs::symlink_metadata(state_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Ok(true),
+        Ok(_) => {}
+    }
+    let dir = check_directory(state_dir)?;
+    match dir.check_destination(CUSTODY_UNRESOLVED_FILE, None) {
+        Ok(false) => Ok(false),
+        Ok(true) | Err(_) => Ok(true),
+    }
+}
+
 #[derive(Debug)]
 pub struct SessionStore {
     dir: PathBuf,
     lock: HostLockGuard,
+    /// `true` once this store instance has armed `custody.unresolved` via
+    /// [`Self::arm_custody`]; ensures non-ACP seats and never-spawned frozen
+    /// seats never touch or fail on custody cleanup (`HS-ACP-010`).
+    custody_armed: std::sync::atomic::AtomicBool,
+    /// Latched `true` when this store instance has marked custody unresolved;
+    /// prevents `clear_custody` and blocks further state writes/reads/resets.
+    custody_poisoned: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    inject_pre_rename_error: std::sync::Mutex<Option<StoreError>>,
 }
 
 impl SessionStore {
     /// Create a private directory if needed, then exclusively lock it.
+    /// Fails closed with [`StoreError::CustodyUnresolved`] if a prior host
+    /// left an unresolved process-group custody interlock on disk.
     pub fn open(state_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
         let dir = state_dir.as_ref();
         let handle = create_directory(dir)?;
-        Ok(Self {
+        let lock = HostLockGuard::lock(handle)?;
+        let store = Self {
             dir: dir.to_owned(),
-            lock: HostLockGuard::lock(handle)?,
-        })
+            lock,
+            custody_armed: std::sync::atomic::AtomicBool::new(false),
+            custody_poisoned: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            inject_pre_rename_error: std::sync::Mutex::new(None),
+        };
+        store.check_custody_clear_on_disk()?;
+        Ok(store)
     }
 
     pub fn state_dir(&self) -> &Path {
         &self.dir
     }
 
+    /// Arms durable pre-spawn process-group custody (`0600` `custody.unresolved`
+    /// with fsync) BEFORE spawning an ACP child (`HS-ACP-010`). Normal reads and
+    /// writes on THIS live `SessionStore` continue while armed; if this host
+    /// crashes, is forcibly killed, or fails cleanup under `ENOSPC`, the
+    /// interlock is ALREADY durably on disk and blocks reacquisition.
+    pub fn arm_custody(&self, detail: &str) -> Result<(), StoreError> {
+        if self.custody_poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(StoreError::CustodyUnresolved);
+        }
+        self.lock.verify()?;
+        self.custody_armed
+            .store(true, std::sync::atomic::Ordering::Release);
+        let body = format!("{detail}\n");
+        self.lock
+            .dir
+            .replace(CUSTODY_UNRESOLVED_FILE, body.as_bytes())
+    }
+
+    /// Latches unresolved custody on this store and ensures `custody.unresolved`
+    /// is durably recorded on disk (`HS-ACP-010`).
+    pub fn mark_custody_unresolved(&self, pgid: i32) -> Result<(), StoreError> {
+        self.custody_poisoned
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.lock.verify()?;
+        let body = format!("pgid={pgid}\n");
+        self.lock
+            .dir
+            .replace(CUSTODY_UNRESOLVED_FILE, body.as_bytes())
+    }
+
+    /// Clears a pre-armed `custody.unresolved` interlock strictly AFTER
+    /// confirmed process-group extinction (`HS-ACP-010`). No-op if this store
+    /// never armed custody (protecting non-ACP and frozen seats); refuses to
+    /// clear once `mark_custody_unresolved` has latched.
+    pub fn clear_custody(&self) -> Result<(), StoreError> {
+        if self.custody_poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(StoreError::CustodyUnresolved);
+        }
+        if !self.custody_armed.load(std::sync::atomic::Ordering::Acquire) {
+            return Ok(());
+        }
+        self.lock.verify()?;
+        let dir = &self.lock.dir;
+        if dir.check_destination(CUSTODY_UNRESOLVED_FILE, None)? {
+            dir.unlink(CUSTODY_UNRESOLVED_FILE)?;
+            dir.sync()?;
+        }
+        self.custody_armed
+            .store(false, std::sync::atomic::Ordering::Release);
+        Ok(())
+    }
+
+    fn check_custody_clear_on_disk(&self) -> Result<(), StoreError> {
+        match self
+            .lock
+            .dir
+            .check_destination(CUSTODY_UNRESOLVED_FILE, None)
+        {
+            Ok(false) => Ok(()),
+            _ => Err(StoreError::CustodyUnresolved),
+        }
+    }
+
+    fn check_not_custody_poisoned(&self) -> Result<(), StoreError> {
+        if self.custody_poisoned.load(std::sync::atomic::Ordering::Acquire) {
+            return Err(StoreError::CustodyUnresolved);
+        }
+        Ok(())
+    }
+
     /// Explicit fresh start under the original exclusive lock. Never discard
-    /// an interrupted update or follow a substituted leaf.
+    /// an interrupted update, unresolved custody interlock, or substituted leaf.
     pub fn reset(&self) -> Result<(), StoreError> {
         self.lock.verify()?;
+        self.check_not_custody_poisoned()?;
         let dir = &self.lock.dir;
         self.check_pending()?;
         if dir.check_destination("state.json", None)? {
@@ -580,6 +725,7 @@ impl SessionStore {
 
     pub fn read(&self) -> Result<Option<State>, StoreError> {
         self.lock.verify()?;
+        self.check_not_custody_poisoned()?;
         let dir = &self.lock.dir;
         self.check_pending()?;
         let file = match dir.open("state.json", OFlags::RDONLY) {
@@ -632,20 +778,57 @@ impl SessionStore {
         }
         validate_state(state)?;
         self.lock.verify()?;
+        self.check_not_custody_poisoned()?;
         let dir = &self.lock.dir;
         dir.check_destination("state.json", None)?;
-        let mut pending = dir.create("state.pending").map_err(StoreError::StateWriteFailed)?;
+        let mut pending = dir.create_checked_pending("state.pending")?;
         pending
             .write_all(b"update-in-progress\n")
             .and_then(|()| pending.sync_all())
             .map_err(StoreError::StateSyncUnknown)?;
         dir.sync()?;
         // Keep the pending marker until both the state and the removal of
-        // first-start status are durable. Once `state.json` has been replaced,
-        // ANY subsequent I/O failure leaves on-disk vs in-memory state
-        // ambiguous and MUST report `StateUpdateUnknown` so the host poisons
-        // storage fail-closed!
-        dir.replace("state.json", data.as_bytes())?;
+        // first-start status are durable. If `replace_phased` fails definitely
+        // BEFORE `renameat` (regardless of error variant: `StateWriteFailed`,
+        // `StateDirectoryNotPrivate`, `StateNotPrivate`, etc.), remove
+        // `state.pending` so storage never strands a marker while unpoisoned
+        // (escalating to `StateUpdateUnknown` if pending cleanup itself fails).
+        // Once `renameat` succeeds (`renamed == true`), ANY subsequent I/O
+        // failure leaves on-disk vs in-memory state ambiguous and keeps
+        // `state.pending` so the host poisons fail-closed (`HS-ACP-005`).
+        #[cfg(test)]
+        let replace_res = match self
+            .inject_pre_rename_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            Some(err) => {
+                debug_assert!(self.dir.join("state.pending").exists());
+                Err((false, err))
+            }
+            None => dir.replace_phased("state.json", data.as_bytes()),
+        };
+        #[cfg(not(test))]
+        let replace_res = dir.replace_phased("state.json", data.as_bytes());
+        if let Err((renamed, err)) = replace_res {
+            if !renamed {
+                let cleaned = dir
+                    .check_destination("state.pending", Some(&pending))
+                    .and_then(|matched| {
+                        if matched {
+                            dir.unlink("state.pending")
+                        } else {
+                            Err(StoreError::StateUpdateUnknown)
+                        }
+                    })
+                    .and_then(|()| dir.sync());
+                if cleaned.is_err() {
+                    return Err(StoreError::StateUpdateUnknown);
+                }
+            }
+            return Err(err);
+        }
         if self
             .lock
             .is_uninitialized()
@@ -723,6 +906,25 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
         || state.wake_hooks.iter().any(|hook| {
             !hook.tmux_session.is_empty()
                 && sanctuary_wire::validate_tmux_session_name(&hook.tmux_session).is_err()
+        })
+        || (!state.acp_session_id.is_empty()
+            && sanctuary_wire::validate_acp_session_id(&state.acp_session_id).is_err())
+        || state.acp_inflight.as_ref().is_some_and(|turn| {
+            turn.item_id.is_empty()
+                || turn.item_rev == 0
+                || turn.source.is_empty()
+                || turn.rpc_id == 0
+                || sanctuary_wire::validate_acp_session_id(&turn.acp_session_id).is_err()
+                || state
+                    .pending_interactive
+                    .iter()
+                    .filter(|item| {
+                        item.id == turn.item_id
+                            && item.rev == turn.item_rev
+                            && item.source == turn.source
+                    })
+                    .count()
+                    != 1
         })
         || state.records.len() > MAX_RECORDS
     {
@@ -1106,4 +1308,92 @@ fn valid_admission(raw: Option<&sanctuary_wire::GoRawJson>) -> bool {
             .iter()
             .all(|key| lease[*key].as_str().is_some_and(|s| !s.is_empty()))
         && lease["pid"].as_u64().is_some_and(|n| n > 0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sanctuary_wire::{Selection, WireAccessMode, WireFence, WireInputState};
+
+    fn minimal_state() -> State {
+        State {
+            version: 1,
+            epoch: 1,
+            execution: "store-unit".into(),
+            adapter: "json-fixture".into(),
+            selection: Selection {
+                vendor: "fixture".into(),
+                model: "tiny".into(),
+                reasoning: "low".into(),
+            },
+            fence: Some(WireFence::Open),
+            input_state: Some(WireInputState::Idle),
+            access_mode: Some(WireAccessMode::Local),
+            ..State::default()
+        }
+    }
+
+    // Exercises the EXACT post-`state.pending`-creation pre-rename cleanup
+    // branch (`P1-1`) for `StateNotPrivate`, `StateDirectoryNotPrivate`, and
+    // `StateWriteFailed`, plus pre-spawn `arm_custody` / `clear_custody` lifecycle.
+    #[test]
+    fn post_marker_pre_rename_failures_clean_pending_and_pre_spawn_custody_blocks_reopen()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tmp = tempfile::tempdir()?;
+        let state_dir = tmp.path().join("seat-post-marker");
+        let store = SessionStore::open(&state_dir)?;
+        let state = minimal_state();
+        store.write(&state)?;
+
+        for (injected, expected) in [
+            (StoreError::StateNotPrivate, "state_not_private"),
+            (
+                StoreError::StateDirectoryNotPrivate,
+                "state_directory_not_private",
+            ),
+            (
+                StoreError::StateWriteFailed(io::Error::other("rename failed")),
+                "state_write_failed",
+            ),
+        ] {
+            *store
+                .inject_pre_rename_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(injected);
+            let err = store
+                .write(&state)
+                .err()
+                .ok_or("expected pre-rename error")?;
+            assert_eq!(err.as_code(), expected);
+            assert!(
+                !state_dir.join("state.pending").exists(),
+                "post-marker pre-rename {expected} must remove state.pending cleanly"
+            );
+            // Subsequent normal write succeeds with zero stranded marker!
+            store.write(&state)?;
+        }
+
+        // Unarmed store `clear_custody()` is a strict no-op (protecting non-ACP
+        // and never-spawned frozen seats).
+        assert!(!has_unresolved_custody(&state_dir)?);
+        store.clear_custody()?;
+
+        // Pre-spawn `arm_custody`: live store still reads/writes cleanly while
+        // `has_unresolved_custody` reports true; `clear_custody` clears cleanly;
+        // dropping WITHOUT `clear_custody` blocks subsequent `SessionStore::open` (`P0-C`)!
+        store.arm_custody("gen=1")?;
+        assert!(has_unresolved_custody(&state_dir)?);
+        store.write(&state)?;
+        let _ = store.read()?;
+        store.clear_custody()?;
+        assert!(!has_unresolved_custody(&state_dir)?);
+        store.arm_custody("gen=2")?;
+        drop(store);
+        assert!(has_unresolved_custody(&state_dir)?);
+        let err = SessionStore::open(&state_dir)
+            .err()
+            .ok_or("uncleaned pre-spawn custody must block SessionStore::open")?;
+        assert_eq!(err.as_code(), "acp_cleanup_failed");
+        Ok(())
+    }
 }

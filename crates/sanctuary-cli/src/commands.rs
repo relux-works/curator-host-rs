@@ -453,6 +453,8 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
     let mode = s.mode.unwrap_or_default();
     let tier2_line = if delivery == WireInteractiveDelivery::WaitOnly {
         "Tier 2: disabled (interactive_delivery=wait_only; notices stay queued until a Tier 1 wait subscriber claims them, with zero PTY writes)."
+    } else if backend == WireInteractiveBackend::Acp {
+        "Tier 2 (ACP): host dispatches queued prompts directly over structured ACP JSON-RPC 2.0 (zero wait polling, zero PTY paste; split-input attach TUI keeps human drafts isolated)."
     } else {
         "Tier 2: when no wait subscriber is connected, interactive delivery uses an atomic paste after the empty-input draft guard (deferred for 15s after attached human input)."
     };
@@ -785,7 +787,14 @@ async fn plan_up(f: &Flags, home_dir: &std::path::Path, dry_run: bool, fresh: bo
         tag: f.optional("tag"),
         backend: f
             .optional("backend")
-            .map(|b| enum_flag(&b, "unsupported_interactive_backend"))
+            .map(|b| {
+                let parsed =
+                    enum_flag::<WireInteractiveBackend>(&b, "unsupported_interactive_backend")?;
+                if parsed == WireInteractiveBackend::Acp {
+                    return Err(CliError::args("unsupported_interactive_backend"));
+                }
+                Ok(parsed)
+            })
             .transpose()?,
         restart: f.boolean("restart", false),
         fresh,
@@ -1521,6 +1530,15 @@ async fn attach(args: &[String]) -> Result<u8> {
             s.tmux_session.clone()
         };
         transport::run_tmux_attach(&session)?;
+    } else if backend == WireInteractiveBackend::Acp {
+        let key = f.optional("detach-key").unwrap_or({
+            if s.interactive_detach_key.is_empty() {
+                global.interactive_detach_key
+            } else {
+                s.interactive_detach_key
+            }
+        });
+        crate::acp_tui::attach_acp(&client, &s.execution, &key, osc_mode).await?;
     } else {
         let scroll = f
             .optional("scroll-mode")

@@ -8,11 +8,17 @@
 
 use crate::{
     ControlClient, HostConfig, TransportError,
+    acp::{self, AcpTranscript},
     ipc,
     pty::{NativeSession, PasteOutcome, StartSpec},
     runner::{RunnerClient, RunnerConfig, RunnerServer},
     seat_files::{quarantine_runtime, unquarantine_runtime},
     startup_attachments::{self, LogStamp},
+    structured::{
+        CandidateRegisterFn, CleanupStatus, StructuredBackend, StructuredCandidateCustody,
+        StructuredDriverKind, StructuredEventSink, StructuredSpawnSpec, SubmitTurn, TurnOrigin,
+        TurnOutcome, spawn_structured_backend, validate_structured_command,
+    },
     tmux::TmuxBackend,
     unstuck::{self, Engine},
     util::{self, coded, core_err},
@@ -25,14 +31,15 @@ use sanctuary_core::{
 };
 use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
-    GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep, IngressEvent,
-    IngressStatus, InteractiveQueueItem, InternalNoticeOrigin, MAX_FRAME_BYTES, MAX_RECORDS,
-    ModelSwitchControl, Notice, PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase,
-    QueueStarvationFinding, Record, Reminder, Request, Response, RunnerRequest, RunnerResponse,
-    Selection, StartupAttachments, State, UnstuckEvent, WaitDelivery, WakeEvent, WakeHook,
-    WireAccessMode, WireFence, WireGoalState, WireGoalStepState, WireInputState,
-    WireInteractiveBackend, WireInteractiveDelivery, WireMode, WireRecordState, digest_notice_mode,
-    is_scalar, validate_notice, validate_selection,
+    AcpInflightTurn, GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep,
+    IngressEvent, IngressStatus, InteractiveQueueItem, InternalNoticeOrigin, MAX_FRAME_BYTES,
+    MAX_RECORDS, ModelSwitchControl, Notice, PendingPtySubmit, PendingPtySubmitItem,
+    PendingSubmitPhase, QueueStarvationFinding, Record, Reminder, Request, Response,
+    RunnerRequest, RunnerResponse, Selection, StartupAttachments, State, UnstuckEvent,
+    WaitDelivery, WakeEvent, WakeHook, WireAccessMode, WireFence, WireGoalState,
+    WireGoalStepState, WireInputState, WireInteractiveBackend, WireInteractiveDelivery, WireMode,
+    WireRecordState, digest_notice_mode, is_scalar, validate_acp_session_id, validate_notice,
+    validate_selection,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -122,6 +129,7 @@ impl GoalTag {
 pub(crate) enum Interactive {
     Native(Arc<NativeSession>),
     Tmux(TmuxBackend),
+    Acp(Arc<dyn StructuredBackend>),
 }
 
 struct RunnerLink {
@@ -147,6 +155,20 @@ pub(crate) enum ClaimKind {
     Drain,
     Pty,
     Preempt,
+    Acp,
+}
+
+pub(crate) enum PreemptAction {
+    Native {
+        token: DeliveryClaimToken,
+        interactive: Interactive,
+        expected_input_epoch: Option<u64>,
+    },
+    AcpCancel {
+        session: Arc<dyn StructuredBackend>,
+        acp_gen: u64,
+        rpc_id: u64,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -229,7 +251,10 @@ pub(crate) struct Inner {
     /// Items whose Enter submission itself failed/timed out ambiguously
     /// (suppresses BOTH Tier-1 and Tier-2 blind replay).
     submit_uncertain_items: HashSet<String>,
-    interactive: Option<Interactive>,
+    pub(crate) interactive: Option<Interactive>,
+    acp_retiring: bool,
+    unresolved_custody: bool,
+    acp_gen_seq: u64,
     last_prompt: Option<PromptObservation>,
     last_delivery_error: Option<String>,
     last_starvation_persist: Option<Instant>,
@@ -836,12 +861,24 @@ impl Inner {
 
     /// Returns `(item_id, age_ms)` of the oldest pending item across the entire
     /// interactive queue (independent of urgent reordering or reminder replacements).
+    /// Excludes an actively executing `acp_inflight` turn (`HS-ACP-004`) while
+    /// still aging queued items behind it or ambiguous items paused under `fence == Unknown`.
     fn oldest_pending_with_id(&self, now: Instant) -> Option<(String, u64)> {
         if self.state.pending_interactive.is_empty() {
             return None;
         }
+        let active_acp = self
+            .active_claim
+            .as_ref()
+            .is_some_and(|c| c.kind == ClaimKind::Acp)
+            .then_some(self.state.acp_inflight.as_ref())
+            .flatten()
+            .map(|t| (t.item_id.as_str(), t.item_rev));
         let mut best: Option<(String, u64)> = None;
         for item in self.state.pending_interactive.iter() {
+            if active_acp.is_some_and(|(id, rev)| id == item.id && rev == item.rev) {
+                continue;
+            }
             let age = self
                 .first_pending_origin
                 .get(&item.id)
@@ -909,6 +946,16 @@ impl Inner {
     }
 }
 
+/// Custody record for an unpublished structured interactive candidate child.
+/// `aborted` and `promoted` are mutually exclusive under `Host::acp_candidate`
+/// so abort and publication ownership transfer are strictly atomic (`HS-ACP-010`).
+struct RegisteredCandidate {
+    acp_gen: u64,
+    custody: Arc<dyn StructuredCandidateCustody>,
+    aborted: bool,
+    promoted: bool,
+}
+
 #[derive(Default)]
 struct StartupLog {
     stamp: Option<LogStamp>,
@@ -943,6 +990,53 @@ pub(crate) struct Host {
     tls_host_public_key: std::sync::OnceLock<String>,
     /// Monotonic suffix counter for host-generated keyed notice IDs.
     keyed_id_seq: std::sync::atomic::AtomicU64,
+    /// Host-owned bounded structured transcript for `interactive_backend = "acp"`
+    /// (`HS-ACP-008`); persists across detach/re-attach and ACP child restarts.
+    acp_transcript: Arc<AcpTranscript>,
+    /// Custody handle for an unpublished structured handshake/restart candidate
+    /// child tagged by `acp_gen` with mutually exclusive `aborted`/`promoted`
+    /// ownership transfer (`HS-ACP-002`, `HS-ACP-006`, `HS-ACP-010`).
+    acp_candidate: Mutex<Option<RegisteredCandidate>>,
+    /// Serializes ALL asynchronous ACP lifecycle / candidate spawn / freeze /
+    /// unfreeze / teardown transitions strictly OUTSIDE `mode_freeze_lock -> inner`
+    /// (total lock order: `acp_spawn_lock -> mode_freeze_lock -> inner`,
+    /// `HS-ACP-006`, `HS-ACP-010`).
+    acp_spawn_lock: tokio::sync::Mutex<()>,
+    /// Active freeze intent counter (`> 0` while `op_freeze_at` is aborting any
+    /// in-flight restart candidate and waiting to acquire `acp_spawn_lock`).
+    acp_freeze_waiters: watch::Sender<usize>,
+    /// Set `true` ONLY after an ACP backend session has been published during
+    /// THIS host process lifetime, independent of stale persisted `runner_pid`
+    /// metadata across restarts (`HS-ACP-001`, `HS-ACP-006`).
+    acp_published_this_lifetime: std::sync::atomic::AtomicBool,
+    /// Centralized monotonic 60s sliding window of ACP crash-restart attempts
+    /// shared across `watch_workload` and frozen-exit replacement (`HS-ACP-006`).
+    acp_restart_attempts: Mutex<VecDeque<Instant>>,
+    /// Monotonic counter bumped whenever a headless runner link is claimed.
+    runner_gen_seq: std::sync::atomic::AtomicU64,
+    /// Monotonic counter for unique human attach prompt IDs (`HS-ACP-004`).
+    acp_human_seq: std::sync::atomic::AtomicU64,
+    /// Test-only deterministic storage fault injector checked at the exact
+    /// `SessionStore::write` call site inside `commit_transition`.
+    #[cfg(test)]
+    inject_next_write_error: Mutex<Option<StoreError>>,
+}
+
+struct FreezeIntentGuard<'a> {
+    tx: &'a watch::Sender<usize>,
+}
+
+impl Drop for FreezeIntentGuard<'_> {
+    fn drop(&mut self) {
+        self.tx.send_modify(|n| *n = n.saturating_sub(1));
+    }
+}
+
+fn is_uncertain_store_error(err: &TransportError) -> bool {
+    matches!(
+        err,
+        TransportError::Store(StoreError::StateSyncUnknown(_) | StoreError::StateUpdateUnknown)
+    )
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -981,6 +1075,7 @@ pub(crate) fn resume_stopped_state(s: &mut State) -> bool {
         || s.input_state == Some(WireInputState::SecurityStop)
         || fence == WireFence::Unknown
         || (s.frozen && s.pre_freeze_fence.unwrap_or(fence) == WireFence::Unknown)
+        || s.acp_inflight.is_some()
     {
         return false;
     }
@@ -1046,7 +1141,7 @@ pub(crate) fn apply_reconciled_records(
         }
     }
     let remaining = unknown_in_flight(s);
-    if remaining == 0 && runner_healthy {
+    if remaining == 0 && s.acp_inflight.is_none() && runner_healthy {
         let g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
         apply_guard(s, g);
         Ok(g.fence == Fence::Open)
@@ -1183,8 +1278,9 @@ fn retain_without_claimed_submit(s: &mut State, token: u64, claimed_revs: &[(Str
 }
 
 /// Returns `true` iff `item` is currently protected against keyed coalescing
-/// replacement (covered by an active delivery claim of any `ClaimKind`, legacy
-/// or current `PendingPtySubmit`, or in-memory uncertain/submit-uncertain set).
+/// replacement (covered by an active delivery claim of any `ClaimKind`, active
+/// or unresolved `acp_inflight`, legacy or current `PendingPtySubmit`, or
+/// in-memory uncertain/submit-uncertain set).
 fn is_interactive_item_protected(
     s: &State,
     item: &InteractiveQueueItem,
@@ -1193,6 +1289,12 @@ fn is_interactive_item_protected(
     submit_uncertain: &HashSet<String>,
 ) -> bool {
     if uncertain.contains(&item.id) || submit_uncertain.contains(&item.id) {
+        return true;
+    }
+    if s.acp_inflight
+        .as_ref()
+        .is_some_and(|t| t.item_id == item.id && t.item_rev == item.rev)
+    {
         return true;
     }
     if let Some(claim) = active_claim
@@ -1208,6 +1310,26 @@ fn is_interactive_item_protected(
         .chain(s.pending_pty_submits.iter())
         .flat_map(|sub| sub.items.iter())
         .any(|entry| pending_submit_item_matches(entry, item))
+}
+
+fn is_acp_protected_item(
+    s: &State,
+    item: &InteractiveQueueItem,
+    active_claim: Option<&ActiveDeliveryClaim>,
+) -> bool {
+    if s.acp_inflight
+        .as_ref()
+        .is_some_and(|t| t.item_id == item.id && t.item_rev == item.rev)
+    {
+        return true;
+    }
+    active_claim.is_some_and(|claim| {
+        claim.kind == ClaimKind::Acp
+            && claim
+                .items
+                .iter()
+                .any(|(id, rev)| id == &item.id && (*rev == 0 || *rev == item.rev))
+    })
 }
 
 fn is_interactive_item_in_flight(
@@ -1907,8 +2029,16 @@ enum HookAttemptError {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CommitKind {
+    /// Ordinary fail-closed durable transition (poisons host on `StateWriteFailed`).
     Mandatory,
+    /// Admission transition enforcing prospective ACP dual-SID budget; fails closed on write failure.
     Admission,
+    /// ACP turn dispatch enforcing actual inflight state `<= MAX_ADMISSION_STATE_BYTES` after compaction.
+    AcpDispatch,
+    /// Explicitly compensated transition (`op_freeze_at`, `op_unfreeze_at`, `op_stop`,
+    /// `settle_acp_success`) where definite pre-rename failures keep storage unpoisoned
+    /// so caller compensation / indeterminate fallback can execute cleanly.
+    Recoverable,
     Startup,
 }
 
@@ -2520,12 +2650,368 @@ impl Host {
     }
 
     pub(crate) fn trigger_shutdown(&self) {
-        let _ = self.shutdown_tx.send(true);
-        self.wake.notify_one();
-        let inner = self.lock();
-        for n in inner.waiters.values() {
-            n.notify_one();
+        {
+            let mut inner = self.lock();
+            inner.acp_retiring = true;
+            for n in inner.waiters.values() {
+                n.notify_one();
+            }
         }
+        let _ = self.shutdown_tx.send_replace(true);
+        self.abort_acp_candidate();
+        self.wake.notify_one();
+    }
+
+    pub(crate) fn acp_transcript(&self) -> Arc<AcpTranscript> {
+        Arc::clone(&self.acp_transcript)
+    }
+
+    pub(crate) fn is_acp_backend(&self) -> bool {
+        let inner = self.lock();
+        inner.state.mode == Some(WireMode::Interactive)
+            && inner.state.interactive_backend == Some(WireInteractiveBackend::Acp)
+    }
+
+    pub(crate) fn is_interactive_mode(&self) -> bool {
+        let inner = self.lock();
+        inner.interactive.is_some() || inner.state.mode == Some(WireMode::Interactive)
+    }
+
+    pub(crate) fn runner_gen(&self) -> u64 {
+        self.runner_gen_seq
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    pub(crate) async fn confirm_native_workload_exit(&self, expected_gen: u64) -> bool {
+        let _lifecycle = self.mode_freeze_lock.lock().await;
+        if self.is_shutting_down() {
+            return false;
+        }
+        let inner = self.lock();
+        inner.state.mode == Some(WireMode::Interactive)
+            && *self.interactive_gen_tx.borrow() == expected_gen
+            && matches!(inner.interactive.as_ref(), Some(Interactive::Native(s)) if !s.is_alive())
+    }
+
+    pub(crate) async fn retire_native_workload_exit_if_current(&self, expected_gen: u64) -> bool {
+        let _lifecycle = self.mode_freeze_lock.lock().await;
+        if self.is_shutting_down() {
+            return false;
+        }
+        let matches = {
+            let inner = self.lock();
+            inner.state.mode == Some(WireMode::Interactive)
+                && *self.interactive_gen_tx.borrow() == expected_gen
+                && matches!(inner.interactive.as_ref(), Some(Interactive::Native(s)) if !s.is_alive())
+        };
+        if !matches {
+            return false;
+        }
+        self.clear_transient_program_status();
+        self.trigger_shutdown();
+        true
+    }
+
+    pub(crate) async fn confirm_headless_runner_exit(
+        &self,
+        expected_gen: u64,
+        expected_runner_gen: u64,
+    ) -> bool {
+        let _lifecycle = self.mode_freeze_lock.lock().await;
+        if self.is_shutting_down() {
+            return false;
+        }
+        let inner = self.lock();
+        inner.state.mode != Some(WireMode::Interactive)
+            && *self.interactive_gen_tx.borrow() == expected_gen
+            && self.runner_gen() == expected_runner_gen
+    }
+
+    pub(crate) async fn retire_headless_runner_exit_if_current(
+        &self,
+        expected_gen: u64,
+        expected_runner_gen: u64,
+    ) -> bool {
+        let _lifecycle = self.mode_freeze_lock.lock().await;
+        if self.is_shutting_down() {
+            return false;
+        }
+        let matches = {
+            let inner = self.lock();
+            inner.state.mode != Some(WireMode::Interactive)
+                && *self.interactive_gen_tx.borrow() == expected_gen
+                && self.runner_gen() == expected_runner_gen
+        };
+        if !matches {
+            return false;
+        }
+        self.trigger_shutdown();
+        true
+    }
+
+    /// Stops any published ACP session so an in-flight `flush_acp` receives
+    /// `Indeterminate` and commits durable `fence = Unknown` before `dispatcher`
+    /// exits during signal shutdown (`HS-ACP-005`, `HS-ACP-010`).
+    pub(crate) async fn stop_published_acp(&self) -> CleanupStatus {
+        if let Some(Interactive::Acp(session)) = self.interactive() {
+            let status = session.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await;
+            if status == CleanupStatus::Unresolved {
+                self.mark_unresolved_custody(i32::try_from(session.pid()).unwrap_or(0));
+                self.append_host_log("acp event=published_cleanup_unresolved");
+            }
+            return status;
+        }
+        CleanupStatus::Confirmed
+    }
+
+    /// Marks process-group custody unresolved, writes a durable `0600`
+    /// `custody.unresolved` interlock via `SessionStore` (surviving host drop!),
+    /// poisons storage, and retires supervision (`HS-ACP-002`, `HS-ACP-006`, `HS-ACP-010`).
+    pub(crate) fn mark_unresolved_custody(&self, pgid: i32) {
+        {
+            let mut inner = self.lock();
+            inner.unresolved_custody = true;
+            inner.poisoned = true;
+            inner.acp_retiring = true;
+        }
+        let persisted = {
+            let store = lock(&self.store);
+            store
+                .as_ref()
+                .map(|s| s.mark_custody_unresolved(pgid))
+        };
+        if let Some(Err(err)) = persisted {
+            self.append_host_log(&format!(
+                "acp event=custody_interlock_write_failed pgid={pgid} err={}",
+                err.as_code()
+            ));
+        }
+    }
+
+    pub(crate) fn has_unresolved_custody(&self) -> bool {
+        self.lock().unresolved_custody
+    }
+
+    fn enter_freeze_intent(&self) -> FreezeIntentGuard<'_> {
+        self.acp_freeze_waiters.send_modify(|n| *n += 1);
+        FreezeIntentGuard {
+            tx: &self.acp_freeze_waiters,
+        }
+    }
+
+    /// Aborts any unpublished ACP candidate and serializes on `acp_spawn_lock`
+    /// so every in-flight ACP candidate owner (including detached `op_unfreeze_at`
+    /// RPC tasks) finishes its cleanup epilogue BEFORE `SessionStore` is released
+    /// (`HS-ACP-010`). MUST NOT be called while holding `mode_freeze_lock`.
+    pub(crate) async fn drain_acp_lifecycle(&self) {
+        self.abort_acp_candidate();
+        let _spawn_guard = self.acp_spawn_lock.lock().await;
+    }
+
+    fn register_acp_candidate(
+        &self,
+        acp_gen: u64,
+        candidate: Option<Arc<dyn StructuredCandidateCustody>>,
+    ) {
+        if let Some(cand) = candidate {
+            let abort_now = self.is_shutting_down()
+                || *self.acp_freeze_waiters.borrow() > 0
+                || {
+                    let inner = self.lock();
+                    inner.acp_retiring || inner.unresolved_custody
+                };
+            let prev = lock(&self.acp_candidate).replace(RegisteredCandidate {
+                acp_gen,
+                custody: cand.clone(),
+                aborted: abort_now,
+                promoted: false,
+            });
+            if let Some(prev_entry) = prev {
+                prev_entry.custody.abort_and_kill_group();
+            }
+            if abort_now {
+                cand.abort_and_kill_group();
+            }
+        } else {
+            let mut slot = lock(&self.acp_candidate);
+            if slot.as_ref().is_some_and(|e| e.acp_gen == acp_gen) {
+                slot.take();
+            }
+        }
+    }
+
+    /// Atomically transfers candidate ownership from unpublished custody to
+    /// publication (`promoted = true`), mutually exclusive with
+    /// [`Self::abort_acp_candidate`] (`HS-ACP-006`, `HS-ACP-010`).
+    /// Returns `false` if the candidate was already aborted, if shutdown began,
+    /// or (when `check_freeze_intent` is true) if freeze intent is active.
+    fn try_promote_acp_candidate(&self, acp_gen: u64, check_freeze_intent: bool) -> bool {
+        let mut slot = lock(&self.acp_candidate);
+        if self.is_shutting_down()
+            || (check_freeze_intent && *self.acp_freeze_waiters.borrow() > 0)
+        {
+            return false;
+        }
+        let Some(entry) = slot.as_mut() else {
+            return false;
+        };
+        if entry.acp_gen != acp_gen || entry.aborted {
+            return false;
+        }
+        entry.promoted = true;
+        true
+    }
+
+    fn registered_candidate_pgid(&self, acp_gen: u64) -> i32 {
+        lock(&self.acp_candidate)
+            .as_ref()
+            .filter(|e| e.acp_gen == acp_gen)
+            .map_or(0, |e| e.custody.pgid())
+    }
+
+    fn abort_acp_candidate(&self) {
+        // Mutually exclusive with `try_promote_acp_candidate`: NEVER kill an
+        // already-promoted candidate (which `op_freeze_at` / `stop` will handle
+        // under `acp_spawn_lock`), and retain custody until confirmed reaping.
+        let to_kill = {
+            let mut slot = lock(&self.acp_candidate);
+            if let Some(entry) = slot.as_mut()
+                && !entry.promoted
+            {
+                entry.aborted = true;
+                Some(Arc::clone(&entry.custody))
+            } else {
+                None
+            }
+        };
+        if let Some(candidate) = to_kill {
+            candidate.abort_and_kill_group();
+        }
+    }
+
+    fn acp_restart_attempts_in_window(&self) -> usize {
+        let now = Instant::now();
+        let mut attempts = lock(&self.acp_restart_attempts);
+        while attempts
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= acp::ACP_RESTART_WINDOW)
+        {
+            attempts.pop_front();
+        }
+        attempts.len()
+    }
+
+    fn consume_acp_restart_slot(&self) -> Option<usize> {
+        let now = Instant::now();
+        let mut attempts = lock(&self.acp_restart_attempts);
+        while attempts
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) >= acp::ACP_RESTART_WINDOW)
+        {
+            attempts.pop_front();
+        }
+        if attempts.len() >= acp::ACP_RESTART_BACKOFF_MS.len() {
+            return None;
+        }
+        attempts.push_back(now);
+        Some(attempts.len())
+    }
+
+    fn acp_status_detail(inner: &Inner, status_override: Option<&str>) -> String {
+        let s = &inner.state;
+        let fence_str = s.fence.map_or("unknown", WireFence::as_str);
+        let label = if let Some(ov) = status_override {
+            ov
+        } else if s.security_stopped {
+            "security_stopped"
+        } else if s.stop_requested {
+            "stopped"
+        } else if s.frozen {
+            "frozen"
+        } else if s.fence == Some(WireFence::Unknown) {
+            "unknown"
+        } else if s.fence == Some(WireFence::Held) {
+            "held"
+        } else if inner
+            .active_claim
+            .as_ref()
+            .is_some_and(|c| c.kind == ClaimKind::Acp)
+            || s.input_state == Some(WireInputState::Busy)
+        {
+            "busy"
+        } else if matches!(inner.interactive.as_ref(), Some(Interactive::Acp(a)) if a.is_alive()) {
+            "ready"
+        } else {
+            "restarting"
+        };
+        if s.frozen {
+            format!("{label} fence={fence_str} frozen=true")
+        } else {
+            format!("{label} fence={fence_str}")
+        }
+    }
+
+    pub(crate) fn current_acp_replay_end_event(
+        &self,
+        seq: u64,
+    ) -> sanctuary_wire::AcpAttachEvent {
+        let inner = self.lock();
+        let s = &inner.state;
+        sanctuary_wire::AcpAttachEvent::ReplayEnd {
+            seq,
+            input_state: s.input_state.unwrap_or(WireInputState::Unknown),
+            queued: s.pending_interactive.len(),
+            acp_session_id: sanctuary_wire::truncate_utf8_bytes(
+                &s.acp_session_id,
+                sanctuary_wire::MAX_ACP_SESSION_ID_BYTES,
+            )
+            .to_owned(),
+        }
+    }
+
+    pub(crate) fn current_acp_status_event(
+        &self,
+        status_override: Option<&str>,
+    ) -> sanctuary_wire::AcpAttachEvent {
+        // Snapshot host state BEFORE acquiring disjoint leaf `acp_transcript` lock (`HS-ACP-010`).
+        let (input_state, queued, acp_session_id, detail) = {
+            let inner = self.lock();
+            let s = &inner.state;
+            let detail = Self::acp_status_detail(&inner, status_override);
+            (
+                s.input_state.unwrap_or(WireInputState::Unknown),
+                s.pending_interactive.len(),
+                sanctuary_wire::truncate_utf8_bytes(
+                    &s.acp_session_id,
+                    sanctuary_wire::MAX_ACP_SESSION_ID_BYTES,
+                )
+                .to_owned(),
+                detail,
+            )
+        };
+        sanctuary_wire::AcpAttachEvent::Status {
+            seq: self.acp_transcript.next_private_seq(),
+            input_state,
+            queued,
+            acp_session_id,
+            detail,
+        }
+    }
+
+    pub(crate) fn push_acp_status_snapshot(&self, status_override: Option<&str>) {
+        let (input_state, queued, acp_session_id, detail) = {
+            let inner = self.lock();
+            let s = &inner.state;
+            let detail = Self::acp_status_detail(&inner, status_override);
+            (
+                s.input_state.unwrap_or(WireInputState::Unknown),
+                s.pending_interactive.len(),
+                s.acp_session_id.clone(),
+                detail,
+            )
+        };
+        self.acp_transcript
+            .push_status(input_state, queued, &acp_session_id, &detail);
     }
 
     pub(crate) fn interactive(&self) -> Option<Interactive> {
@@ -2591,7 +3077,8 @@ impl Host {
     }
 
     fn interactive_active(&self) -> bool {
-        self.lock().interactive.is_some()
+        let inner = self.lock();
+        inner.interactive.is_some() || inner.state.mode == Some(WireMode::Interactive)
     }
 
     /// Applies `f` to a copy of the durable state and publishes it after the
@@ -2618,6 +3105,88 @@ impl Host {
         self.commit_transition(CommitKind::Admission, |inner, next| f(inner, next), publish)
     }
 
+    fn acp_prospective_fits_admission_budget(next: &State) -> bool {
+        let mut prospective = next.clone();
+        let worst_id = prospective
+            .pending_interactive
+            .iter()
+            .map(|i| i.id.as_str())
+            .max_by_key(|s| {
+                sanctuary_wire::to_go_json_pretty(s)
+                    .map_or(s.len().saturating_mul(6), |v| v.len())
+            })
+            .unwrap_or("iq-00000000000000000000")
+            .to_owned();
+        let worst_source = prospective
+            .pending_interactive
+            .iter()
+            .map(|i| i.source.as_str())
+            .max_by_key(|s| {
+                sanctuary_wire::to_go_json_pretty(s)
+                    .map_or(s.len().saturating_mul(6), |v| v.len())
+            })
+            .unwrap_or("enqueue")
+            .to_owned();
+        let worst_sid = "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES);
+        prospective.acp_session_id = worst_sid.clone();
+        prospective.input_state = Some(WireInputState::Busy);
+        if let Some(finding) = prospective.starvation.as_mut() {
+            finding.oldest_age_ms = u64::MAX;
+        }
+        prospective.acp_inflight = Some(AcpInflightTurn {
+            item_id: worst_id,
+            item_rev: u64::MAX,
+            source: worst_source,
+            acp_session_id: worst_sid,
+            rpc_id: u64::MAX,
+            started_at: "2026-12-27T00:00:00.000000000Z".to_owned(),
+        });
+        serialized_state_len(&prospective).is_some_and(|n| n <= MAX_ADMISSION_STATE_BYTES)
+    }
+
+    /// Validates that an ACP seat's pending queue (either ordinary restored
+    /// queues OR post-reconciliation successor queues after `op_fence(release)`
+    /// removes the exact protected `(item_id, item_rev)`, clears `acp_inflight`,
+    /// and rebinds any active `starvation` finding to a surviving item ID) fits
+    /// within `MAX_ADMISSION_STATE_BYTES` with dual worst-case 6x-escaped
+    /// 256-byte SIDs (`HS-ACP-005`). Always preserves recovery admission when
+    /// the protected ambiguous turn is the only queued item.
+    fn acp_startup_fits_dispatch_budget(state: &State) -> bool {
+        let mut check = state.clone();
+        if let Some(inflight) = check.acp_inflight.take() {
+            check
+                .pending_interactive
+                .make_mut()
+                .retain(|i| !(i.id == inflight.item_id && i.rev == inflight.item_rev));
+            if check.pending_interactive.is_empty() {
+                return true;
+            }
+            if let Some(finding) = check.starvation.as_mut() {
+                let bound_removed = !check
+                    .pending_interactive
+                    .iter()
+                    .any(|i| i.id == finding.oldest_item_id);
+                if bound_removed
+                    && let Some(worst_id) = check
+                        .pending_interactive
+                        .iter()
+                        .map(|i| i.id.as_str())
+                        .max_by_key(|s| {
+                            sanctuary_wire::to_go_json_pretty(s)
+                                .map_or(s.len().saturating_mul(6), |v| v.len())
+                        })
+                {
+                    finding.oldest_item_id = worst_id.to_owned();
+                }
+                finding.oldest_age_ms = u64::MAX;
+            }
+        }
+        if check.pending_interactive.is_empty() {
+            return true;
+        }
+        compact_applied_to_fit(&mut check) && Self::acp_prospective_fits_admission_budget(&check)
+    }
+
     fn commit_transition<T>(
         &self,
         kind: CommitKind,
@@ -2636,14 +3205,40 @@ impl Host {
                 next.background_work = 0;
                 next.program_status = None;
                 let fits = compact_applied_to_fit(&mut next);
-                if kind == CommitKind::Admission && !fits {
+                if kind == CommitKind::Admission {
+                    if !fits {
+                        return Err(StoreError::StateCapacityExceeded.into());
+                    }
+                    // Exact serialized preflight for durable `State.acp_session_id`
+                    // + `State.acp_inflight` metadata (accounting for worst-case 6x
+                    // Go-JSON HTML escaping of BOTH 256-byte `acp_session_id` fields,
+                    // `item_id`, and `source`, including frozen empty-SID deferred
+                    // startup and SID growth across crash replacement, `HS-ACP-004`).
+                    if next.mode == Some(WireMode::Interactive)
+                        && next.interactive_backend == Some(WireInteractiveBackend::Acp)
+                        && !Self::acp_prospective_fits_admission_budget(&next)
+                    {
+                        return Err(StoreError::StateCapacityExceeded.into());
+                    }
+                } else if kind == CommitKind::AcpDispatch
+                    && (!fits
+                        || serialized_state_len(&next)
+                            .is_none_or(|n| n > MAX_ADMISSION_STATE_BYTES))
+                {
                     return Err(StoreError::StateCapacityExceeded.into());
                 }
                 let store = lock(&self.store);
                 let Some(store) = store.as_ref() else {
                     return Err(coded("host_unavailable"));
                 };
-                match store.write(&next) {
+                #[cfg(test)]
+                let write_res = match lock(&self.inject_next_write_error).take() {
+                    Some(err) => Err(err),
+                    None => store.write(&next),
+                };
+                #[cfg(not(test))]
+                let write_res = store.write(&next);
+                match write_res {
                     Ok(()) => {
                         if inner.safety_poisoned
                             && next.input_state == Some(WireInputState::Busy)
@@ -2686,12 +3281,22 @@ impl Host {
                         inner.state = next;
                     }
                     Err(
-                        e @ (StoreError::StateWriteFailed(_)
-                        | StoreError::StateSyncUnknown(_)
+                        e @ (StoreError::StateSyncUnknown(_)
                         | StoreError::StateUnreadable(_)
                         | StoreError::StateUpdateUnknown),
                     ) => {
                         inner.poisoned = true;
+                        inner.acp_retiring = true;
+                        return Err(e.into());
+                    }
+                    Err(e @ StoreError::StateWriteFailed(_)) => {
+                        // Restrict non-poisoning definite pre-rename failures strictly
+                        // to explicitly compensated transitions (`CommitKind::Recoverable`);
+                        // all ordinary/native transitions remain fail-closed (poisoned).
+                        if kind != CommitKind::Recoverable {
+                            inner.poisoned = true;
+                            inner.acp_retiring = true;
+                        }
                         return Err(e.into());
                     }
                     Err(e @ StoreError::StateCapacityExceeded)
@@ -2701,6 +3306,7 @@ impl Host {
                                 && inner.state.fence != Some(WireFence::Unknown)) =>
                     {
                         inner.poisoned = true;
+                        inner.acp_retiring = true;
                         return Err(e.into());
                     }
                     Err(e) => return Err(e.into()),
@@ -2832,6 +3438,32 @@ impl Host {
             state.interactive_delivery = None;
             state.tmux_session = String::new();
         }
+        let is_acp = cfg.mode == WireMode::Interactive
+            && cfg.interactive_backend == WireInteractiveBackend::Acp;
+        if is_acp {
+            // HS-ACP-004: refuse starting an ACP seat on persisted unresolved
+            // native PTY submissions (removes cross-backend ambiguous submit
+            // execution by construction).
+            if state.pending_pty_submit.is_some() || !state.pending_pty_submits.is_empty() {
+                return Err(coded("reconciliation_required"));
+            }
+            if let Some(raw_cmd) = cfg.cmd.as_deref() {
+                validate_structured_command(StructuredDriverKind::Acp, raw_cmd)?;
+            }
+            // Enforce dual-SID admission budget on restored queues—including
+            // post-reconciliation successor queues when `acp_inflight.is_some()`
+            // (`HS-ACP-005`), while preserving recovery admission when only the
+            // protected ambiguous turn is queued.
+            if !state.pending_interactive.is_empty()
+                && !Self::acp_startup_fits_dispatch_budget(&state)
+            {
+                return Err(StoreError::StateCapacityExceeded.into());
+            }
+        } else if state.acp_inflight.is_some() {
+            // HS-ACP-005: cross-backend restart with an unresolved ACP turn
+            // fails closed until reconciled on ACP or reset with `--fresh`.
+            return Err(coded("reconciliation_required"));
+        }
         state.epoch = state
             .epoch
             .checked_add(1)
@@ -2855,7 +3487,9 @@ impl Host {
         let mut startup_log = StartupLog { stamp, ..StartupLog::default() };
         if let Some(summary) = startup_summary {
             let previous = state.startup_attachments.replace(summary);
-            if !fits_admission_budget(&state) {
+            let ok_budget = fits_admission_budget(&state)
+                && (!is_acp || Self::acp_startup_fits_dispatch_budget(&state));
+            if !ok_budget {
                 let refused = std::mem::replace(&mut state.startup_attachments, previous);
                 startup_log.stamp = None;
                 if cfg.startup_attachments.is_some() && let Some(summary) = refused {
@@ -2895,6 +3529,16 @@ impl Host {
             self_token: self_token_from_env(),
             tls_host_public_key: std::sync::OnceLock::new(),
             keyed_id_seq: std::sync::atomic::AtomicU64::new(0),
+            acp_transcript: Arc::new(AcpTranscript::new()),
+            acp_candidate: Mutex::new(None),
+            acp_spawn_lock: tokio::sync::Mutex::new(()),
+            acp_freeze_waiters: watch::channel(0usize).0,
+            acp_published_this_lifetime: std::sync::atomic::AtomicBool::new(false),
+            acp_restart_attempts: Mutex::new(VecDeque::new()),
+            runner_gen_seq: std::sync::atomic::AtomicU64::new(0),
+            acp_human_seq: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            inject_next_write_error: Mutex::new(None),
             cfg,
         }))
     }
@@ -3047,10 +3691,23 @@ impl Host {
         // so a crash between claim and startup reconciliation cannot leave the
         // runner one epoch ahead of disk (Go `Open` parity).
         self.commit_transition(CommitKind::Startup, |_, _| Ok(()), |_, _| {})?;
-        let mode = self.lock().state.mode.unwrap_or_default();
+        let (mode, backend, start_frozen) = {
+            let s = &self.lock().state;
+            (
+                s.mode.unwrap_or_default(),
+                s.interactive_backend.unwrap_or_default(),
+                s.frozen,
+            )
+        };
         let mut healthy = true;
         if mode == WireMode::Interactive {
-            self.start_interactive().await?;
+            if backend == WireInteractiveBackend::Acp && start_frozen {
+                // HS-ACP-010: cold startup of a persisted `frozen == true` ACP
+                // seat MUST NOT spawn an unfrozen child; defer until `unfreeze`.
+                self.append_host_log("acp event=startup_deferred_frozen");
+            } else {
+                self.start_interactive().await?;
+            }
         } else {
             healthy = self.ensure_runner().await?;
         }
@@ -3060,19 +3717,30 @@ impl Host {
             CommitKind::Startup,
             |_, s| {
                 let mut g = guard_of(s);
-                let in_flight = unknown_in_flight(s);
-                if in_flight > 0 {
+                let unknown_headless = unknown_in_flight(s);
+                let unknown_total =
+                    unknown_headless.saturating_add(u32::from(s.acp_inflight.is_some()));
+                if unknown_total > 0 {
                     g = core::mark_fence_unknown(g);
+                    if s.acp_inflight.is_some()
+                        && g.input_state != InputState::SecurityStop
+                        && let Ok(next) = core::set_input_state(g, InputState::Unknown)
+                    {
+                        g = next;
+                    }
                 } else if let Ok(next) = core::reconcile_fence(g, healthy, 0) {
                     g = next;
                 }
-                if let Ok(next) = core::reconcile_input_state(g, healthy, in_flight) {
+                if let Ok(next) = core::reconcile_input_state(g, healthy, unknown_total) {
                     g = next;
                 }
                 if let Some(target) = explicit_input {
                     if target == WireInputState::SecurityStop {
                         g = core::trigger_security_stop(g);
-                    } else {
+                    } else if unknown_total == 0 {
+                        // HS-ACP-005: suppress synthetic `Idle` override for ALL
+                        // fixture adapters when `unknown_total > 0` so a recovery
+                        // host boots cleanly with `input_state = Unknown`.
                         g = core::set_input_state(g, target.into()).map_err(core_err)?;
                     }
                 }
@@ -3082,6 +3750,17 @@ impl Host {
                 {
                     s.wake_hooks.make_mut().push(hook);
                 }
+                // Revalidate the prospective ACP dual-SID dispatch budget against
+                // the FINAL startup state (including runner identity, attachment
+                // metadata, and automatic supervisor hook) for BOTH ordinary
+                // queues AND post-reconciliation successor queues (`HS-ACP-005`).
+                if s.mode == Some(WireMode::Interactive)
+                    && s.interactive_backend == Some(WireInteractiveBackend::Acp)
+                    && !s.pending_interactive.is_empty()
+                    && !Self::acp_startup_fits_dispatch_budget(s)
+                {
+                    return Err(StoreError::StateCapacityExceeded.into());
+                }
                 let queued = s
                     .records
                     .iter()
@@ -3090,7 +3769,7 @@ impl Host {
                 Ok((
                     s.fence == Some(WireFence::Unknown),
                     s.epoch,
-                    in_flight,
+                    unknown_total,
                     queued,
                 ))
             },
@@ -3098,6 +3777,13 @@ impl Host {
         )?;
         let selection = self.lock().state.selection.clone();
         let _ = sanctuary_store::write_selection_env(&self.cfg.state_dir, &selection);
+        if mode == WireMode::Interactive && backend == WireInteractiveBackend::Acp {
+            // Reconcile any persisted legacy `unstuck:*` items BEFORE any delivery
+            // tier (Tier-1 waiter or ACP dispatcher) can become eligible (`HS-ACP-004`).
+            let items = self.lock().state.pending_interactive.as_slice().to_vec();
+            self.drop_unbound_stale_unstuck_items(&items);
+            self.push_acp_status_snapshot(None);
+        }
         if startup_unknown.0 {
             let (_, epoch, in_flight, queued) = startup_unknown;
             self.fire_event(
@@ -3200,6 +3886,8 @@ impl Host {
             diagnostic_block: unstuck::ExampleBlock::default(),
             truncated_line: false,
         });
+        self.runner_gen_seq
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         Ok(!resp.exited)
     }
 
@@ -3373,10 +4061,552 @@ impl Host {
                 }
                 Interactive::Tmux(tmux)
             }
+            WireInteractiveBackend::Acp => {
+                let _spawn_guard = self.acp_spawn_lock.lock().await;
+                if self.has_unresolved_custody() {
+                    return Err(coded("acp_cleanup_failed"));
+                }
+                let acp_gen = self.next_acp_gen();
+                let fresh_session = self.cfg.fresh || self.cfg.fresh_acp_session;
+                let resume_session_id = if fresh_session {
+                    None
+                } else {
+                    let existing = self.lock().state.acp_session_id.clone();
+                    (!existing.is_empty()).then_some(existing)
+                };
+                let session = match self
+                    .spawn_acp_candidate(acp_gen, resume_session_id, fresh_session)
+                    .await
+                {
+                    Ok(session) => session,
+                    Err(err) => {
+                        if err.code() == "acp_cleanup_failed" {
+                            let pgid = self.registered_candidate_pgid(acp_gen);
+                            self.mark_unresolved_custody(pgid);
+                            self.trigger_shutdown();
+                        } else {
+                            self.register_acp_candidate(acp_gen, None);
+                        }
+                        return Err(err);
+                    }
+                };
+                let pid = session.pid();
+                let sid = session.session_id().to_owned();
+                let started_at = self.runner_started_at_for(pid).await;
+                let lifecycle = self.mode_freeze_lock.lock().await;
+                let promoted = self.try_promote_acp_candidate(acp_gen, true);
+                let publish_res = if promoted {
+                    self.commit_transition(
+                        CommitKind::Mandatory,
+                        |inner, s| {
+                            if self.is_shutting_down()
+                                || inner.acp_retiring
+                                || inner.unresolved_custody
+                                || inner.poisoned
+                                || s.stop_requested
+                                || !session.is_alive()
+                            {
+                                return Err(coded("host_unavailable"));
+                            }
+                            s.acp_session_id = sid.clone();
+                            s.runner_pid = pid;
+                            s.runner_started_at = started_at.clone();
+                            Ok(())
+                        },
+                        |inner, _| {
+                            inner.interactive = Some(Interactive::Acp(Arc::clone(&session)));
+                            self.acp_published_this_lifetime
+                                .store(true, std::sync::atomic::Ordering::Release);
+                        },
+                    )
+                } else {
+                    Err(coded("host_unavailable"))
+                };
+                if let Err(err) = publish_res {
+                    drop(lifecycle);
+                    if session.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await
+                        == CleanupStatus::Unresolved
+                    {
+                        self.mark_unresolved_custody(i32::try_from(pid).unwrap_or(0));
+                        self.trigger_shutdown();
+                        return Err(coded("acp_cleanup_failed"));
+                    }
+                    self.register_acp_candidate(acp_gen, None);
+                    return Err(err);
+                }
+                self.register_acp_candidate(acp_gen, None);
+                self.bump_interactive_gen();
+                drop(lifecycle);
+                return Ok(());
+            }
         };
         self.lock().interactive = Some(interactive);
         self.bump_interactive_gen();
         Ok(())
+    }
+
+    fn next_acp_gen(&self) -> u64 {
+        let mut inner = self.lock();
+        let next = inner.acp_gen_seq.wrapping_add(1);
+        inner.acp_gen_seq = if next == 0 { 1 } else { next };
+        inner.acp_gen_seq
+    }
+
+    /// Spawns one candidate structured session behind `StructuredBackend` under
+    /// runtime-agnostic `StructuredCandidateCustody` (`HS-ACP-002`, `HS-ACP-006`)
+    /// without holding `Host::inner` or `mode_freeze_lock`.
+    async fn spawn_acp_candidate(
+        &self,
+        acp_gen: u64,
+        resume_session_id: Option<String>,
+        fresh_session: bool,
+    ) -> Result<Arc<dyn StructuredBackend>, TransportError> {
+        let raw_cmd = self
+            .cfg
+            .cmd
+            .as_deref()
+            .ok_or_else(|| coded("invalid_interactive_command"))?
+            .to_owned();
+        let child_home = (!self.cfg.home_dir.as_os_str().is_empty())
+            .then(|| self.cfg.home_dir.to_string_lossy().into_owned());
+        let child_token = self.self_token.as_ref().map(|t| t.as_str().to_owned());
+        let log_path = self.host_log_path();
+        let log_lock = self.host_log.clone();
+        let on_log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(move |line: &str| {
+            let _guard = lock(&log_lock);
+            let _ = append_bounded_log(&log_path, line, MAX_HOST_LOG_BYTES);
+        });
+        let weak_perm = self.self_ref.clone();
+        let on_permission_declined: Arc<dyn Fn(String) + Send + Sync> =
+            Arc::new(move |detail: String| {
+                if let Some(host) = weak_perm.upgrade() {
+                    let epoch = host.lock().state.epoch;
+                    host.fire_event(
+                        "intervention_needed",
+                        &format!("acp:permission_declined:{epoch}:{acp_gen}"),
+                        &detail,
+                    );
+                }
+            });
+        let weak_cand = self.self_ref.clone();
+        let register_candidate: CandidateRegisterFn = Arc::new(move |cand| {
+            if let Some(host) = weak_cand.upgrade() {
+                host.register_acp_candidate(acp_gen, cand);
+            }
+        });
+        let workdir = if self.cfg.workspace.as_os_str().is_empty() {
+            std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+        } else {
+            self.cfg.workspace.clone()
+        };
+        // Establish durable pre-spawn custody (`0600` `custody.unresolved` + fsync)
+        // BEFORE spawning any ACP child so `ENOSPC` during later teardown or
+        // forced daemon termination can NEVER drop the seat's admission interlock
+        // (`HS-ACP-010`). Cleared ONLY after confirmed extinction on clean teardown.
+        {
+            let store = lock(&self.store);
+            let Some(store) = store.as_ref() else {
+                return Err(coded("host_unavailable"));
+            };
+            store.arm_custody(&format!("gen={acp_gen}"))?;
+        }
+        let sink: Arc<dyn StructuredEventSink> = self.acp_transcript.clone();
+        spawn_structured_backend(
+            StructuredDriverKind::Acp,
+            StructuredSpawnSpec {
+                generation: acp_gen,
+                raw_cmd,
+                workdir,
+                execution: self.cfg.execution.clone(),
+                home_dir: child_home,
+                self_token: child_token,
+                resume_session_id,
+                fresh_session,
+                sink,
+                on_log,
+                on_permission_declined,
+                register_candidate,
+                host_shutdown: self.shutdown_rx(),
+                handshake_timeout: acp::ACP_HANDSHAKE_TIMEOUT,
+                cancel_grace: acp::ACP_TURN_CANCEL_GRACE,
+            },
+        )
+        .await
+    }
+
+    /// Generation-bound crash-restart supervisor for `watch_workload` (`HS-ACP-006`).
+    /// Returns `true` if `watch_workload` should continue watching (e.g., child
+    /// restarted, deferred while frozen, or superseded by a newer generation),
+    /// or `false` if the host has entered shutdown.
+    pub(crate) async fn handle_acp_child_exit(&self, expected_acp_gen: u64) -> bool {
+        let (dead_session, frozen_now) = {
+            let _lifecycle = self.mode_freeze_lock.lock().await;
+            let inner = self.lock();
+            if self.is_shutting_down()
+                || inner.state.stop_requested
+                || inner.acp_retiring
+                || inner.unresolved_custody
+                || inner.poisoned
+            {
+                return false;
+            }
+            match inner.interactive.as_ref() {
+                Some(Interactive::Acp(cur)) if cur.generation() == expected_acp_gen => {
+                    if cur.is_alive() {
+                        return true;
+                    }
+                    (Arc::clone(cur), inner.state.frozen)
+                }
+                _ => return true,
+            }
+        };
+        if dead_session.stop_graceful(Duration::from_millis(500)).await == CleanupStatus::Unresolved
+        {
+            self.mark_unresolved_custody(i32::try_from(dead_session.pid()).unwrap_or(0));
+            self.trigger_shutdown();
+            self.append_host_log(&format!(
+                "acp event=child_cleanup_unresolved acp_gen={expected_acp_gen}"
+            ));
+            self.acp_transcript.push_system_notice(
+                "error",
+                "acp_cleanup_failed: exited ACP process group cleanup unresolved; shutting down",
+            );
+            self.push_acp_status_snapshot(Some("unavailable"));
+            return false;
+        }
+        self.append_host_log(&format!(
+            "acp event=child_exited acp_gen={expected_acp_gen} frozen={frozen_now}"
+        ));
+        if frozen_now {
+            self.acp_transcript.push_system_notice(
+                "warn",
+                "ACP child exited while frozen; restart deferred until unfreeze",
+            );
+            self.push_acp_status_snapshot(Some("frozen"));
+            // Wait until unfreeze (which spawns a fresh ACP generation) or shutdown.
+            let mut shutdown = self.shutdown_rx();
+            let mut gen_rx = self.interactive_gen();
+            loop {
+                let current_frozen = {
+                    let inner = self.lock();
+                    if self.is_shutting_down()
+                        || inner.state.stop_requested
+                        || inner.acp_retiring
+                        || inner.unresolved_custody
+                        || inner.poisoned
+                    {
+                        return false;
+                    }
+                    let same_gen = matches!(
+                        inner.interactive.as_ref(),
+                        Some(Interactive::Acp(c)) if c.generation() == expected_acp_gen
+                    );
+                    if !same_gen {
+                        return true;
+                    }
+                    inner.state.frozen
+                };
+                if !current_frozen {
+                    break;
+                }
+                tokio::select! {
+                    () = crate::util::until_true(&mut shutdown) => return false,
+                    res = gen_rx.changed() => {
+                        if res.is_err() {
+                            return false;
+                        }
+                        return true;
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(100)) => {}
+                }
+            }
+        } else {
+            self.acp_transcript.push_system_notice(
+                "warn",
+                "ACP child exited unexpectedly; attempting restart",
+            );
+            self.push_acp_status_snapshot(Some("restarting"));
+        }
+
+        let mut shutdown = self.shutdown_rx();
+        let mut gen_rx = self.interactive_gen();
+        let mut freeze_rx = self.acp_freeze_waiters.subscribe();
+        loop {
+            // Yield immediately to any active `op_freeze_at` before taking `acp_spawn_lock`.
+            if *freeze_rx.borrow() > 0 {
+                tokio::select! {
+                    _ = freeze_rx.wait_for(|n| *n == 0) => {}
+                    () = crate::util::until_true(&mut shutdown) => return false,
+                    res = gen_rx.changed() => return res.is_ok(),
+                }
+                let frozen_after = {
+                    let inner = self.lock();
+                    if self.is_shutting_down()
+                        || inner.state.stop_requested
+                        || inner.acp_retiring
+                        || inner.unresolved_custody
+                        || inner.poisoned
+                    {
+                        return false;
+                    }
+                    inner.state.frozen
+                };
+                if frozen_after {
+                    return true;
+                }
+            }
+
+            // Serialize budget selection, backoff, slot reservation, and candidate
+            // spawn under `acp_spawn_lock` (total lock order: `acp_spawn_lock ->
+            // mode_freeze_lock -> inner`, `HS-ACP-006`, `HS-ACP-010`).
+            let spawn_guard = self.acp_spawn_lock.lock().await;
+            let pre_check = {
+                let _lifecycle = self.mode_freeze_lock.lock().await;
+                let inner = self.lock();
+                if self.is_shutting_down()
+                    || inner.state.stop_requested
+                    || inner.acp_retiring
+                    || inner.unresolved_custody
+                    || inner.poisoned
+                {
+                    return false;
+                }
+                let same_gen = matches!(
+                    inner.interactive.as_ref(),
+                    Some(Interactive::Acp(cur)) if cur.generation() == expected_acp_gen
+                );
+                if !same_gen || inner.state.frozen {
+                    return true;
+                }
+                *freeze_rx.borrow() > 0
+            };
+            if pre_check {
+                drop(spawn_guard);
+                continue;
+            }
+            let attempts_before = self.acp_restart_attempts_in_window();
+            if attempts_before >= acp::ACP_RESTART_BACKOFF_MS.len() {
+                self.trigger_shutdown();
+                drop(spawn_guard);
+                self.append_host_log(
+                    "acp event=restart_budget_exhausted attempts=3 window_s=60",
+                );
+                self.acp_transcript.push_system_notice(
+                    "error",
+                    "acp_unavailable: ACP restart budget exhausted (3 attempts in 60s)",
+                );
+                self.push_acp_status_snapshot(Some("unavailable"));
+                return false;
+            }
+            let delay_ms = acp::ACP_RESTART_BACKOFF_MS[attempts_before];
+            let interrupted_by_freeze = tokio::select! {
+                () = tokio::time::sleep(Duration::from_millis(delay_ms)) => false,
+                _ = freeze_rx.wait_for(|n| *n > 0) => true,
+                () = crate::util::until_true(&mut shutdown) => {
+                    drop(spawn_guard);
+                    return false;
+                }
+                res = gen_rx.changed() => {
+                    drop(spawn_guard);
+                    return res.is_ok();
+                }
+            };
+            if interrupted_by_freeze {
+                drop(spawn_guard);
+                continue;
+            }
+
+            let (new_acp_gen, resume_sid) = {
+                let _lifecycle = self.mode_freeze_lock.lock().await;
+                let inner = self.lock();
+                if self.is_shutting_down()
+                    || inner.state.stop_requested
+                    || inner.acp_retiring
+                    || inner.unresolved_custody
+                    || inner.poisoned
+                {
+                    return false;
+                }
+                let same_gen = matches!(
+                    inner.interactive.as_ref(),
+                    Some(Interactive::Acp(cur)) if cur.generation() == expected_acp_gen
+                );
+                if !same_gen || inner.state.frozen {
+                    return true;
+                }
+                if *freeze_rx.borrow() > 0 {
+                    drop(inner);
+                    drop(_lifecycle);
+                    drop(spawn_guard);
+                    continue;
+                }
+                let sid = (!inner.state.acp_session_id.is_empty())
+                    .then(|| inner.state.acp_session_id.clone());
+                drop(inner);
+                (self.next_acp_gen(), sid)
+            };
+            let Some(attempt_num) = self.consume_acp_restart_slot() else {
+                // Retire BEFORE releasing `spawn_guard` (`HS-ACP-006`).
+                self.trigger_shutdown();
+                drop(spawn_guard);
+                self.append_host_log(
+                    "acp event=restart_budget_exhausted attempts=3 window_s=60",
+                );
+                self.acp_transcript.push_system_notice(
+                    "error",
+                    "acp_unavailable: ACP restart budget exhausted (3 attempts in 60s)",
+                );
+                self.push_acp_status_snapshot(Some("unavailable"));
+                return false;
+            };
+            match self.spawn_acp_candidate(new_acp_gen, resume_sid, false).await {
+                Ok(new_session) => {
+                    let pid = new_session.pid();
+                    let sid = new_session.session_id().to_owned();
+                    let started_at = self.runner_started_at_for(pid).await;
+                    let lifecycle = self.mode_freeze_lock.lock().await;
+                    // Atomically transfer ownership from unpublished candidate
+                    // custody BEFORE persistence (`HS-ACP-006`, `HS-ACP-010`):
+                    // mutually exclusive with `abort_acp_candidate`.
+                    let promoted = self.try_promote_acp_candidate(new_acp_gen, true);
+                    let publish_res = if promoted {
+                        self.commit_transition(
+                            CommitKind::Mandatory,
+                            |inner, s| {
+                                if self.is_shutting_down()
+                                    || inner.acp_retiring
+                                    || inner.unresolved_custody
+                                    || inner.poisoned
+                                    || s.stop_requested
+                                {
+                                    return Ok(false);
+                                }
+                                if s.frozen
+                                    || !new_session.is_alive()
+                                    || !matches!(
+                                        inner.interactive.as_ref(),
+                                        Some(Interactive::Acp(cur)) if cur.generation() == expected_acp_gen
+                                    )
+                                {
+                                    return Ok(false);
+                                }
+                                s.acp_session_id = sid.clone();
+                                s.runner_pid = pid;
+                                s.runner_started_at = started_at.clone();
+                                Ok(true)
+                            },
+                            |inner, published| {
+                                if *published {
+                                    inner.interactive =
+                                        Some(Interactive::Acp(Arc::clone(&new_session)));
+                                    self.acp_published_this_lifetime
+                                        .store(true, std::sync::atomic::Ordering::Release);
+                                }
+                            },
+                        )
+                    } else {
+                        Ok(false)
+                    };
+                    match publish_res {
+                        Ok(true) => {
+                            self.register_acp_candidate(new_acp_gen, None);
+                            self.bump_interactive_gen();
+                            drop(lifecycle);
+                            drop(spawn_guard);
+                            self.acp_transcript
+                                .push_system_notice("info", "ACP child restarted");
+                            self.push_acp_status_snapshot(None);
+                            self.wake.notify_one();
+                            return true;
+                        }
+                        Ok(false) => {
+                            drop(lifecycle);
+                            if new_session.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await
+                                == CleanupStatus::Unresolved
+                            {
+                                self.mark_unresolved_custody(i32::try_from(pid).unwrap_or(0));
+                                self.trigger_shutdown();
+                                drop(spawn_guard);
+                                self.append_host_log(
+                                    "acp event=restart_candidate_cleanup_unresolved",
+                                );
+                                self.acp_transcript.push_system_notice(
+                                    "error",
+                                    "acp_cleanup_failed: aborted restart candidate cleanup unresolved",
+                                );
+                                return false;
+                            }
+                            self.register_acp_candidate(new_acp_gen, None);
+                            drop(spawn_guard);
+                            if *freeze_rx.borrow() > 0 {
+                                continue;
+                            }
+                            return !self.is_shutting_down()
+                                && !self.is_poisoned()
+                                && !self.has_unresolved_custody();
+                        }
+                        Err(err) => {
+                            self.trigger_shutdown();
+                            drop(lifecycle);
+                            self.append_host_log(&format!(
+                                "acp event=restart_commit_failed err={}",
+                                err.code()
+                            ));
+                            if new_session.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await
+                                == CleanupStatus::Unresolved
+                            {
+                                self.mark_unresolved_custody(i32::try_from(pid).unwrap_or(0));
+                            } else {
+                                self.register_acp_candidate(new_acp_gen, None);
+                            }
+                            drop(spawn_guard);
+                            return false;
+                        }
+                    }
+                }
+                Err(err) if err.code() == "acp_cleanup_failed" => {
+                    // Retain custody, persist interlock, poison supervision, and refuse replacement (`HS-ACP-002`, `HS-ACP-010`).
+                    let pgid = self.registered_candidate_pgid(new_acp_gen);
+                    self.mark_unresolved_custody(pgid);
+                    self.trigger_shutdown();
+                    drop(spawn_guard);
+                    self.append_host_log(&format!(
+                        "acp event=restart_candidate_cleanup_unresolved attempt={attempt_num}"
+                    ));
+                    self.acp_transcript.push_system_notice(
+                        "error",
+                        "acp_cleanup_failed: ACP restart candidate cleanup unresolved; shutting down",
+                    );
+                    self.push_acp_status_snapshot(Some("unavailable"));
+                    return false;
+                }
+                Err(err) if err.code() == "acp_auth_required" => {
+                    // Retire BEFORE releasing `spawn_guard` (`HS-ACP-006`).
+                    self.register_acp_candidate(new_acp_gen, None);
+                    self.trigger_shutdown();
+                    drop(spawn_guard);
+                    self.append_host_log("acp event=restart_aborted_auth_required");
+                    self.acp_transcript.push_system_notice(
+                        "error",
+                        "acp_auth_required: authentication required; shutting down",
+                    );
+                    self.push_acp_status_snapshot(Some("unavailable"));
+                    return false;
+                }
+                Err(err) => {
+                    self.register_acp_candidate(new_acp_gen, None);
+                    drop(spawn_guard);
+                    self.append_host_log(&format!(
+                        "acp event=restart_attempt_failed attempt={attempt_num} err={}",
+                        err.code()
+                    ));
+                    self.acp_transcript.push_system_notice(
+                        "warn",
+                        &format!("ACP restart attempt failed: {}", err.code()),
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn runner_exited(&self) -> Option<watch::Receiver<bool>> {
@@ -3385,9 +4615,17 @@ impl Host {
 
     /// Final teardown: stop workloads, release the runner, remove sockets.
     pub(crate) async fn close(&self) {
+        self.lock().acp_retiring = true;
+        self.drain_acp_lifecycle().await;
         self.stop_ingress().await;
         if let Some(Interactive::Native(session)) = self.interactive() {
             let _ = session.stop(Duration::from_secs(2)).await;
+        }
+        if let Some(Interactive::Acp(session)) = self.interactive()
+            && session.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await == CleanupStatus::Unresolved
+        {
+            self.mark_unresolved_custody(i32::try_from(session.pid()).unwrap_or(0));
+            self.append_host_log("acp event=close_cleanup_unresolved");
         }
         {
             let mut link = self.runner.lock().await;
@@ -3403,10 +4641,23 @@ impl Host {
         }
         let _ = self.retry_quarantine().await;
         let _ = self.retry_unquarantine().await;
-        // Unlink host.sock while still holding host.lock, then release the
-        // lock deterministically even if tasks still hold `Arc<Host>` clones.
+        // Unlink host.sock while still holding host.lock, then clear pre-armed
+        // `custody.unresolved` and release the lock deterministically ONLY when
+        // process-group custody is confirmed extinct (`HS-ACP-010`).
         let _ = std::fs::remove_file(&self.cfg.host_socket);
-        drop(lock(&self.store).take());
+        if !self.has_unresolved_custody() {
+            let clear_res = {
+                let store = lock(&self.store);
+                store.as_ref().map(|s| s.clear_custody())
+            };
+            if matches!(clear_res, Some(Err(_))) {
+                self.mark_unresolved_custody(0);
+                self.append_host_log("acp event=close_custody_clear_failed");
+            }
+        }
+        if !self.has_unresolved_custody() {
+            drop(lock(&self.store).take());
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -3800,6 +5051,7 @@ impl Host {
             return match interactive {
                 Interactive::Native(s) => s.is_alive(),
                 Interactive::Tmux(t) => t.is_alive().await,
+                Interactive::Acp(a) => a.is_alive(),
             };
         }
         let execution = self.lock().state.execution.clone();
@@ -4057,7 +5309,7 @@ impl Host {
         reserve_preempt: bool,
         coalesce_key: &str,
         preserve_prompt: bool,
-    ) -> Result<Option<(DeliveryClaimToken, Interactive, Option<u64>)>, TransportError> {
+    ) -> Result<Option<PreemptAction>, TransportError> {
         let (_, reservation) = self.enqueue_interactive_inner(
             explicit_id,
             source,
@@ -4086,7 +5338,7 @@ impl Host {
         preserve_prompt: bool,
         internal_origin: Option<InternalNoticeOrigin>,
         settle_reminder_now: Option<u64>,
-    ) -> Result<(bool, Option<(DeliveryClaimToken, Interactive, Option<u64>)>), TransportError> {
+    ) -> Result<(bool, Option<PreemptAction>), TransportError> {
         let prompt = if preserve_prompt || !coalesce_key.is_empty() {
             if prompt.trim().is_empty() {
                 return Err(coded("empty_prompt"));
@@ -4121,7 +5373,7 @@ impl Host {
             internal_origin: internal_origin.clone(),
         };
         let mut revoked_claim = false;
-        let mut preempt_reservation: Option<(DeliveryClaimToken, Interactive, Option<u64>)> = None;
+        let mut preempt_reservation: Option<PreemptAction> = None;
         let enqueued = self.commit_admission_then(
             |inner, s| {
                 if let Some(origin) = internal_origin.as_ref()
@@ -4136,7 +5388,12 @@ impl Host {
                         e.id == item.id
                             && (!e.coalesce_key.is_empty()
                                 || (explicit_id.is_some()
-                                    && e.internal_origin != item.internal_origin))
+                                    && (e.internal_origin != item.internal_origin
+                                        || is_acp_protected_item(
+                                            s,
+                                            e,
+                                            inner.active_claim.as_ref(),
+                                        ))))
                     }) {
                         return Err(coded("request_conflict"));
                     }
@@ -4167,6 +5424,12 @@ impl Host {
                             }
                             (Some(_), None) | (None, Some(_)) => false,
                             (None, None) => {
+                                if is_acp_protected_item(s, e, inner.active_claim.as_ref()) {
+                                    // HS-ACP-005: never mutate or upgrade an in-flight ACP revision.
+                                    // Conflicting explicit IDs fail closed below (`request_conflict`);
+                                    // non-conflicting incoming notices allocate an independent successor.
+                                    return false;
+                                }
                                 e.id == item.id
                                     || (is_reminder && e.source == source)
                                     || (e.prompt == prompt && (!is_ingress || e.source == source))
@@ -4419,31 +5682,50 @@ impl Host {
                 }
                 inner.burst_last_at = Some(now_mono);
                 inner.prune_tracking();
-                if reserve_preempt
-                    && interrupt
-                    && let Some(interactive @ Interactive::Native(_)) = inner.interactive.clone()
-                    && Self::wait_delivery_admitted(&inner.state)
-                    && inner.waiters.is_empty()
-                    && inner.active_claim.is_none()
-                    && self.pty_delivery_allowed(inner, now_mono)
-                    && let Some(token) = inner.next_claim_token()
-                {
-                    let expected_epoch = match &interactive {
-                        Interactive::Native(s) => Some(s.current_input_epoch()),
-                        Interactive::Tmux(_) => None,
-                    };
-                    inner.active_claim = Some(ActiveDeliveryClaim {
-                        token: token.0,
-                        kind: ClaimKind::Preempt,
-                        items: vec![(final_id.clone(), final_rev)],
-                        consumer_id: None,
-                        delivery_id: None,
-                        workload_epoch: inner.workload_epoch,
-                        attach_input_seq: inner.attach_input_seq,
-                        program_status_seq: inner.program_status_seq,
-                        revoked: false,
-                    });
-                    preempt_reservation = Some((token, interactive, expected_epoch));
+                if reserve_preempt && interrupt {
+                    if let Some(Interactive::Acp(acp)) = inner.interactive.clone()
+                        && let Some(inflight) = inner.state.acp_inflight.as_ref()
+                        && let Some(claim) = inner.active_claim.as_ref()
+                        && claim.kind == ClaimKind::Acp
+                        && claim.delivery_id.as_deref()
+                            == Some(
+                                format!("acp-{}-{}", acp.generation(), inflight.rpc_id).as_str(),
+                            )
+                    {
+                        preempt_reservation = Some(PreemptAction::AcpCancel {
+                            acp_gen: acp.generation(),
+                            rpc_id: inflight.rpc_id,
+                            session: acp,
+                        });
+                    } else if let Some(interactive @ Interactive::Native(_)) =
+                        inner.interactive.clone()
+                        && Self::wait_delivery_admitted(&inner.state)
+                        && inner.waiters.is_empty()
+                        && inner.active_claim.is_none()
+                        && self.pty_delivery_allowed(inner, now_mono)
+                        && let Some(token) = inner.next_claim_token()
+                    {
+                        let expected_input_epoch = match &interactive {
+                            Interactive::Native(s) => Some(s.current_input_epoch()),
+                            Interactive::Tmux(_) | Interactive::Acp(_) => None,
+                        };
+                        inner.active_claim = Some(ActiveDeliveryClaim {
+                            token: token.0,
+                            kind: ClaimKind::Preempt,
+                            items: vec![(final_id.clone(), final_rev)],
+                            consumer_id: None,
+                            delivery_id: None,
+                            workload_epoch: inner.workload_epoch,
+                            attach_input_seq: inner.attach_input_seq,
+                            program_status_seq: inner.program_status_seq,
+                            revoked: false,
+                        });
+                        preempt_reservation = Some(PreemptAction::Native {
+                            token,
+                            interactive,
+                            expected_input_epoch,
+                        });
+                    }
                 }
             },
         )?
@@ -4454,11 +5736,127 @@ impl Host {
         if revoked_claim {
             self.bump_native_input_epoch();
         }
-        if preempt_reservation.is_none() {
+        if !matches!(preempt_reservation, Some(PreemptAction::Native { .. })) {
             self.notify_waiters();
             self.wake.notify_one();
         }
         Ok((true, preempt_reservation))
+    }
+
+    /// Admits a human prompt from an attached `acp` client directly into the
+    /// unified durable queue (`HS-ACP-004`, `HS-ACP-008`).
+    ///
+    /// Preserves raw whitespace (rejecting whitespace-only with `empty_prompt`),
+    /// never silently deduplicates repeat identical human submissions, enforces
+    /// non-reentrant `check_attach_admitted_state` atomically inside commit, and
+    /// respects `MAX_PENDING_ITEMS` / `MAX_PENDING_BYTES`.
+    pub(crate) fn enqueue_acp_human_prompt(
+        &self,
+        text: &str,
+    ) -> Result<(String, u64), TransportError> {
+        // Evaluate live attach admission BEFORE semantic prompt validation so
+        // frozen/locked/security-stopped/stopped guards ALWAYS take precedence
+        // over soft `empty_prompt` refusals (`HS-ACP-008`).
+        self.check_attach_admitted()?;
+        if text.trim().is_empty() {
+            return Err(coded("empty_prompt"));
+        }
+        self.check_input_guard("human", text)?;
+        let now_rfc3339 = util::now_rfc3339();
+        let now_mono = Instant::now();
+        let seq = self
+            .acp_human_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .wrapping_add(1);
+        let initial_id = format!("human-{}-{seq}", util::now_nanos());
+        let (final_id, final_rev) = self.commit_admission_then(
+            |inner, s| {
+                Self::check_attach_admitted_state(s)?;
+                if s.mode != Some(WireMode::Interactive)
+                    || s.interactive_backend != Some(WireInteractiveBackend::Acp)
+                {
+                    return Err(coded("attach_unsupported"));
+                }
+                let mut id = initial_id.clone();
+                while s.pending_interactive.iter().any(|e| e.id == id) {
+                    let extra = self
+                        .acp_human_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    id = format!("human-{}-{extra}", util::now_nanos());
+                }
+                let final_rev = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
+                s.item_rev_seq = final_rev;
+                let item = InteractiveQueueItem {
+                    id: id.clone(),
+                    source: "human".to_owned(),
+                    prompt: text.to_owned(),
+                    created_at: now_rfc3339.clone(),
+                    urgent: false,
+                    interrupt: false,
+                    first_pending_at: now_rfc3339.clone(),
+                    rev: final_rev,
+                    coalesce_key: String::new(),
+                    coalesced_count: 0,
+                    internal_origin: None,
+                };
+                let q = s.pending_interactive.make_mut();
+                q.push(item);
+                let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
+                if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
+                    return Err(coded("queue_capacity_exceeded"));
+                }
+                Ok((id, final_rev))
+            },
+            |inner, (final_id, final_rev)| {
+                inner.item_rev_next = inner.item_rev_next.max(*final_rev);
+                inner.item_revs.insert(final_id.clone(), *final_rev);
+                inner
+                    .first_pending_origin
+                    .insert(final_id.clone(), (now_mono, 0));
+                if inner.burst_first_at.is_none() {
+                    inner.burst_first_at = Some(now_mono);
+                }
+                inner.burst_last_at = Some(now_mono);
+                inner.prune_tracking();
+            },
+        )?;
+        self.push_acp_status_snapshot(None);
+        self.notify_waiters();
+        self.wake.notify_one();
+        Ok((final_id, final_rev))
+    }
+
+    /// Re-validates attach admission and atomically captures `(acp_gen, rpc_id)`
+    /// and `Arc<dyn StructuredBackend>` matching the active claim's exact generation
+    /// to request generation-bound turn cancellation (`HS-ACP-007`).
+    pub(crate) fn cancel_active_acp_turn_from_attach(&self) -> Result<bool, TransportError> {
+        let target = {
+            let inner = self.lock();
+            Self::check_attach_admitted_state(&inner.state)?;
+            if let Some(Interactive::Acp(acp)) = inner.interactive.as_ref()
+                && let Some(inflight) = inner.state.acp_inflight.as_ref()
+                && let Some(claim) = inner.active_claim.as_ref()
+                && claim.kind == ClaimKind::Acp
+                && claim.delivery_id.as_deref()
+                    == Some(format!("acp-{}-{}", acp.generation(), inflight.rpc_id).as_str())
+            {
+                Some((Arc::clone(acp), acp.generation(), inflight.rpc_id))
+            } else {
+                None
+            }
+        };
+        if let Some((acp, acp_gen, rpc_id)) = target {
+            let cancelled = acp.cancel_turn(acp_gen, rpc_id);
+            if cancelled {
+                self.append_host_log(&format!(
+                    "acp event=attach_cancel acp_gen={acp_gen} rpc_id={rpc_id}"
+                ));
+            }
+            Ok(cancelled)
+        } else {
+            Ok(false)
+        }
     }
 
     /// Queues an unstuck text/continue `payload` for rule `rule_id`, bound to
@@ -4583,10 +5981,25 @@ impl Host {
         }
         let _ = self.commit_transition(
             CommitKind::Mandatory,
-            |_, s| {
-                s.pending_interactive
-                    .make_mut()
-                    .retain(|i| !stale.contains(&i.id));
+            |inner, s| {
+                let inflight = s
+                    .acp_inflight
+                    .as_ref()
+                    .map(|t| (t.item_id.clone(), t.item_rev));
+                let active_claim = inner.active_claim.as_ref();
+                s.pending_interactive.make_mut().retain(|i| {
+                    let protected = inflight
+                        .as_ref()
+                        .is_some_and(|(id, rev)| *id == i.id && *rev == i.rev)
+                        || active_claim.is_some_and(|claim| {
+                            claim.kind == ClaimKind::Acp
+                                && claim
+                                    .items
+                                    .iter()
+                                    .any(|(id, rev)| *id == i.id && *rev == i.rev)
+                        });
+                    !stale.contains(&i.id) || protected
+                });
                 Ok(())
             },
             |inner, _| {
@@ -4768,16 +6181,20 @@ impl Host {
         if !Self::wait_delivery_admitted(&inner.state)
             || inner.state.pending_interactive.is_empty()
             || inner.active_claim.is_some()
+            || inner.state.acp_inflight.is_some()
         {
             return WaitClaim::None;
         }
+        let is_acp_backend =
+            inner.state.interactive_backend == Some(WireInteractiveBackend::Acp);
         let mut items: Vec<_> = inner
             .state
             .pending_interactive
             .iter()
             .filter(|item| {
                 !inner.submit_uncertain_items.contains(&item.id)
-                    && (!inner.safety_poisoned || !item.source.starts_with(UNSTUCK_SOURCE_PREFIX))
+                    && ((!inner.safety_poisoned && !is_acp_backend)
+                        || !item.source.starts_with(UNSTUCK_SOURCE_PREFIX))
             })
             .cloned()
             .collect();
@@ -5088,10 +6505,25 @@ impl Host {
         }
         let _ = self.commit_transition(
             CommitKind::Mandatory,
-            |_, s| {
-                s.pending_interactive
-                    .make_mut()
-                    .retain(|i| !stale.contains(&i.id));
+            |inner, s| {
+                let inflight = s
+                    .acp_inflight
+                    .as_ref()
+                    .map(|t| (t.item_id.clone(), t.item_rev));
+                let active_claim = inner.active_claim.as_ref();
+                s.pending_interactive.make_mut().retain(|i| {
+                    let protected = inflight
+                        .as_ref()
+                        .is_some_and(|(id, rev)| *id == i.id && *rev == i.rev)
+                        || active_claim.is_some_and(|claim| {
+                            claim.kind == ClaimKind::Acp
+                                && claim
+                                    .items
+                                    .iter()
+                                    .any(|(id, rev)| *id == i.id && *rev == i.rev)
+                        });
+                    !stale.contains(&i.id) || protected
+                });
                 Ok(())
             },
             |inner, _| {
@@ -5155,6 +6587,9 @@ impl Host {
         let Some((interactive, sampled_epoch)) = self.interactive_with_epoch() else {
             return Ok(false);
         };
+        if let Interactive::Acp(acp) = interactive {
+            return self.flush_acp(acp).await;
+        }
         let (items, cooling_down, counters) = {
             let inner = self.lock();
             if inner.workload_epoch != sampled_epoch {
@@ -5702,7 +7137,7 @@ impl Host {
             .iter()
             .map(|(id, rev)| (id.as_str(), *rev))
             .collect();
-        self.commit_transition(
+        if let Err(err) = self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
                 s.pending_interactive.make_mut().retain(|i| {
@@ -5744,7 +7179,20 @@ impl Host {
                 inner.last_delivery_error = None;
                 inner.prune_tracking();
             },
-        )?;
+        ) {
+            // Enter already reached the native PTY: preserve full submission
+            // uncertainty BEFORE `claim_guard` releases `active_claim` so live
+            // delivery can NEVER re-claim the already-submitted revision.
+            {
+                let mut inner = self.lock();
+                for (id, _) in &claimed_revs {
+                    inner.uncertain_items.insert(id.clone());
+                    inner.submit_uncertain_items.insert(id.clone());
+                }
+                inner.last_delivery_error = Some(err.code().to_owned());
+            }
+            return Err(err);
+        }
         claim_guard.disarm();
         Ok(true)
     }
@@ -5752,6 +7200,493 @@ impl Host {
     // -----------------------------------------------------------------------
     // Control operations
     // -----------------------------------------------------------------------
+
+    /// Structured zero-cognition turn dispatch & settlement (`HS-ACP-004`,
+    /// `HS-ACP-005`) over the runtime-agnostic [`StructuredBackend`] seam.
+    /// Acquires `ClaimKind::Acp` and persists `State.acp_inflight` atomically
+    /// BEFORE submitting the turn, and settles strictly per the exhaustive
+    /// [`TurnOutcome`] classification table.
+    pub(crate) async fn flush_acp(&self, acp: Arc<dyn StructuredBackend>) -> Result<bool, TransportError> {
+        let current_items = self.lock().state.pending_interactive.as_slice().to_vec();
+        self.drop_unbound_stale_unstuck_items(&current_items);
+        let acp_gen = acp.generation();
+        let sid = acp.session_id().to_owned();
+        if validate_acp_session_id(&sid).is_err() {
+            return Err(coded("acp_protocol_error"));
+        }
+        let started_at = util::now_rfc3339();
+        let mut claimed_token: Option<DeliveryClaimToken> = None;
+        let dispatched = match self.commit_transition(
+            CommitKind::AcpDispatch,
+            |inner, s| {
+                if self.is_shutting_down() || inner.acp_retiring || inner.unresolved_custody {
+                    return Ok(None);
+                }
+                let live_same = matches!(
+                    inner.interactive.as_ref(),
+                    Some(Interactive::Acp(cur)) if cur.generation() == acp_gen && cur.is_alive()
+                );
+                if !live_same
+                    || !inner.waiters.is_empty()
+                    || inner.active_claim.is_some()
+                    || self.effective_interactive_delivery(s) != WireInteractiveDelivery::Auto
+                    || s.acp_inflight.is_some()
+                {
+                    return Ok(None);
+                }
+                if core::admit_delivery(guard_of(s)).is_err() {
+                    return Ok(None);
+                }
+                let Some(item) = s
+                    .pending_interactive
+                    .iter()
+                    .find(|i| {
+                        !inner.uncertain_items.contains(&i.id)
+                            && !inner.submit_uncertain_items.contains(&i.id)
+                            && !i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
+                    })
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                if item.rev == 0 {
+                    return Err(coded("state_corrupt"));
+                }
+                if inner.claim_token_next == u64::MAX {
+                    return Err(coded("sequence_exhausted"));
+                }
+                // Allocate per-generation turn sequence strictly after all guards
+                // pass so idle wakeups never burn RPC IDs (`HS-ACP-004`).
+                let rpc_id = acp.allocate_turn_seq();
+                if rpc_id == 0 {
+                    return Err(coded("sequence_exhausted"));
+                }
+                let next_g =
+                    core::set_input_state(guard_of(s), InputState::Busy).map_err(core_err)?;
+                apply_guard(s, next_g);
+                s.acp_inflight = Some(AcpInflightTurn {
+                    item_id: item.id.clone(),
+                    item_rev: item.rev,
+                    source: item.source.clone(),
+                    acp_session_id: sid.clone(),
+                    rpc_id,
+                    started_at: started_at.clone(),
+                });
+                Ok(Some((item, rpc_id)))
+            },
+            |inner, item_opt| {
+                if let Some((item, rpc_id)) = item_opt
+                    && let Some(token) = inner.next_claim_token()
+                {
+                    let rpc_id = *rpc_id;
+                    acp.register_turn(rpc_id);
+                    inner.active_claim = Some(ActiveDeliveryClaim {
+                        token: token.0,
+                        kind: ClaimKind::Acp,
+                        items: vec![(item.id.clone(), item.rev)],
+                        consumer_id: None,
+                        delivery_id: Some(format!("acp-{acp_gen}-{rpc_id}")),
+                        workload_epoch: inner.workload_epoch,
+                        attach_input_seq: inner.attach_input_seq,
+                        program_status_seq: inner.program_status_seq,
+                        revoked: false,
+                    });
+                    claimed_token = Some(token);
+                }
+            },
+        ) {
+            Ok(item) => item,
+            Err(err) => {
+                let note = format!("acp_dispatch_blocked: {}", err.code());
+                let newly_logged = {
+                    let mut inner = self.lock();
+                    let changed = inner.last_delivery_error.as_deref() != Some(note.as_str());
+                    if changed {
+                        inner.last_delivery_error = Some(note.clone());
+                    }
+                    changed
+                };
+                if newly_logged {
+                    self.append_host_log(&format!(
+                        "acp event=dispatch_commit_failed acp_gen={acp_gen} err={}",
+                        err.code()
+                    ));
+                    self.acp_transcript.push_system_notice("error", &note);
+                }
+                return Err(err);
+            }
+        };
+        let Some((item, rpc_id)) = dispatched else {
+            return Ok(false);
+        };
+        let Some(token) = claimed_token else {
+            acp.unregister_turn(rpc_id);
+            return Ok(false);
+        };
+        let token_id = token.0;
+        let mut claim_guard = LocalClaimGuard::new(self, token);
+        let turn_id = format!("t-{acp_gen}-{rpc_id}");
+        self.acp_transcript
+            .push_turn_start(&turn_id, &item.source, &item.prompt);
+        self.push_acp_status_snapshot(Some("busy"));
+
+        let outcome = acp
+            .submit_turn(SubmitTurn {
+                turn_id: turn_id.clone(),
+                rpc_id,
+                origin: TurnOrigin::from_source(&item.source),
+                source: item.source.clone(),
+                text: item.prompt.clone(),
+            })
+            .await;
+        acp.unregister_turn(rpc_id);
+
+        match outcome {
+            TurnOutcome::Completed { stop_reason } => self.settle_acp_success(
+                &mut claim_guard,
+                token_id,
+                acp_gen,
+                rpc_id,
+                &item,
+                &turn_id,
+                &stop_reason,
+            ),
+            TurnOutcome::Cancelled => self.settle_acp_success(
+                &mut claim_guard,
+                token_id,
+                acp_gen,
+                rpc_id,
+                &item,
+                &turn_id,
+                "cancelled",
+            ),
+            TurnOutcome::Indeterminate { code, detail } => {
+                self.settle_acp_indeterminate(
+                    &mut claim_guard,
+                    token_id,
+                    acp_gen,
+                    rpc_id,
+                    &item,
+                    code,
+                    &detail,
+                );
+                Ok(false)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_acp_success(
+        &self,
+        claim_guard: &mut LocalClaimGuard<'_>,
+        token_id: u64,
+        acp_gen: u64,
+        rpc_id: u64,
+        item: &InteractiveQueueItem,
+        turn_id: &str,
+        stop_reason: &str,
+    ) -> Result<bool, TransportError> {
+        enum SuccessCommit {
+            Settled,
+            Retired,
+            Stale,
+        }
+        let now_mono = Instant::now();
+        let now_wall = util::now_ms();
+        let expected_delivery_id = format!("acp-{acp_gen}-{rpc_id}");
+        let commit_res = self.commit_transition(
+            CommitKind::Recoverable,
+            |inner, s| {
+                let owns_claim = inner.active_claim.as_ref().is_some_and(|c| {
+                    c.token == token_id
+                        && c.kind == ClaimKind::Acp
+                        && c.delivery_id.as_deref() == Some(expected_delivery_id.as_str())
+                        && c.items.len() == 1
+                        && c.items[0].0 == item.id
+                        && c.items[0].1 == item.rev
+                });
+                let matches_inflight = s.acp_inflight.as_ref().is_some_and(|t| {
+                    t.item_id == item.id && t.item_rev == item.rev && t.rpc_id == rpc_id
+                });
+                if !owns_claim || !matches_inflight {
+                    return Ok((SuccessCommit::Stale, Vec::new()));
+                }
+                // HS-ACP-005: once signal shutdown/retirement begins, NEVER
+                // settle a late reply as completed or emit `TurnEnd`; route to
+                // indeterminate settlement instead.
+                if self.is_shutting_down() || inner.acp_retiring {
+                    return Ok((SuccessCommit::Retired, Vec::new()));
+                }
+                s.pending_interactive
+                    .make_mut()
+                    .retain(|i| !(i.id == item.id && i.rev == item.rev));
+                s.acp_inflight = None;
+                // Preserve current fence as-is (including any concurrent `Held` fence).
+                let g = guard_of(s);
+                let next_g = if matches!(
+                    g.input_state,
+                    InputState::SecurityStop | InputState::Unknown
+                ) || s.security_stopped
+                {
+                    g
+                } else {
+                    core::set_input_state(g, InputState::Idle).map_err(core_err)?
+                };
+                apply_guard(s, next_g);
+                let mut merged = Vec::new();
+                let _ = reconcile_unprotected_interactive_in_state(
+                    s,
+                    None,
+                    &inner.uncertain_items,
+                    &inner.submit_uncertain_items,
+                    &inner.first_pending_origin,
+                    now_mono,
+                    now_wall,
+                    &mut merged,
+                );
+                reconcile_starvation_after_interactive_prune(
+                    s,
+                    &inner.first_pending_origin,
+                    now_mono,
+                    now_wall,
+                );
+                Ok((SuccessCommit::Settled, merged))
+            },
+            |inner, (outcome, merged)| {
+                if matches!(outcome, SuccessCommit::Settled) {
+                    if !merged.is_empty() {
+                        apply_reconciled_tracking(inner, merged, now_mono);
+                    }
+                    if inner
+                        .active_claim
+                        .as_ref()
+                        .is_some_and(|c| c.token == token_id)
+                    {
+                        inner.active_claim = None;
+                    }
+                    inner.last_delivery_error = None;
+                    inner.prune_tracking();
+                }
+            },
+        );
+        match commit_res {
+            Ok((SuccessCommit::Settled, _)) => {
+                claim_guard.disarm();
+                // HS-ACP-005: emit TurnEnd strictly AFTER durable settlement commit succeeds.
+                self.acp_transcript.push_turn_end(turn_id, stop_reason, "");
+                self.push_acp_status_snapshot(None);
+                self.notify_waiters();
+                self.wake.notify_one();
+                Ok(true)
+            }
+            Ok((SuccessCommit::Retired, _)) => {
+                self.settle_acp_indeterminate(
+                    claim_guard,
+                    token_id,
+                    acp_gen,
+                    rpc_id,
+                    item,
+                    "acp_shutdown",
+                    "host retired before turn settlement",
+                );
+                Ok(false)
+            }
+            Ok((SuccessCommit::Stale, _)) => Ok(false),
+            Err(err) => {
+                self.append_host_log(&format!(
+                    "acp event=settlement_commit_failed acp_gen={acp_gen} rpc_id={rpc_id} uncertain={} poisoned={} err={}",
+                    is_uncertain_store_error(&err),
+                    self.is_poisoned(),
+                    err.code()
+                ));
+                if is_uncertain_store_error(&err) || self.is_poisoned() {
+                    // HS-ACP-005: `StateUpdateUnknown` / `StateSyncUnknown` poisons host,
+                    // retires ACP supervision, establishes fail-closed in-memory guard,
+                    // and prohibits both resend and `TurnEnd`!
+                    {
+                        let mut inner = self.lock();
+                        inner.poisoned = true;
+                        inner.acp_retiring = true;
+                        let mut g = core::mark_fence_unknown(guard_of(&inner.state));
+                        if g.input_state != InputState::SecurityStop
+                            && !inner.state.security_stopped
+                            && let Ok(next) = core::set_input_state(g, InputState::Unknown)
+                        {
+                            g = next;
+                        }
+                        apply_guard(&mut inner.state, g);
+                        if inner
+                            .active_claim
+                            .as_ref()
+                            .is_some_and(|c| c.token == token_id)
+                        {
+                            inner.active_claim = None;
+                        }
+                    }
+                    claim_guard.disarm();
+                    self.acp_transcript.push_system_notice(
+                        "error",
+                        &format!(
+                            "host storage uncertain after turn settlement ({}); host poisoned",
+                            err.code()
+                        ),
+                    );
+                    self.trigger_shutdown();
+                } else {
+                    self.settle_acp_indeterminate(
+                        claim_guard,
+                        token_id,
+                        acp_gen,
+                        rpc_id,
+                        item,
+                        "settlement_write_failed",
+                        &err.to_string(),
+                    );
+                }
+                Err(err)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn settle_acp_indeterminate(
+        &self,
+        claim_guard: &mut LocalClaimGuard<'_>,
+        token_id: u64,
+        acp_gen: u64,
+        rpc_id: u64,
+        item: &InteractiveQueueItem,
+        code: &str,
+        detail: &str,
+    ) {
+        let expected_delivery_id = format!("acp-{acp_gen}-{rpc_id}");
+        let err_note = format!("{code}: {detail}");
+        let commit_res = self.commit_transition(
+            CommitKind::Recoverable,
+            |inner, s| {
+                let owns_claim = inner.active_claim.as_ref().is_some_and(|c| {
+                    c.token == token_id
+                        && c.kind == ClaimKind::Acp
+                        && c.delivery_id.as_deref() == Some(expected_delivery_id.as_str())
+                        && c.items.len() == 1
+                        && c.items[0].0 == item.id
+                        && c.items[0].1 == item.rev
+                });
+                let matches_inflight = s.acp_inflight.as_ref().is_some_and(|t| {
+                    t.item_id == item.id && t.item_rev == item.rev && t.rpc_id == rpc_id
+                });
+                if !owns_claim || !matches_inflight {
+                    return Ok(None);
+                }
+                let mut g = core::mark_fence_unknown(guard_of(s));
+                if g.input_state != InputState::SecurityStop
+                    && !s.security_stopped
+                    && let Ok(next) = core::set_input_state(g, InputState::Unknown)
+                {
+                    g = next;
+                }
+                apply_guard(s, g);
+                inner.last_delivery_error = Some(err_note.clone());
+                Ok(Some(s.epoch))
+            },
+            |inner, settled| {
+                if settled.is_some()
+                    && inner
+                        .active_claim
+                        .as_ref()
+                        .is_some_and(|c| c.token == token_id)
+                {
+                    inner.active_claim = None;
+                }
+            },
+        );
+        match commit_res {
+            Ok(Some(epoch)) => {
+                claim_guard.disarm();
+                self.append_host_log(&format!(
+                    "acp event=turn_indeterminate acp_gen={acp_gen} item_id={} item_rev={} rpc_id={rpc_id} code={code} detail={detail}",
+                    item.id, item.rev
+                ));
+                self.acp_transcript
+                    .push_system_notice("error", &format!("{code}: {detail}"));
+                self.push_acp_status_snapshot(Some("unknown"));
+                self.fire_event(
+                    "intervention_needed",
+                    &format!("acp:indeterminate:{epoch}:{rpc_id}"),
+                    &format!(
+                        "ACP turn {} (rev={}, rpc_id={rpc_id}) ended indeterminately ({code}: {detail}); fence=unknown until operator release",
+                        item.id, item.rev
+                    ),
+                );
+            }
+            Ok(None) => {
+                self.append_host_log(&format!(
+                    "acp event=turn_indeterminate_stale acp_gen={acp_gen} item_id={} item_rev={} rpc_id={rpc_id} code={code}",
+                    item.id, item.rev
+                ));
+            }
+            Err(err) => {
+                // Failed to persist `fence=Unknown`: establish fail-closed in-memory
+                // guard, poison storage & retire ACP supervision, and report storage
+                // failure truthfully instead of falsely claiming durable `fence=unknown`.
+                let (still_ours, epoch) = {
+                    let mut inner = self.lock();
+                    let ours = inner.active_claim.as_ref().is_some_and(|c| {
+                        c.token == token_id
+                            && c.kind == ClaimKind::Acp
+                            && c.delivery_id.as_deref() == Some(expected_delivery_id.as_str())
+                    });
+                    if ours {
+                        inner.active_claim = None;
+                        inner.poisoned = true;
+                        inner.acp_retiring = true;
+                        let mut g = core::mark_fence_unknown(guard_of(&inner.state));
+                        if g.input_state != InputState::SecurityStop
+                            && !inner.state.security_stopped
+                            && let Ok(next) = core::set_input_state(g, InputState::Unknown)
+                        {
+                            g = next;
+                        }
+                        apply_guard(&mut inner.state, g);
+                        inner.last_delivery_error = Some(format!(
+                            "storage_failure_persisting_unknown ({}): {code}: {detail}",
+                            err.code()
+                        ));
+                    }
+                    (ours, inner.state.epoch)
+                };
+                claim_guard.disarm();
+                if !still_ours {
+                    return;
+                }
+                self.append_host_log(&format!(
+                    "acp event=turn_indeterminate_persist_failed acp_gen={acp_gen} item_id={} item_rev={} rpc_id={rpc_id} code={code} store_err={}",
+                    item.id,
+                    item.rev,
+                    err.code()
+                ));
+                self.acp_transcript.push_system_notice(
+                    "error",
+                    &format!(
+                        "host storage failed ({}) while persisting indeterminate turn ({code}); host poisoned",
+                        err.code()
+                    ),
+                );
+                self.push_acp_status_snapshot(Some("unavailable"));
+                self.fire_event(
+                    "intervention_needed",
+                    &format!("acp:indeterminate_persist_failed:{epoch}:{rpc_id}"),
+                    &format!(
+                        "ACP turn {} (rev={}, rpc_id={rpc_id}) indeterminate ({code}) AND durable persistence failed ({}); host poisoned",
+                        item.id,
+                        item.rev,
+                        err.code()
+                    ),
+                );
+                self.trigger_shutdown();
+            }
+        }
+    }
 
     pub(crate) async fn op_enqueue(&self, req: &Request) -> Result<Vec<i64>, TransportError> {
         self.op_enqueue_with_source(req, "enqueue").await
@@ -5814,37 +7749,61 @@ impl Host {
                 &notice.coalesce_key,
                 notice.preserve_prompt,
             )?;
-            if let Some((token, interactive, expected)) = preempt {
-                let _preempt_guard = LocalClaimGuard::new(self, token);
-                let write_timeout = if self.cfg.io_timeout.is_zero() {
-                    Duration::from_secs(5)
-                } else {
-                    self.cfg.io_timeout
-                };
-                match &interactive {
-                    Interactive::Native(s) => {
-                        if let Some(exp) = expected {
-                            // Hold `ClaimKind::Preempt` until the PTY writer
-                            // thread confirms `<Esc>` was written or cancelled.
-                            if let Err(err) =
-                                s.send_keys_confirmed("<Esc>", exp, write_timeout).await
-                            {
-                                self.append_host_log(&format!(
-                                    "interrupt event=preempt_esc_failed err={}",
-                                    err.code()
-                                ));
+            if let Some(action) = preempt {
+                match action {
+                    PreemptAction::Native {
+                        token,
+                        interactive,
+                        expected_input_epoch,
+                    } => {
+                        let _preempt_guard = LocalClaimGuard::new(self, token);
+                        let write_timeout = if self.cfg.io_timeout.is_zero() {
+                            Duration::from_secs(5)
+                        } else {
+                            self.cfg.io_timeout
+                        };
+                        match &interactive {
+                            Interactive::Native(s) => {
+                                if let Some(exp) = expected_input_epoch {
+                                    // Hold `ClaimKind::Preempt` until the PTY writer
+                                    // thread confirms `<Esc>` was written or cancelled.
+                                    if let Err(err) =
+                                        s.send_keys_confirmed("<Esc>", exp, write_timeout).await
+                                    {
+                                        self.append_host_log(&format!(
+                                            "interrupt event=preempt_esc_failed err={}",
+                                            err.code()
+                                        ));
+                                    }
+                                }
                             }
+                            Interactive::Tmux(_) => {
+                                self.append_host_log(
+                                    "interrupt event=tmux_preempt_held_unmediated",
+                                );
+                            }
+                            Interactive::Acp(_) => {}
                         }
+                        drop(_preempt_guard);
                     }
-                    Interactive::Tmux(_) => {
-                        self.append_host_log("interrupt event=tmux_preempt_held_unmediated");
+                    PreemptAction::AcpCancel {
+                        session,
+                        acp_gen,
+                        rpc_id,
+                    } => {
+                        session.cancel_turn(acp_gen, rpc_id);
+                        self.append_host_log(&format!(
+                            "acp event=interrupt_cancel acp_gen={acp_gen} rpc_id={rpc_id}"
+                        ));
                     }
                 }
-                drop(_preempt_guard);
             } else if notice.interrupt
                 && matches!(self.lock().interactive, Some(Interactive::Tmux(_)))
             {
                 self.append_host_log("interrupt event=tmux_preempt_held_unmediated");
+            }
+            if self.is_acp_backend() {
+                self.push_acp_status_snapshot(None);
             }
             return Ok(Vec::new());
         }
@@ -5962,14 +7921,100 @@ impl Host {
 
     pub(crate) async fn op_fence(&self, release: bool) -> Result<(), TransportError> {
         if release && self.lock().state.fence == Some(WireFence::Unknown) {
+            if self.lock().state.acp_inflight.is_some() {
+                // HS-ACP-005: explicit operator reconciliation of an ambiguous
+                // ACP turn. Require zero unknown headless records, no actively
+                // executing ACP turn claim, and a healthy ACP child.
+                if unknown_in_flight(&self.snapshot()) != 0 {
+                    return Err(coded("reconciliation_required"));
+                }
+                if !self.runner_is_healthy().await {
+                    return Err(coded("runner_unhealthy"));
+                }
+                let now_mono = Instant::now();
+                let now_wall = util::now_ms();
+                let reconciled = self.commit_transition(
+                    CommitKind::Mandatory,
+                    |inner, s| {
+                        if s.fence != Some(WireFence::Unknown) {
+                            return Ok(None);
+                        }
+                        if unknown_in_flight(s) != 0 {
+                            return Err(coded("reconciliation_required"));
+                        }
+                        if inner
+                            .active_claim
+                            .as_ref()
+                            .is_some_and(|c| c.kind == ClaimKind::Acp)
+                        {
+                            return Err(coded("reconciliation_required"));
+                        }
+                        if self.is_shutting_down()
+                            || inner.acp_retiring
+                            || !matches!(
+                                inner.interactive.as_ref(),
+                                Some(Interactive::Acp(a)) if a.is_alive()
+                            )
+                        {
+                            return Err(coded("runner_unhealthy"));
+                        }
+                        let Some(inflight) = s.acp_inflight.take() else {
+                            return Ok(None);
+                        };
+                        s.pending_interactive
+                            .make_mut()
+                            .retain(|i| !(i.id == inflight.item_id && i.rev == inflight.item_rev));
+                        let mut g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
+                        if g.input_state == InputState::Unknown {
+                            g = core::reconcile_input_state(g, true, 0).map_err(core_err)?;
+                        } else if g.input_state == InputState::Busy {
+                            g = core::set_input_state(g, InputState::Idle).map_err(core_err)?;
+                        }
+                        apply_guard(s, g);
+                        reconcile_starvation_after_interactive_prune(
+                            s,
+                            &inner.first_pending_origin,
+                            now_mono,
+                            now_wall,
+                        );
+                        Ok(Some(inflight))
+                    },
+                    |inner, reconciled| {
+                        if reconciled.is_some() {
+                            inner.prune_tracking();
+                            inner.last_delivery_error = None;
+                        }
+                    },
+                )?;
+                if let Some(inflight) = reconciled {
+                    self.acp_transcript.push_system_notice(
+                        "info",
+                        &format!(
+                            "reconciled ambiguous turn {} (rev={}, rpc_id={}); fence reopened",
+                            inflight.item_id, inflight.item_rev, inflight.rpc_id
+                        ),
+                    );
+                    self.push_acp_status_snapshot(Some("ready"));
+                    self.notify_waiters();
+                    self.wake.notify_one();
+                    return Ok(());
+                }
+            }
             if self.poll_runner_output(true).await {
                 return Ok(());
             }
             // If zero unknown records remain in flight, allow verified
             // reconciliation of a healthy runner via `core::reconcile_fence`.
-            if unknown_in_flight(&self.snapshot()) == 0 && self.runner_is_healthy().await {
+            let snap = self.snapshot();
+            if unknown_in_flight(&snap) == 0
+                && snap.acp_inflight.is_none()
+                && self.runner_is_healthy().await
+            {
                 let reconciled = self.commit(|_, s| {
-                    if s.fence != Some(WireFence::Unknown) || unknown_in_flight(s) != 0 {
+                    if s.fence != Some(WireFence::Unknown)
+                        || unknown_in_flight(s) != 0
+                        || s.acp_inflight.is_some()
+                    {
                         return Ok(false);
                     }
                     let g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
@@ -5977,6 +8022,9 @@ impl Host {
                     Ok(g.fence == Fence::Open)
                 })?;
                 if reconciled {
+                    if self.is_acp_backend() {
+                        self.push_acp_status_snapshot(None);
+                    }
                     self.notify_waiters();
                     self.wake.notify_one();
                     return Ok(());
@@ -6005,6 +8053,9 @@ impl Host {
                 queued,
             ))
         })?;
+        if self.is_acp_backend() {
+            self.push_acp_status_snapshot(None);
+        }
         if held_notice.0 {
             let (_, epoch, seq, queued) = held_notice;
             self.fire_event(
@@ -6024,7 +8075,7 @@ impl Host {
     }
 
     pub(crate) fn op_observe(&self, offset: i64) -> (RunnerResponse, bool, i64) {
-        let (base, end, start, data_headless, native, instance, epoch, pid, writes) = {
+        let (base, end, start, data_headless, native, is_acp, instance, epoch, pid, writes) = {
             let inner = self.lock();
             let base = inner.output_base;
             let end = base + i64::try_from(inner.output_log.len()).unwrap_or(0);
@@ -6034,7 +8085,9 @@ impl Host {
                 Some(Interactive::Native(session)) => Some(session.clone()),
                 _ => None,
             };
-            let data_headless = if native.is_none() {
+            let is_acp = inner.state.mode == Some(WireMode::Interactive)
+                && inner.state.interactive_backend == Some(WireInteractiveBackend::Acp);
+            let data_headless = if native.is_none() && !is_acp {
                 inner.output_log[from..].to_vec()
             } else {
                 Vec::new()
@@ -6045,15 +8098,19 @@ impl Host {
                 start,
                 data_headless,
                 native,
+                is_acp,
                 inner.state.runner_instance.clone(),
                 inner.state.epoch,
                 inner.state.runner_pid,
                 inner.runner_writes,
             )
         };
-        let (data, is_native) = match native {
-            Some(session) => (session.replay(), true),
-            None => (data_headless, false),
+        let (data, keep_tail) = if is_acp {
+            (self.acp_transcript.render_plain_tail(), true)
+        } else if let Some(session) = native {
+            (session.replay(), true)
+        } else {
+            (data_headless, false)
         };
         (
             RunnerResponse {
@@ -6070,18 +8127,58 @@ impl Host {
                 writes,
                 ..RunnerResponse::default()
             },
-            is_native,
+            keep_tail,
             start,
         )
     }
 
     /// `stop`: core `request_stop`, stop runner (term -> SIGTERM -> SIGKILL)
-    /// and any native PTY child, then exit the host loop.
+    /// and any native PTY or ACP child, then exit the host loop.
     pub(crate) async fn op_stop(&self) -> Result<RunnerResponse, TransportError> {
-        self.commit(|_, s| {
-            apply_guard(s, core::request_stop(guard_of(s)));
-            Ok(())
-        })?;
+        let lifecycle = self.mode_freeze_lock.lock().await;
+        // Publish `acp_retiring = true` atomically ONLY after `request_stop`
+        // persists durably so a definite pre-publication `StateWriteFailed`
+        // cannot strand an active ACP seat. If persistence fails UNCERTAINLY
+        // (`StateUpdateUnknown`/`StateSyncUnknown`), route through fail-closed
+        // teardown & custody drain while preserving the original error (`HS-ACP-010`).
+        let commit_err = self
+            .commit_transition(
+                CommitKind::Recoverable,
+                |_, s| {
+                    apply_guard(s, core::request_stop(guard_of(s)));
+                    Ok(())
+                },
+                |inner, ()| {
+                    inner.acp_retiring = true;
+                },
+            )
+            .err();
+        if let Some(err) = commit_err {
+            if !is_uncertain_store_error(&err) && !self.is_poisoned() {
+                return Err(err);
+            }
+            self.abort_acp_candidate();
+            if let Some(Interactive::Native(session)) = self.interactive() {
+                let _ = session.stop(Duration::from_secs(3)).await;
+            }
+            if let Some(Interactive::Acp(session)) = self.interactive()
+                && session.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await == CleanupStatus::Unresolved
+            {
+                self.mark_unresolved_custody(i32::try_from(session.pid()).unwrap_or(0));
+                self.append_host_log("acp event=uncertain_stop_cleanup_unresolved");
+            }
+            if let Some(Interactive::Tmux(tmux)) = self.interactive()
+                && self.cfg.cmd.is_some()
+            {
+                let _ = tmux.stop().await;
+            }
+            self.stop_ingress().await;
+            drop(lifecycle);
+            self.drain_acp_lifecycle().await;
+            self.trigger_shutdown();
+            return Err(err);
+        }
+        self.abort_acp_candidate();
         let mut result = RunnerResponse {
             code: "stopped".to_owned(),
             ..RunnerResponse::default()
@@ -6097,12 +8194,26 @@ impl Host {
         if let Some(Interactive::Native(session)) = self.interactive() {
             session.stop(Duration::from_secs(3)).await?;
         }
+        if let Some(Interactive::Acp(session)) = self.interactive()
+            && session.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await == CleanupStatus::Unresolved
+        {
+            self.mark_unresolved_custody(i32::try_from(session.pid()).unwrap_or(0));
+            self.append_host_log("acp event=stop_cleanup_unresolved");
+        }
         if let Some(Interactive::Tmux(tmux)) = self.interactive()
-            && self.cfg.cmd.is_some() {
-                let _ = tmux.stop().await;
-            }
+            && self.cfg.cmd.is_some()
+        {
+            let _ = tmux.stop().await;
+        }
         self.stop_ingress().await;
+        // Drop `mode_freeze_lock` BEFORE draining `acp_spawn_lock` to preserve
+        // total lock order `acp_spawn_lock -> mode_freeze_lock -> inner` (`HS-ACP-010`).
+        drop(lifecycle);
+        self.drain_acp_lifecycle().await;
         self.trigger_shutdown();
+        if self.has_unresolved_custody() {
+            return Err(coded("acp_cleanup_failed"));
+        }
         Ok(result)
     }
 
@@ -6305,6 +8416,14 @@ impl Host {
         core::check_not_frozen(guard_of(&s)).map_err(core_err)?;
         self.check_external(&s, features(&s).live_mode_switch)?;
         let current = s.mode.unwrap_or_default();
+        let current_is_acp = current == WireMode::Interactive
+            && s.interactive_backend == Some(WireInteractiveBackend::Acp);
+        let target_is_acp =
+            mode == WireMode::Interactive && backend == WireInteractiveBackend::Acp;
+        if current_is_acp || target_is_acp {
+            // HS-ACP-001: v1 does not support live runtime mode switches to or from `acp`.
+            return Err(coded("unsupported_mode_switch"));
+        }
         if current == mode
             && (mode == WireMode::Headless || s.interactive_backend == Some(backend))
         {
@@ -6370,17 +8489,16 @@ impl Host {
             self.start_interactive().await?;
         } else {
             self.ensure_runner().await?;
+            self.bump_interactive_gen();
         }
         self.wake.notify_one();
         Ok(())
     }
 
-    /// Guard check for native PTY `attach` admission and live input frames:
-    /// refuses `security_stopped`, `session_stopped`, `session_frozen`, and
-    /// `access_locked` / disabled `external_attach`.
-    pub(crate) fn check_attach_admitted(&self) -> Result<(), TransportError> {
-        let inner = self.lock();
-        let s = &inner.state;
+    /// Non-reentrant guard check for `attach` admission and live input/prompt/cancel
+    /// frames: refuses `security_stopped`, `session_stopped`, `session_frozen`, and
+    /// `access_locked` / disabled `external_attach` (`HS-ACP-008`).
+    pub(crate) fn check_attach_admitted_state(s: &State) -> Result<(), TransportError> {
         check_not_stopped(s)?;
         core::check_not_frozen(guard_of(s)).map_err(core_err)?;
         let feats = features(s);
@@ -6388,6 +8506,11 @@ impl Host {
             return Err(coded("access_locked"));
         }
         Ok(())
+    }
+
+    pub(crate) fn check_attach_admitted(&self) -> Result<(), TransportError> {
+        let inner = self.lock();
+        Self::check_attach_admitted_state(&inner.state)
     }
 
     /// Confines WakeHook `target_socket` destinations to trusted Curator Host
@@ -7140,6 +9263,116 @@ impl Host {
         reason: &str,
         expected_epoch: Option<u64>,
     ) -> Result<(), TransportError> {
+        let pre = self.snapshot();
+        if let Some(exp) = expected_epoch
+            && pre.epoch != exp
+        {
+            return Err(coded("stale_session"));
+        }
+        if pre.mode == Some(WireMode::Interactive)
+            && pre.interactive_backend == Some(WireInteractiveBackend::Acp)
+        {
+            // Pre-validate before asserting freeze intent so a spurious freeze
+            // on an already-frozen seat cannot abort a legitimate concurrent unfreeze.
+            core::freeze_session(guard_of(&pre)).map_err(core_err)?;
+            let _freeze_intent = self.enter_freeze_intent();
+            self.abort_acp_candidate();
+            // Total lock order: `acp_spawn_lock -> mode_freeze_lock -> inner`.
+            // Guarantees any unpublished restart candidate is terminated and
+            // reaped (or marked unresolved) BEFORE `frozen=true` commits (`HS-ACP-006`, `HS-ACP-010`).
+            let _spawn_guard = self.acp_spawn_lock.lock().await;
+            let mut lifecycle = self.mode_freeze_lock.lock().await;
+            let snap = self.snapshot();
+            if let Some(exp) = expected_epoch
+                && snap.epoch != exp
+            {
+                return Err(coded("stale_session"));
+            }
+            if self.has_unresolved_custody() {
+                return Err(coded("acp_cleanup_failed"));
+            }
+            if self.is_poisoned() {
+                return Err(coded("host_storage_unavailable"));
+            }
+            core::freeze_session(guard_of(&snap)).map_err(core_err)?;
+            // HS-ACP-010: serialize `SIGSTOP` with live-to-terminating transition
+            // under custody lock. If the published generation transitioned to
+            // `Terminating`/`Extinct` before `SIGSTOP` (`pause_group() == Ok(false)`),
+            // drop `mode_freeze_lock` (retaining `_spawn_guard`), REQUIRE confirmed
+            // cleanup before acknowledging `frozen = true`, and re-acquire `mode_freeze_lock`.
+            let candidate_acp = match self.interactive() {
+                Some(Interactive::Acp(acp)) => Some(acp),
+                _ => None,
+            };
+            let (acp_session, stored_pids) = if let Some(acp) = candidate_acp {
+                if acp.pause_group()? {
+                    let pids = if acp.pid() > 1 {
+                        vec![acp.pid()]
+                    } else {
+                        Vec::new()
+                    };
+                    (Some(acp), pids)
+                } else {
+                    drop(lifecycle);
+                    if acp.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await
+                        == CleanupStatus::Unresolved
+                    {
+                        self.mark_unresolved_custody(i32::try_from(acp.pid()).unwrap_or(0));
+                        self.trigger_shutdown();
+                        return Err(coded("acp_cleanup_failed"));
+                    }
+                    lifecycle = self.mode_freeze_lock.lock().await;
+                    let snap2 = self.snapshot();
+                    if let Some(exp) = expected_epoch
+                        && snap2.epoch != exp
+                    {
+                        return Err(coded("stale_session"));
+                    }
+                    if self.has_unresolved_custody() {
+                        return Err(coded("acp_cleanup_failed"));
+                    }
+                    if self.is_poisoned() {
+                        return Err(coded("host_storage_unavailable"));
+                    }
+                    core::freeze_session(guard_of(&snap2)).map_err(core_err)?;
+                    (None, Vec::new())
+                }
+            } else {
+                (None, Vec::new())
+            };
+            let reason = reason.trim().to_owned();
+            if let Err(err) = self.commit_transition(
+                CommitKind::Recoverable,
+                |_, s| {
+                    let g = core::freeze_session(guard_of(s)).map_err(core_err)?;
+                    apply_guard(s, g);
+                    s.frozen_at = util::now_rfc3339();
+                    s.freeze_reason = reason;
+                    s.frozen_pids = GoSlice::from(stored_pids);
+                    Ok(())
+                },
+                |_, _| {},
+            ) {
+                if let Some(acp) = acp_session
+                    && (is_uncertain_store_error(&err) || !matches!(acp.resume_group(), Ok(true)))
+                {
+                    // Uncertain persistence (short-circuit skips SIGCONT!) or failed
+                    // compensating SIGCONT: retire ACP supervision atomically BEFORE
+                    // killing the child so the crash supervisor can NEVER respawn an
+                    // unfrozen replacement (`HS-ACP-010`).
+                    self.trigger_shutdown();
+                    if acp.force_kill_and_reap().await == CleanupStatus::Unresolved {
+                        self.mark_unresolved_custody(i32::try_from(acp.pid()).unwrap_or(0));
+                    }
+                }
+                return Err(err);
+            }
+            drop(lifecycle);
+            drop(_spawn_guard);
+            drop(_freeze_intent);
+            self.push_acp_status_snapshot(Some("frozen"));
+            return Ok(());
+        }
         let _lifecycle = self.mode_freeze_lock.lock().await;
         let snap = self.snapshot();
         if let Some(exp) = expected_epoch
@@ -7187,7 +9420,328 @@ impl Host {
         &self,
         expected_epoch: Option<u64>,
     ) -> Result<(), TransportError> {
+        if self.is_acp_backend() {
+            // Serialize concurrent unfreeze requests across budget inspection,
+            // backoff sleep, slot reservation, and candidate handshake under the
+            // total lock order `acp_spawn_lock -> mode_freeze_lock -> inner`
+            // (`HS-ACP-006`, `HS-ACP-010`).
+            let spawn_guard = self.acp_spawn_lock.lock().await;
+            let (prev_dead_acp, was_crash_initial) = {
+                let lifecycle = self.mode_freeze_lock.lock().await;
+                let (live, dead_prev, was_crash) = {
+                    let inner = self.lock();
+                    if let Some(exp) = expected_epoch
+                        && inner.state.epoch != exp
+                    {
+                        return Err(coded("stale_session"));
+                    }
+                    core::unfreeze_session(guard_of(&inner.state)).map_err(core_err)?;
+                    if inner.unresolved_custody {
+                        return Err(coded("acp_cleanup_failed"));
+                    }
+                    if self.is_shutting_down() || inner.acp_retiring || inner.state.stop_requested {
+                        return Err(coded("host_unavailable"));
+                    }
+                    if inner.poisoned {
+                        return Err(coded("host_storage_unavailable"));
+                    }
+                    let (live, dead_prev) = match inner.interactive.as_ref() {
+                        Some(Interactive::Acp(acp)) if acp.is_alive() => {
+                            (Some(Arc::clone(acp)), None)
+                        }
+                        Some(Interactive::Acp(acp)) => (None, Some(Arc::clone(acp))),
+                        _ => (None, None),
+                    };
+                    // Determine crash replacement strictly from THIS host lifetime's
+                    // ACP publication state (NEVER stale persisted `runner_pid`, `HS-ACP-001`, `HS-ACP-006`).
+                    let was_crash = self
+                        .acp_published_this_lifetime
+                        .load(std::sync::atomic::Ordering::Acquire)
+                        || matches!(inner.interactive.as_ref(), Some(Interactive::Acp(_)));
+                    (live, dead_prev, was_crash)
+                };
+                if let Some(acp) = live {
+                    // HS-ACP-010: signal SIGCONT BEFORE committing frozen=false.
+                    // If `resume_group()` returns `Ok(false)`, the generation
+                    // entered `Terminating`/`Extinct` before signaling: drop
+                    // `lifecycle` (holding `spawn_guard`) and fall through to
+                    // confirmed cleanup + crash replacement!
+                    if acp.resume_group()? {
+                        if let Err(err) = self.commit_transition(
+                            CommitKind::Recoverable,
+                            |_, s| {
+                                if let Some(exp) = expected_epoch
+                                    && s.epoch != exp
+                                {
+                                    return Err(coded("stale_session"));
+                                }
+                                let g = core::unfreeze_session(guard_of(s)).map_err(core_err)?;
+                                apply_guard(s, g);
+                                s.frozen_at = String::new();
+                                s.freeze_reason = String::new();
+                                s.frozen_pids = GoSlice::default();
+                                Ok(())
+                            },
+                            |_, _| {},
+                        ) {
+                            if is_uncertain_store_error(&err)
+                                || !matches!(acp.pause_group(), Ok(true))
+                            {
+                                self.trigger_shutdown();
+                                if acp.force_kill_and_reap().await == CleanupStatus::Unresolved {
+                                    self.mark_unresolved_custody(i32::try_from(acp.pid()).unwrap_or(0));
+                                }
+                            }
+                            return Err(err);
+                        }
+                        self.lock().idle_since = None;
+                        drop(lifecycle);
+                        drop(spawn_guard);
+                        let items = self.lock().state.pending_interactive.as_slice().to_vec();
+                        self.drop_unbound_stale_unstuck_items(&items);
+                        self.push_acp_status_snapshot(None);
+                        self.notify_waiters();
+                        self.wake.notify_one();
+                        return Ok(());
+                    }
+                    drop(lifecycle);
+                    (Some(acp), true)
+                } else {
+                    drop(lifecycle);
+                    (dead_prev, was_crash)
+                }
+            };
+            // Await confirmed cleanup of any dead previous published generation
+            // INSIDE `spawn_guard` BEFORE reserving slots or spawning a
+            // replacement (`HS-ACP-002`, `HS-ACP-006`, `HS-ACP-010`).
+            if let Some(prev) = prev_dead_acp
+                && prev.stop_graceful(Duration::from_millis(500)).await == CleanupStatus::Unresolved
+            {
+                self.mark_unresolved_custody(i32::try_from(prev.pid()).unwrap_or(0));
+                self.trigger_shutdown();
+                drop(spawn_guard);
+                self.append_host_log("acp event=unfreeze_prev_cleanup_unresolved");
+                self.acp_transcript.push_system_notice(
+                    "error",
+                    "acp_cleanup_failed: previous ACP generation cleanup unresolved; shutting down",
+                );
+                self.push_acp_status_snapshot(Some("unavailable"));
+                return Err(coded("acp_cleanup_failed"));
+            }
+
+            if was_crash_initial {
+                let attempts_before = self.acp_restart_attempts_in_window();
+                if attempts_before >= acp::ACP_RESTART_BACKOFF_MS.len() {
+                    // Revalidate current state under `mode_freeze_lock -> inner`
+                    // before declaring terminal exhaustion (`HS-ACP-006`).
+                    {
+                        let _lifecycle = self.mode_freeze_lock.lock().await;
+                        let inner = self.lock();
+                        if let Some(exp) = expected_epoch
+                            && inner.state.epoch != exp
+                        {
+                            return Err(coded("stale_session"));
+                        }
+                        core::unfreeze_session(guard_of(&inner.state)).map_err(core_err)?;
+                        if matches!(
+                            inner.interactive.as_ref(),
+                            Some(Interactive::Acp(a)) if a.is_alive()
+                        ) {
+                            return Err(coded("host_unavailable"));
+                        }
+                    }
+                    self.trigger_shutdown();
+                    drop(spawn_guard);
+                    self.append_host_log(
+                        "acp event=restart_budget_exhausted attempts=3 window_s=60 source=unfreeze",
+                    );
+                    self.acp_transcript.push_system_notice(
+                        "error",
+                        "acp_unavailable: ACP restart budget exhausted (3 attempts in 60s)",
+                    );
+                    self.push_acp_status_snapshot(Some("unavailable"));
+                    return Err(coded("acp_unavailable"));
+                }
+                let delay_ms = acp::ACP_RESTART_BACKOFF_MS[attempts_before];
+                let mut shutdown = self.shutdown_rx();
+                tokio::select! {
+                    () = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    () = crate::util::until_true(&mut shutdown) => {
+                        return Err(coded("host_unavailable"));
+                    }
+                }
+            }
+
+            let (acp_gen, resume_sid, fresh_session, was_crash_replacement) = {
+                let _lifecycle = self.mode_freeze_lock.lock().await;
+                let inner = self.lock();
+                if let Some(exp) = expected_epoch
+                    && inner.state.epoch != exp
+                {
+                    return Err(coded("stale_session"));
+                }
+                core::unfreeze_session(guard_of(&inner.state)).map_err(core_err)?;
+                if inner.unresolved_custody {
+                    return Err(coded("acp_cleanup_failed"));
+                }
+                if self.is_shutting_down() || inner.acp_retiring || inner.state.stop_requested {
+                    return Err(coded("host_unavailable"));
+                }
+                if inner.poisoned {
+                    return Err(coded("host_storage_unavailable"));
+                }
+                if matches!(inner.interactive.as_ref(), Some(Interactive::Acp(a)) if a.is_alive()) {
+                    return Err(coded("host_unavailable"));
+                }
+                let was_crash = self
+                    .acp_published_this_lifetime
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || matches!(inner.interactive.as_ref(), Some(Interactive::Acp(_)));
+                // First-start freshness flags apply ONLY to deferred cold first
+                // startup, NEVER to crash replacement after a session ran (`HS-ACP-006`).
+                let fresh = !was_crash && (self.cfg.fresh || self.cfg.fresh_acp_session);
+                let sid = if fresh || inner.state.acp_session_id.is_empty() {
+                    None
+                } else {
+                    Some(inner.state.acp_session_id.clone())
+                };
+                drop(inner);
+                (self.next_acp_gen(), sid, fresh, was_crash)
+            };
+            if was_crash_replacement && self.consume_acp_restart_slot().is_none() {
+                // Retire BEFORE releasing `spawn_guard` (`HS-ACP-006`).
+                self.trigger_shutdown();
+                drop(spawn_guard);
+                self.append_host_log(
+                    "acp event=restart_budget_exhausted attempts=3 window_s=60 source=unfreeze",
+                );
+                self.acp_transcript.push_system_notice(
+                    "error",
+                    "acp_unavailable: ACP restart budget exhausted (3 attempts in 60s)",
+                );
+                self.push_acp_status_snapshot(Some("unavailable"));
+                return Err(coded("acp_unavailable"));
+            }
+            let candidate = match self
+                .spawn_acp_candidate(acp_gen, resume_sid, fresh_session)
+                .await
+            {
+                Ok(candidate) => candidate,
+                Err(err) => {
+                    if err.code() == "acp_cleanup_failed" {
+                        let pgid = self.registered_candidate_pgid(acp_gen);
+                        self.mark_unresolved_custody(pgid);
+                        self.trigger_shutdown();
+                        drop(spawn_guard);
+                        self.append_host_log("acp event=unfreeze_candidate_cleanup_unresolved");
+                        self.acp_transcript.push_system_notice(
+                            "error",
+                            "acp_cleanup_failed: unfreeze ACP candidate cleanup unresolved; shutting down",
+                        );
+                        self.push_acp_status_snapshot(Some("unavailable"));
+                        return Err(err);
+                    }
+                    self.register_acp_candidate(acp_gen, None);
+                    if err.code() == "acp_auth_required" {
+                        // Retire BEFORE releasing `spawn_guard` (`HS-ACP-006`).
+                        self.trigger_shutdown();
+                        drop(spawn_guard);
+                        self.append_host_log("acp event=unfreeze_aborted_auth_required");
+                        self.acp_transcript.push_system_notice(
+                            "error",
+                            "acp_auth_required: authentication required; shutting down",
+                        );
+                        self.push_acp_status_snapshot(Some("unavailable"));
+                        return Err(err);
+                    }
+                    drop(spawn_guard);
+                    return Err(err);
+                }
+            };
+            let pid = candidate.pid();
+            let sid = candidate.session_id().to_owned();
+            let started_at = self.runner_started_at_for(pid).await;
+            let lifecycle = self.mode_freeze_lock.lock().await;
+            // Atomically transfer candidate ownership before persistence (`HS-ACP-006`, `HS-ACP-010`).
+            let promoted = self.try_promote_acp_candidate(acp_gen, false);
+            let publish_res = if promoted {
+                self.commit_transition(
+                    CommitKind::Mandatory,
+                    |inner, s| {
+                        if let Some(exp) = expected_epoch
+                            && s.epoch != exp
+                        {
+                            return Err(coded("stale_session"));
+                        }
+                        if inner.unresolved_custody {
+                            return Err(coded("acp_cleanup_failed"));
+                        }
+                        if self.is_shutting_down()
+                            || inner.acp_retiring
+                            || inner.poisoned
+                            || s.stop_requested
+                            || !candidate.is_alive()
+                        {
+                            return Err(coded("host_unavailable"));
+                        }
+                        if matches!(
+                            inner.interactive.as_ref(),
+                            Some(Interactive::Acp(a)) if a.is_alive()
+                        ) {
+                            return Err(coded("host_unavailable"));
+                        }
+                        let g = core::unfreeze_session(guard_of(s)).map_err(core_err)?;
+                        apply_guard(s, g);
+                        s.frozen_at = String::new();
+                        s.freeze_reason = String::new();
+                        s.frozen_pids = GoSlice::default();
+                        s.acp_session_id = sid.clone();
+                        s.runner_pid = pid;
+                        s.runner_started_at = started_at.clone();
+                        Ok(())
+                    },
+                    |inner, _| {
+                        inner.interactive = Some(Interactive::Acp(Arc::clone(&candidate)));
+                        self.acp_published_this_lifetime
+                            .store(true, std::sync::atomic::Ordering::Release);
+                        inner.idle_since = None;
+                    },
+                )
+            } else {
+                Err(coded("host_unavailable"))
+            };
+            if let Err(err) = publish_res {
+                drop(lifecycle);
+                if candidate.stop_graceful(acp::ACP_SHUTDOWN_GRACE).await
+                    == CleanupStatus::Unresolved
+                {
+                    self.mark_unresolved_custody(i32::try_from(pid).unwrap_or(0));
+                    self.trigger_shutdown();
+                    drop(spawn_guard);
+                    return Err(coded("acp_cleanup_failed"));
+                }
+                self.register_acp_candidate(acp_gen, None);
+                drop(spawn_guard);
+                return Err(err);
+            }
+            self.register_acp_candidate(acp_gen, None);
+            self.bump_interactive_gen();
+            drop(lifecycle);
+            drop(spawn_guard);
+            let items = self.lock().state.pending_interactive.as_slice().to_vec();
+            self.drop_unbound_stale_unstuck_items(&items);
+            self.push_acp_status_snapshot(None);
+            self.notify_waiters();
+            self.wake.notify_one();
+            return Ok(());
+        }
         let _lifecycle = self.mode_freeze_lock.lock().await;
+        let snap = self.snapshot();
+        if let Some(exp) = expected_epoch
+            && snap.epoch != exp
+        {
+            return Err(coded("stale_session"));
+        }
         let pids = self.commit(|_, s| {
             if let Some(exp) = expected_epoch
                 && s.epoch != exp
@@ -8021,6 +10575,18 @@ impl Host {
         if matches!(inner.interactive, Some(Interactive::Tmux(_))) {
             return "tmux_unmediated_ownership".to_owned();
         }
+        if matches!(inner.interactive, Some(Interactive::Acp(_))) {
+            if inner
+                .active_claim
+                .as_ref()
+                .is_some_and(|c| c.kind == ClaimKind::Acp)
+            {
+                return "acp_turn_in_flight".to_owned();
+            }
+            if inner.state.acp_inflight.is_some() {
+                return "acp_turn_ambiguous".to_owned();
+            }
+        }
         if attach_input_cooling_down(
             inner.last_attach_input_at,
             self.cfg.attach_input_cooldown,
@@ -8295,10 +10861,13 @@ impl Host {
         // `input_state` (`HS-OSC7501-008`). Revalidate `program_status_seq`
         // under lock so an in-flight report is never overwritten by a stale
         // screen capture.
-        if let Some(interactive) = self.interactive() {
+        if let Some(interactive) = self.interactive()
+            && !matches!(interactive, Interactive::Acp(_))
+        {
             let alive = match &interactive {
                 Interactive::Native(s) => s.is_alive(),
                 Interactive::Tmux(_) => true,
+                Interactive::Acp(a) => a.is_alive(),
             };
             let (seq_before, authority_active, dirty_input, osc_state, counters) = {
                 let mut inner = self.lock();
@@ -8359,6 +10928,7 @@ impl Host {
                         }
                         Err(_) => (String::new(), None, None),
                     },
+                    Interactive::Acp(_) => (String::new(), None, None),
                 };
                 let (ready, reason) = unstuck::is_input_ready(&screen);
                 let screen_stable =
@@ -8818,6 +11388,7 @@ impl Host {
                 },
                 Err(_) => return,
             },
+            Interactive::Acp(_) => return,
         };
         let stable = self.note_unstuck_screen(&screen, output_seq, pane_id.as_deref(), counters);
         let (ready, reason) = unstuck::is_input_ready(&screen);
@@ -9028,6 +11599,7 @@ impl Host {
                         }
                         admitted
                     }
+                    Interactive::Acp(_) => false,
                 },
                 _ => {
                     let payload = if m.payload.trim().is_empty() {
@@ -14616,6 +17188,939 @@ mod tests {
         )
         .await;
         assert!(ok, "verbose stderr check failed unexpectedly: {reason}");
+        Ok(())
+    }
+
+    // Claim (CONF-009 / HS-ACP-004 / HS-ACP-005 / HS-ACP-010):
+    // 1. `is_uncertain_store_error` separates uncertain post-sync/post-rename errors
+    //    from definite pre-publication `StateWriteFailed`.
+    // 2. Active `acp_inflight` item >180s does NOT trigger false `QUEUE_STARVATION`,
+    //    while a second waiting item >180s behind it DOES trigger starvation.
+    // 3. Prospective `acp_inflight` admission preflight accounts for 6x Go-JSON
+    //    HTML escaping (`&` * 256 -> 1,536 B) and refuses near-ceiling states before
+    //    dispatch can strand on `StateCapacityExceeded`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_uncertain_error_classification_starvation_accuracy_and_escaped_sid_budget()
+    -> TestResult {
+        assert!(is_uncertain_store_error(&TransportError::Store(
+            StoreError::StateUpdateUnknown
+        )));
+        assert!(is_uncertain_store_error(&TransportError::Store(
+            StoreError::StateSyncUnknown(std::io::Error::other("sync"))
+        )));
+        assert!(!is_uncertain_store_error(&TransportError::Store(
+            StoreError::StateWriteFailed(std::io::Error::other("write"))
+        )));
+
+        let dir = tempfile::Builder::new().prefix("acp-unit-").tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(dir.path(), "acp-unit")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Acp;
+        cfg.cmd = Some("true".to_owned());
+        cfg.selection = Selection {
+            vendor: "fixture".to_owned(),
+            model: "fixture-model".to_owned(),
+            reasoning: "medium".to_owned(),
+        };
+        crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg, store, None)?;
+
+        let old_mono = Instant::now()
+            .checked_sub(Duration::from_secs(240))
+            .unwrap_or_else(Instant::now);
+        let old_wall = util::now_ms().saturating_sub(240_000);
+        {
+            let mut inner = host.lock();
+            inner.state.version = 1;
+            inner.state.epoch = 1;
+            inner.state.adapter = "json-fixture".to_owned();
+            inner.state.fence = Some(WireFence::Open);
+            inner.state.input_state = Some(WireInputState::Busy);
+            inner.state.access_mode = Some(WireAccessMode::Local);
+            inner.state.mode = Some(WireMode::Interactive);
+            inner.state.interactive_backend = Some(WireInteractiveBackend::Acp);
+            inner.state.acp_session_id = "&".repeat(256);
+            inner.state.item_rev_seq = 1;
+            inner.state.pending_interactive = GoSlice::from(vec![InteractiveQueueItem {
+                id: "active-1".to_owned(),
+                source: "enqueue".to_owned(),
+                prompt: "long-running".to_owned(),
+                rev: 1,
+                ..InteractiveQueueItem::default()
+            }]);
+            inner.state.acp_inflight = Some(AcpInflightTurn {
+                item_id: "active-1".to_owned(),
+                item_rev: 1,
+                source: "enqueue".to_owned(),
+                acp_session_id: "&".repeat(256),
+                rpc_id: 1,
+                started_at: util::now_rfc3339(),
+            });
+            inner.active_claim = Some(ActiveDeliveryClaim {
+                token: 1,
+                kind: ClaimKind::Acp,
+                items: vec![("active-1".to_owned(), 1)],
+                consumer_id: None,
+                delivery_id: Some("acp-1-1".to_owned()),
+                workload_epoch: 1,
+                attach_input_seq: 0,
+                program_status_seq: 0,
+                revoked: false,
+            });
+            inner
+                .first_pending_origin
+                .insert("active-1".to_owned(), (old_mono, old_wall));
+        }
+        host.evaluate_queue_starvation().await;
+        assert!(
+            host.snapshot().starvation.is_none(),
+            "healthy actively executing acp_inflight turn must NOT trigger false starvation"
+        );
+
+        // Add a second item waiting behind the active turn >180s -> MUST starve!
+        {
+            let mut inner = host.lock();
+            inner.state.item_rev_seq = 2;
+            inner.state.pending_interactive.make_mut().push(InteractiveQueueItem {
+                id: "waiting-2".to_owned(),
+                source: "enqueue".to_owned(),
+                prompt: "stuck-behind".to_owned(),
+                rev: 2,
+                ..InteractiveQueueItem::default()
+            });
+            inner
+                .first_pending_origin
+                .insert("waiting-2".to_owned(), (old_mono, old_wall));
+        }
+        host.evaluate_queue_starvation().await;
+        assert!(
+            host.snapshot()
+                .starvation
+                .as_ref()
+                .is_some_and(|st| st.oldest_item_id == "waiting-2" && st.oldest_age_ms >= 180_000),
+            "waiting item behind active ACP turn must age and trigger starvation"
+        );
+
+        // Paused under `fence = Unknown` with no active claim: `active-1` itself MUST age!
+        {
+            let mut inner = host.lock();
+            inner.active_claim = None;
+            inner.state.fence = Some(WireFence::Unknown);
+            inner.state.starvation = None;
+            inner
+                .state
+                .pending_interactive
+                .make_mut()
+                .retain(|i| i.id == "active-1");
+        }
+        host.evaluate_queue_starvation().await;
+        assert!(
+            host.snapshot()
+                .starvation
+                .as_ref()
+                .is_some_and(|st| st.oldest_item_id == "active-1" && st.oldest_age_ms >= 180_000),
+            "paused acp_inflight item under fence=Unknown must age normally"
+        );
+
+        // Prospective admission preflight with 256-byte `&`-filled `acp_session_id`
+        // (1,536 B escaped in Go JSON!): a state near `MAX_ADMISSION_STATE_BYTES - 1200`
+        // MUST be rejected at admission BEFORE stranding `flush_acp`!
+        {
+            let mut inner = host.lock();
+            inner.state.fence = Some(WireFence::Open);
+            inner.state.acp_inflight = None;
+            inner.state.pending_interactive = GoSlice::default();
+            inner.state.starvation = None;
+        }
+        let res = host.commit_admission(|_, s| {
+            // Pad `pending_interactive` with items whose combined JSON pushes
+            // `serialized_state_len` within ~1,200 B of `MAX_ADMISSION_STATE_BYTES`,
+            // leaving room for the plain state but NOT for duplicating the 256-`&`
+            // `acp_session_id` (1,536 B escaped) into `acp_inflight`.
+            let pad_item = InteractiveQueueItem {
+                id: "pad-1".to_owned(),
+                source: "enqueue".to_owned(),
+                prompt: "x".repeat(28_000),
+                rev: 1,
+                ..InteractiveQueueItem::default()
+            };
+            s.pending_interactive = GoSlice::from(vec![pad_item]);
+            let mut cur_len = serialized_state_len(s).unwrap_or(0);
+            let mut idx = 2usize;
+            while cur_len + 1600 < MAX_ADMISSION_STATE_BYTES {
+                let step = (MAX_ADMISSION_STATE_BYTES - cur_len - 1300).min(8000);
+                if step < 64 {
+                    break;
+                }
+                s.pending_interactive.make_mut().push(InteractiveQueueItem {
+                    id: format!("pad-{idx}"),
+                    source: "enqueue".to_owned(),
+                    prompt: "y".repeat(step),
+                    rev: u64::try_from(idx).unwrap_or(2),
+                    ..InteractiveQueueItem::default()
+                });
+                idx += 1;
+                cur_len = serialized_state_len(s).unwrap_or(MAX_ADMISSION_STATE_BYTES);
+            }
+            Ok(cur_len)
+        });
+        assert!(
+            matches!(res, Err(TransportError::Store(StoreError::StateCapacityExceeded))),
+            "near-ceiling state that cannot fit Go-escaped 256-& acp_inflight must be rejected at admission: {res:?}"
+        );
+
+        // Dual-SID admission preflight on frozen deferred startup with EMPTY
+        // `acp_session_id`: a ~59,000 B state (below `61,440 - 1,600` but above
+        // `61,440 - 3,072`) MUST be rejected at admission so unfreeze + dispatch
+        // adding 2x 256-`&` SIDs (`3,072 B` escaped) can NEVER exceed 61,440 B (`P1-12`)!
+        {
+            let mut inner = host.lock();
+            inner.state.fence = Some(WireFence::Open);
+            inner.state.frozen = true;
+            inner.state.pre_freeze_fence = Some(WireFence::Open);
+            inner.state.acp_session_id.clear();
+            inner.state.acp_inflight = None;
+            inner.state.pending_interactive = GoSlice::default();
+            inner.state.starvation = None;
+        }
+        let dual_sid_res = host.commit_admission(|_, s| {
+            let pad_item = InteractiveQueueItem {
+                id: "pad-dual-1".to_owned(),
+                source: "enqueue".to_owned(),
+                prompt: "x".repeat(28_000),
+                rev: 1,
+                ..InteractiveQueueItem::default()
+            };
+            s.pending_interactive = GoSlice::from(vec![pad_item]);
+            let mut cur_len = serialized_state_len(s).unwrap_or(0);
+            let mut idx = 2usize;
+            // Push state to ~59,200 B: >2,200 B below `MAX_ADMISSION_STATE_BYTES`,
+            // yet insufficient for 2x Go-escaped 256-`&` SIDs (3,072 B)!
+            while cur_len + 2600 < MAX_ADMISSION_STATE_BYTES {
+                let step = (MAX_ADMISSION_STATE_BYTES - cur_len - 2200).min(8000);
+                if step < 64 {
+                    break;
+                }
+                s.pending_interactive.make_mut().push(InteractiveQueueItem {
+                    id: format!("pad-dual-{idx}"),
+                    source: "enqueue".to_owned(),
+                    prompt: "y".repeat(step),
+                    rev: u64::try_from(idx).unwrap_or(2),
+                    ..InteractiveQueueItem::default()
+                });
+                idx += 1;
+                cur_len = serialized_state_len(s).unwrap_or(MAX_ADMISSION_STATE_BYTES);
+            }
+            assert!(
+                cur_len <= MAX_ADMISSION_STATE_BYTES - 2000,
+                "expected ~59 KiB state (got {cur_len})"
+            );
+            Ok(cur_len)
+        });
+        assert!(
+            matches!(
+                dual_sid_res,
+                Err(TransportError::Store(StoreError::StateCapacityExceeded))
+            ),
+            "empty-SID frozen state (~59 KiB) must be rejected by dual-SID preflight: {dual_sid_res:?}"
+        );
+
+        host.close().await;
+        Ok(())
+    }
+
+    // Claim (DIR-258 Portability Seam + P0-1 + P1-NEW + P1-14):
+    // 1. `Host` drives `MockStructuredBackend` directly through `StructuredBackend`
+    //    with ZERO subprocesses or JSON-RPC types (`Human` + `External` turns),
+    //    rejecting delayed generation-1 cancellation on proven reused `rpc_id == 3`.
+    // 2. Injecting BOTH `StoreError::StateUpdateUnknown` AND `StoreError::StateSyncUnknown`
+    //    on `settle_acp_success` poisons storage, sets `acp_retiring`, sets fail-closed
+    //    in-memory `fence=Unknown` + `input_state=Unknown`, triggers shutdown, and emits
+    //    ZERO `TurnEnd`. Definite `StateWriteFailed` leaves host unpoisoned and persists
+    //    durable `fence=Unknown` via `settle_acp_indeterminate`.
+    // 3. Definite `StateWriteFailed` on `op_stop` leaves `stop_requested=false` and
+    //    `acp_retiring=false` so subsequent ACP dispatch continues cleanly.
+    // 4. `CleanupStatus::Unresolved` poisons custody, blocks freeze/unfreeze/dispatch,
+    //    and prevents `Host::close()` from silently releasing `SessionStore`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_structured_backend_mock_fault_injection_and_custody_invariants() -> TestResult {
+        use crate::structured::{MockStructuredBackend, StructuredEventSink};
+
+        fn new_acp_test_host(dir: &std::path::Path, name: &str) -> Result<Arc<Host>, TransportError> {
+            let mut cfg = HostConfig::for_session(dir, name)?;
+            cfg.mode = WireMode::Interactive;
+            cfg.interactive_backend = WireInteractiveBackend::Acp;
+            cfg.cmd = Some("true".to_owned());
+            cfg.selection = Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+            let store = SessionStore::open(&cfg.state_dir)?;
+            let host = Host::new(cfg, store, None)?;
+            host.commit(|_, s| {
+                s.fence = Some(WireFence::Open);
+                s.input_state = Some(WireInputState::Idle);
+                Ok(())
+            })?;
+            Ok(host)
+        }
+
+        let dir = tempfile::Builder::new().prefix("acp-seam-").tempdir_in("/tmp")?;
+
+        // 1. Runtime-agnostic `MockStructuredBackend` inside real `Host` + proven
+        //    reused `rpc_id == 3` across generations with delayed gen-1 cancel!
+        let host = new_acp_test_host(dir.path(), "mock-seam")?;
+        let sink: Arc<dyn StructuredEventSink> = host.acp_transcript();
+        let gen1 = MockStructuredBackend::new(1, "mock-s1", 3, Duration::ZERO, Some(sink.clone()));
+        host.lock().interactive = Some(Interactive::Acp(gen1.clone()));
+        host.enqueue_interactive_ex(
+            Some("ext-1"),
+            "enqueue",
+            "hello external",
+            false,
+            false,
+            false,
+            "",
+            false,
+        )?;
+        assert!(host.flush_acp(gen1.clone()).await?);
+        let turns1 = gen1.submitted_turns();
+        assert_eq!(turns1.len(), 1);
+        assert_eq!(turns1[0].rpc_id, 3);
+        assert_eq!(turns1[0].origin, TurnOrigin::External);
+
+        // Generation 2 reuses exact `rpc_id == 3`; delayed gen-1 `(1, 3)` cancel
+        // MUST NOT cancel gen-2's active human turn!
+        let gen2 = MockStructuredBackend::new(
+            2,
+            "mock-s2",
+            3,
+            Duration::from_millis(120),
+            Some(sink.clone()),
+        );
+        host.lock().interactive = Some(Interactive::Acp(gen2.clone()));
+        let (human_id, _) = host.enqueue_acp_human_prompt("hello human")?;
+        let flush_host = Arc::clone(&host);
+        let flush_gen2 = gen2.clone();
+        let flush_task = tokio::spawn(async move { flush_host.flush_acp(flush_gen2).await });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.snapshot().acp_inflight.is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            host.snapshot().acp_inflight.as_ref().map(|t| (t.item_id.as_str(), t.rpc_id)),
+            Some((human_id.as_str(), 3)),
+            "gen2 must reuse exact rpc_id == 3"
+        );
+        assert!(
+            !gen2.cancel_turn(1, 3),
+            "delayed generation-1 cancel on reused rpc_id == 3 must be rejected"
+        );
+        assert!(flush_task.await??);
+        let turns2 = gen2.submitted_turns();
+        assert_eq!(turns2.len(), 1);
+        assert_eq!(turns2[0].origin, TurnOrigin::Human);
+        assert_eq!(turns2[0].rpc_id, 3);
+        assert!(host.snapshot().pending_interactive.is_empty());
+
+        // 2. Definite `StateWriteFailed` on `op_stop` (`P1-NEW`) MUST NOT leave
+        //    `acp_retiring == true` or block subsequent ACP dispatch!
+        *lock(&host.inject_next_write_error) =
+            Some(StoreError::StateWriteFailed(std::io::Error::other("disk full")));
+        let stop_err = host.op_stop().await.err().ok_or("expected op_stop write error")?;
+        assert_eq!(stop_err.code(), "state_write_failed");
+        assert!(!host.snapshot().stop_requested);
+        assert!(!host.lock().acp_retiring);
+        assert!(!host.is_poisoned());
+        host.enqueue_acp_human_prompt("after failed stop")?;
+        assert!(host.flush_acp(gen2.clone()).await?);
+        assert!(host.snapshot().pending_interactive.is_empty());
+
+        // 3. Definite `StateWriteFailed` on `settle_acp_success`: host stays unpoisoned,
+        //    falls through cleanly to `settle_acp_indeterminate`, and persists durable `fence=Unknown`!
+        let gen_def = MockStructuredBackend::new(
+            3,
+            "mock-s3",
+            10,
+            Duration::from_millis(80),
+            Some(sink.clone()),
+        );
+        host.lock().interactive = Some(Interactive::Acp(gen_def.clone()));
+        let (def_id, _) = host.enqueue_acp_human_prompt("definite-fail-settle")?;
+        let fh = Arc::clone(&host);
+        let fg = gen_def.clone();
+        let def_task = tokio::spawn(async move { fh.flush_acp(fg).await });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while host.snapshot().acp_inflight.is_none() && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        *lock(&host.inject_next_write_error) =
+            Some(StoreError::StateWriteFailed(std::io::Error::other("transient write")));
+        let def_res = def_task.await?;
+        assert!(matches!(
+            def_res,
+            Err(TransportError::Store(StoreError::StateWriteFailed(_)))
+        ));
+        assert!(!host.is_poisoned(), "definite settlement write failure must NOT poison host");
+        assert_eq!(host.snapshot().fence, Some(WireFence::Unknown));
+        assert_eq!(host.snapshot().input_state, Some(WireInputState::Unknown));
+        assert_eq!(
+            host.snapshot().acp_inflight.as_ref().map(|t| t.item_id.as_str()),
+            Some(def_id.as_str())
+        );
+        host.close().await;
+
+        // 4. Inject BOTH `StateUpdateUnknown` AND `StateSyncUnknown` on `settle_acp_success`!
+        for (idx, err_label) in [(0usize, "update_unknown"), (1usize, "sync_unknown")] {
+            let h = new_acp_test_host(dir.path(), &format!("uncertain-{err_label}"))?;
+            let hsink: Arc<dyn StructuredEventSink> = h.acp_transcript();
+            let mock = MockStructuredBackend::new(
+                1,
+                "mock-unc",
+                5,
+                Duration::from_millis(80),
+                Some(hsink),
+            );
+            h.lock().interactive = Some(Interactive::Acp(mock.clone()));
+            h.enqueue_acp_human_prompt("uncertain-settle")?;
+            let fh = Arc::clone(&h);
+            let fm = mock.clone();
+            let t = tokio::spawn(async move { fh.flush_acp(fm).await });
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while h.snapshot().acp_inflight.is_none() && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            let injected = if idx == 0 {
+                StoreError::StateUpdateUnknown
+            } else {
+                StoreError::StateSyncUnknown(std::io::Error::other("fsync failed"))
+            };
+            *lock(&h.inject_next_write_error) = Some(injected);
+            let res = t.await?;
+            assert!(res.is_err(), "{err_label} must return Err");
+            assert!(h.is_poisoned(), "{err_label} must poison host");
+            assert!(h.lock().acp_retiring, "{err_label} must retire ACP supervision");
+            assert!(h.is_shutting_down(), "{err_label} must trigger shutdown");
+            assert_eq!(h.snapshot().fence, Some(WireFence::Unknown));
+            assert_eq!(h.snapshot().input_state, Some(WireInputState::Unknown));
+            let (replay_events, _, _) = h.acp_transcript().snapshot_and_subscribe();
+            assert!(
+                !replay_events
+                    .iter()
+                    .any(|e| matches!(e, sanctuary_wire::AcpAttachEvent::TurnEnd { .. })),
+                "{err_label} must NOT emit TurnEnd on uncertain settlement"
+            );
+            h.close().await;
+        }
+
+        // 5. `CleanupStatus::Unresolved` (`P0-1`): poisons custody, persists durable
+        //    `custody.unresolved` interlock, refuses freeze/unfreeze, keeps `SessionStore`
+        //    armed on `close()`, AND STILL refuses reacquisition AFTER original `Host` is dropped!
+        let h_cust = new_acp_test_host(dir.path(), "unresolved-custody")?;
+        let cust_state_dir = h_cust.cfg.state_dir.clone();
+        let unres = Arc::new(
+            Arc::try_unwrap(MockStructuredBackend::new(
+                1,
+                "mock-unres",
+                3,
+                Duration::ZERO,
+                None,
+            ))
+            .ok()
+            .ok_or("unique mock arc")?
+            .with_cleanup_status(CleanupStatus::Unresolved),
+        );
+        h_cust.lock().interactive = Some(Interactive::Acp(unres));
+        assert_eq!(h_cust.stop_published_acp().await, CleanupStatus::Unresolved);
+        assert!(h_cust.has_unresolved_custody());
+        assert!(h_cust.is_poisoned());
+        assert!(h_cust.lock().acp_retiring);
+        let frz_err = h_cust
+            .op_freeze_at("blocked", None)
+            .await
+            .err()
+            .ok_or("freeze must fail with unresolved custody")?;
+        assert_eq!(frz_err.code(), "acp_cleanup_failed");
+        h_cust.close().await;
+        assert!(
+            lock(&h_cust.store).is_some(),
+            "Host::close() must retain SessionStore lock while custody is unresolved"
+        );
+        drop(h_cust);
+        let reopen_err = SessionStore::open(&cust_state_dir)
+            .err()
+            .ok_or("reacquisition must remain refused after dropping original host")?;
+        assert_eq!(reopen_err.as_code(), "acp_cleanup_failed");
+
+        // 6. Uncertain `StateUpdateUnknown` AND `StateSyncUnknown` on `op_stop` on an
+        //    idle ACP seat MUST stop the child, trigger shutdown, and preserve the original error!
+        for (idx, label) in [(0usize, "stop_update_unknown"), (1usize, "stop_sync_unknown")] {
+            let h_st = new_acp_test_host(dir.path(), label)?;
+            let mock = MockStructuredBackend::new(1, "mock-stop", 3, Duration::ZERO, None);
+            h_st.lock().interactive = Some(Interactive::Acp(mock.clone()));
+            let injected = if idx == 0 {
+                StoreError::StateUpdateUnknown
+            } else {
+                StoreError::StateSyncUnknown(std::io::Error::other("stop fsync failed"))
+            };
+            let expected_code = injected.as_code();
+            *lock(&h_st.inject_next_write_error) = Some(injected);
+            let err = h_st
+                .op_stop()
+                .await
+                .err()
+                .ok_or("expected uncertain stop error")?;
+            assert_eq!(err.code(), expected_code, "original error must be preserved");
+            assert!(h_st.is_poisoned(), "{label} must poison host");
+            assert!(h_st.lock().acp_retiring, "{label} must latch acp_retiring");
+            assert!(h_st.is_shutting_down(), "{label} must trigger shutdown");
+            assert!(!mock.is_alive(), "{label} must stop published ACP child");
+            h_st.close().await;
+        }
+
+        // 7. Restored ~59 KiB non-ACP queue MUST be rejected at `Host::new` when
+        //    starting ACP so dual maximally escaped SIDs cannot exceed 61,440 B (`P1-12`)!
+        {
+            let mut rest_cfg = HostConfig::for_session(dir.path(), "acp-restore-cap")?;
+            rest_cfg.mode = WireMode::Interactive;
+            rest_cfg.interactive_backend = WireInteractiveBackend::Acp;
+            rest_cfg.cmd = Some("true".to_owned());
+            rest_cfg.selection = Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&rest_cfg.state_dir)?;
+            let store = SessionStore::open(&rest_cfg.state_dir)?;
+            let mut prior = State {
+                version: 1,
+                epoch: 2,
+                execution: "acp-restore-cap".to_owned(),
+                adapter: "json-fixture".to_owned(),
+                selection: rest_cfg.selection.clone(),
+                mode: Some(WireMode::Interactive),
+                interactive_backend: Some(WireInteractiveBackend::Native),
+                fence: Some(WireFence::Open),
+                input_state: Some(WireInputState::Idle),
+                access_mode: Some(WireAccessMode::Local),
+                ..State::default()
+            };
+            prior.pending_interactive = GoSlice::from(vec![InteractiveQueueItem {
+                id: "rest-1".to_owned(),
+                source: "enqueue".to_owned(),
+                prompt: "x".repeat(28_000),
+                rev: 1,
+                ..InteractiveQueueItem::default()
+            }]);
+            let mut cur_len = serialized_state_len(&prior).unwrap_or(0);
+            let mut idx = 2usize;
+            while cur_len + 2600 < MAX_ADMISSION_STATE_BYTES {
+                let step = (MAX_ADMISSION_STATE_BYTES - cur_len - 2200).min(8000);
+                if step < 64 {
+                    break;
+                }
+                prior.pending_interactive.make_mut().push(InteractiveQueueItem {
+                    id: format!("rest-{idx}"),
+                    source: "enqueue".to_owned(),
+                    prompt: "y".repeat(step),
+                    rev: u64::try_from(idx).unwrap_or(2),
+                    ..InteractiveQueueItem::default()
+                });
+                idx += 1;
+                cur_len = serialized_state_len(&prior).unwrap_or(MAX_ADMISSION_STATE_BYTES);
+            }
+            let err = Host::new(rest_cfg, store, Some(prior))
+                .err()
+                .ok_or("restored ~59 KiB non-ACP queue must be refused on ACP startup")?;
+            assert_eq!(err.code(), "state_capacity_exceeded");
+        }
+
+        // 8. Live attach guard parity for BOTH `prompt` AND `cancel` across ALL 4
+        //    mid-attach guard transitions (`frozen`, `access_locked`, `security_stopped`,
+        //    `stop_requested`) while an active turn is running (`P1-14`)!
+        {
+            let h_guard = new_acp_test_host(dir.path(), "live-guard-parity")?;
+            let gmock = MockStructuredBackend::new(1, "mock-guard", 3, Duration::from_secs(5), None);
+            h_guard.lock().interactive = Some(Interactive::Acp(gmock.clone()));
+            let (tid, trev) = h_guard.enqueue_acp_human_prompt("active-turn")?;
+            {
+                let mut inner = h_guard.lock();
+                inner.state.acp_inflight = Some(AcpInflightTurn {
+                    item_id: tid.clone(),
+                    item_rev: trev,
+                    source: "human".to_owned(),
+                    acp_session_id: "mock-guard".to_owned(),
+                    rpc_id: 3,
+                    started_at: util::now_rfc3339(),
+                });
+                inner.active_claim = Some(ActiveDeliveryClaim {
+                    token: 1,
+                    kind: ClaimKind::Acp,
+                    items: vec![(tid, trev)],
+                    consumer_id: None,
+                    delivery_id: Some("acp-1-3".to_owned()),
+                    workload_epoch: 0,
+                    attach_input_seq: 0,
+                    program_status_seq: 0,
+                    revoked: false,
+                });
+            }
+            gmock.register_turn(3);
+            type StateMutator = fn(&mut State);
+            let cases: [(&str, StateMutator); 4] = [
+                ("session_frozen", |s| {
+                    s.frozen = true;
+                    s.pre_freeze_fence = Some(WireFence::Open);
+                }),
+                ("access_locked", |s| {
+                    s.access_mode = Some(WireAccessMode::Locked);
+                }),
+                ("security_stopped", |s| {
+                    s.security_stopped = true;
+                    s.input_state = Some(WireInputState::SecurityStop);
+                }),
+                ("session_stopped", |s| {
+                    s.stop_requested = true;
+                }),
+            ];
+            for (expected_code, mutate) in cases {
+                let saved = h_guard.lock().state.clone();
+                mutate(&mut h_guard.lock().state);
+                // Verify live guard precedence EVEN on whitespace-only text (never soft `empty_prompt`)!
+                let ws_err = h_guard
+                    .enqueue_acp_human_prompt("   \t  ")
+                    .err()
+                    .ok_or("expected live whitespace prompt refusal")?;
+                assert_eq!(ws_err.code(), expected_code);
+                let p_err = h_guard
+                    .enqueue_acp_human_prompt("refused")
+                    .err()
+                    .ok_or("expected live prompt refusal")?;
+                assert_eq!(p_err.code(), expected_code);
+                let c_err = h_guard
+                    .cancel_active_acp_turn_from_attach()
+                    .err()
+                    .ok_or("expected live cancel refusal")?;
+                assert_eq!(c_err.code(), expected_code);
+                h_guard.lock().state = saved;
+            }
+            // Once guards are restored open, live cancel succeeds cleanly!
+            assert!(h_guard.cancel_active_acp_turn_from_attach()?);
+            h_guard.close().await;
+        }
+
+        // 8b. Final `Host::start()` startup revalidation (`P1-6`): a restored
+        //     queue that barely fits `Host::new` MUST fail closed in `Host::start()`
+        //     once `auto_supervisor_hook` pushes its dual-SID projection past 61,440 B!
+        {
+            let mut seed_cfg = HostConfig::for_session(dir.path(), "acp-start-reval")?;
+            seed_cfg.mode = WireMode::Interactive;
+            seed_cfg.interactive_backend = WireInteractiveBackend::Acp;
+            seed_cfg.cmd = Some("true".to_owned());
+            seed_cfg.auto_supervisor_hook = true;
+            seed_cfg.supervisor = Some("supervisor-lead".to_owned());
+            seed_cfg.selection = Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&seed_cfg.state_dir)?;
+            let seed_store = SessionStore::open(&seed_cfg.state_dir)?;
+            let seed_host = Host::new(seed_cfg.clone(), seed_store, None)?;
+            let mut prior = seed_host.snapshot();
+            seed_host.close().await;
+            prior.frozen = true;
+            prior.pre_freeze_fence = Some(WireFence::Open);
+            prior.fence = Some(WireFence::Open);
+            prior.input_state = Some(WireInputState::Idle);
+            prior.item_rev_seq = 2;
+            // Grow `pending_interactive` from above the budget down to the exact
+            // fit boundary (<32 B headroom — smaller than the ~350 B supervisor hook)!
+            let mut pad_len = 32_000usize;
+            loop {
+                prior.pending_interactive = GoSlice::from(vec![
+                    InteractiveQueueItem {
+                        id: "tight-1".to_owned(),
+                        source: "enqueue".to_owned(),
+                        prompt: "a".repeat(28_000),
+                        rev: 1,
+                        ..InteractiveQueueItem::default()
+                    },
+                    InteractiveQueueItem {
+                        id: "tight-2".to_owned(),
+                        source: "enqueue".to_owned(),
+                        prompt: "b".repeat(pad_len),
+                        rev: 2,
+                        ..InteractiveQueueItem::default()
+                    },
+                ]);
+                if Host::acp_prospective_fits_admission_budget(&prior) {
+                    break;
+                }
+                pad_len = pad_len.saturating_sub(64);
+            }
+            let mut lo = pad_len;
+            let mut hi = pad_len + 64;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                prior.pending_interactive.make_mut()[1].prompt = "b".repeat(mid);
+                if Host::acp_prospective_fits_admission_budget(&prior) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            prior.pending_interactive.make_mut()[1].prompt = "b".repeat(lo);
+            let store = SessionStore::open(&seed_cfg.state_dir)?;
+            let tight_host = Host::new(seed_cfg, store, Some(prior))?;
+            let start_err = tight_host
+                .start()
+                .await
+                .err()
+                .ok_or("Host::start() must refuse restored queue pushed over budget by supervisor hook")?;
+            assert_eq!(start_err.code(), "state_capacity_exceeded");
+            tight_host.close().await;
+        }
+
+        // 8c. Cross-root custody interlock (`P0-C` Option B): ACP seats always
+        //     live at `<home>/sessions/<exec>` under one exclusive `host.lock`;
+        //     unresolved custody in an alternate legacy root blocks canonical
+        //     home admission fail-closed!
+        {
+            let xhome = tempfile::Builder::new().prefix("acp-xroot-").tempdir_in("/tmp")?;
+            let legacy_home = xhome.path().join(".haligward/sanctuary");
+            let canon_home = xhome.path().join(".curator/host");
+            let legacy_default_state = legacy_home.join("sessions/xroot-seat");
+            crate::detach::create_private_dir_tree(&legacy_default_state)?;
+            let legacy_store = SessionStore::open(&legacy_default_state)?;
+            legacy_store.arm_custody("gen=7")?;
+            drop(legacy_store);
+            let xerr = crate::detach::check_alternate_home_conflict_with_home(
+                &canon_home,
+                Some(xhome.path().as_os_str()),
+                "xroot-seat",
+                &canon_home.join("sessions/xroot-seat/host.sock"),
+            )
+            .await
+            .err()
+            .ok_or("canonical home must refuse admission when legacy home has custody.unresolved")?;
+            assert_eq!(xerr.code(), "acp_cleanup_failed");
+        }
+
+        // 8d. Post-reconciliation successor budget validation (`P1-6`), including
+        //     starvation rebinding growth (`oldest_item_id` 1B -> 128B + `oldest_age_ms`):
+        //     restoring a small protected `acp_inflight` turn bound by an active
+        //     `StarvationFinding` PLUS a large 128-byte-ID successor that fits ONLY
+        //     without starvation rebinding MUST fail closed! Restoring ONLY the
+        //     protected ambiguous turn preserves recovery admission cleanly.
+        {
+            let mut rec_cfg = HostConfig::for_session(dir.path(), "acp-rec-succ")?;
+            rec_cfg.mode = WireMode::Interactive;
+            rec_cfg.interactive_backend = WireInteractiveBackend::Acp;
+            rec_cfg.cmd = Some("true".to_owned());
+            rec_cfg.auto_supervisor_hook = false;
+            rec_cfg.selection = Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&rec_cfg.state_dir)?;
+            let seed_store = SessionStore::open(&rec_cfg.state_dir)?;
+            let seed_host = Host::new(rec_cfg.clone(), seed_store, None)?;
+            let mut prior = seed_host.snapshot();
+            seed_host.close().await;
+            prior.frozen = true;
+            prior.pre_freeze_fence = Some(WireFence::Unknown);
+            prior.fence = Some(WireFence::Unknown);
+            prior.input_state = Some(WireInputState::Unknown);
+            prior.acp_session_id = "rec-sid".to_owned();
+            prior.item_rev_seq = 3;
+            prior.acp_inflight = Some(AcpInflightTurn {
+                item_id: "x".to_owned(),
+                item_rev: 1,
+                source: "enqueue".to_owned(),
+                acp_session_id: "rec-sid".to_owned(),
+                rpc_id: 3,
+                started_at: "2026-12-27T00:00:00Z".to_owned(),
+            });
+            prior.starvation = Some(sanctuary_wire::QueueStarvationFinding {
+                episode_id: 1,
+                oldest_age_ms: 90_000,
+                oldest_item_id: "x".to_owned(),
+                blocking_reason: "fence:unknown".to_owned(),
+                first_seen_at: "2026-12-27T00:00:00Z".to_owned(),
+                updated_at: "2026-12-27T00:00:00Z".to_owned(),
+                escalated: true,
+                ..sanctuary_wire::QueueStarvationFinding::default()
+            });
+            let long_succ_id = "s".repeat(128);
+            // Tune successor payload so it fits WITHOUT starvation rebind
+            // (`oldest_item_id == "x"`), but EXCEEDS 61,440 B WITH starvation
+            // rebind (`oldest_item_id == long_succ_id`, +127 B + age digits)!
+            let fits_without_rebind = |st: &State| -> bool {
+                let mut c = st.clone();
+                if let Some(inf) = c.acp_inflight.take() {
+                    c.pending_interactive
+                        .make_mut()
+                        .retain(|i| !(i.id == inf.item_id && i.rev == inf.item_rev));
+                }
+                Host::acp_prospective_fits_admission_budget(&c)
+            };
+            let mut pad_len = 32_000usize;
+            loop {
+                prior.pending_interactive = GoSlice::from(vec![
+                    InteractiveQueueItem {
+                        id: "x".to_owned(),
+                        source: "enqueue".to_owned(),
+                        prompt: "a".to_owned(),
+                        rev: 1,
+                        ..InteractiveQueueItem::default()
+                    },
+                    InteractiveQueueItem {
+                        id: long_succ_id.clone(),
+                        source: "enqueue".to_owned(),
+                        prompt: "c".repeat(28_000),
+                        rev: 2,
+                        ..InteractiveQueueItem::default()
+                    },
+                    InteractiveQueueItem {
+                        id: "succ-3".to_owned(),
+                        source: "enqueue".to_owned(),
+                        prompt: "d".repeat(pad_len),
+                        rev: 3,
+                        ..InteractiveQueueItem::default()
+                    },
+                ]);
+                if fits_without_rebind(&prior) {
+                    break;
+                }
+                pad_len = pad_len.saturating_sub(64);
+            }
+            let mut lo = pad_len;
+            let mut hi = pad_len + 64;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                prior.pending_interactive.make_mut()[2].prompt = "d".repeat(mid);
+                if fits_without_rebind(&prior) {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            prior.pending_interactive.make_mut()[2].prompt = "d".repeat(lo);
+            assert!(
+                fits_without_rebind(&prior),
+                "boundary fixture must fit without starvation rebind"
+            );
+            assert!(
+                !Host::acp_startup_fits_dispatch_budget(&prior),
+                "starvation rebinding 1B -> 128B MUST push projection past 61,440 B"
+            );
+            let store = SessionStore::open(&rec_cfg.state_dir)?;
+            let new_err = Host::new(rec_cfg.clone(), store, Some(prior.clone()))
+                .err()
+                .ok_or("Host::new must refuse starved-rebind successor exceeding 61,440 B")?;
+            assert_eq!(new_err.code(), "state_capacity_exceeded");
+
+            // Positive control: restoring ONLY the protected ambiguous turn succeeds!
+            prior.pending_interactive = GoSlice::from(vec![InteractiveQueueItem {
+                id: "x".to_owned(),
+                source: "enqueue".to_owned(),
+                prompt: "a".to_owned(),
+                rev: 1,
+                ..InteractiveQueueItem::default()
+            }]);
+            let store2 = SessionStore::open(&rec_cfg.state_dir)?;
+            let ok_rec = Host::new(rec_cfg, store2, Some(prior))?;
+            ok_rec.start().await?;
+            assert_eq!(ok_rec.snapshot().fence, Some(WireFence::Unknown));
+            ok_rec.close().await;
+        }
+
+        // 8e. Symmetric unfreeze when `resume_group()` returns `Ok(false)` (`NEW`):
+        //     must require confirmed cleanup (`acp_cleanup_failed` on `Unresolved`)
+        //     instead of committing `frozen = false`!
+        {
+            let mut u_cfg = HostConfig::for_session(dir.path(), "acp-unfreeze-dead")?;
+            u_cfg.mode = WireMode::Interactive;
+            u_cfg.interactive_backend = WireInteractiveBackend::Acp;
+            u_cfg.cmd = Some("true".to_owned());
+            u_cfg.selection = Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&u_cfg.state_dir)?;
+            let store = SessionStore::open(&u_cfg.state_dir)?;
+            let u_host = Host::new(u_cfg, store, None)?;
+            u_host.commit(|_, s| {
+                s.frozen = true;
+                s.pre_freeze_fence = Some(WireFence::Open);
+                s.fence = Some(WireFence::Held);
+                s.input_state = Some(WireInputState::Idle);
+                Ok(())
+            })?;
+            let live_terminating = Arc::new(
+                Arc::try_unwrap(MockStructuredBackend::new(
+                    1,
+                    "live-term-unres",
+                    3,
+                    Duration::ZERO,
+                    None,
+                ))
+                .map_err(|_| "unwrap mock")?
+                .with_cleanup_status(CleanupStatus::Unresolved)
+                .with_resume_returns_false(),
+            );
+            // `live_terminating.is_alive()` is STILL true at snapshot, then
+            // `resume_group()` returns `Ok(false)` (actor entered `Terminating`!)
+            // -> `op_unfreeze` MUST fall through to `stop_graceful` and fail closed!
+            assert!(live_terminating.is_alive());
+            u_host.lock().interactive = Some(Interactive::Acp(live_terminating));
+            let err = u_host
+                .op_unfreeze()
+                .await
+                .err()
+                .ok_or("unfreeze on dead unresolved ACP session must fail closed")?;
+            assert_eq!(err.code(), "acp_cleanup_failed");
+            assert!(u_host.snapshot().frozen, "frozen must NOT clear on unresolved cleanup");
+            assert!(u_host.has_unresolved_custody());
+            u_host.close().await;
+        }
+
+        // 9. Native `CommitKind::Mandatory` `StateWriteFailed` MUST still poison host
+        //    fail-closed (no regression on native delivery transitions, `P0-A`)!
+        {
+            let mut nat_cfg = HostConfig::for_session(dir.path(), "native-fail-closed")?;
+            nat_cfg.mode = WireMode::Interactive;
+            nat_cfg.interactive_backend = WireInteractiveBackend::Native;
+            nat_cfg.selection = Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&nat_cfg.state_dir)?;
+            let store = SessionStore::open(&nat_cfg.state_dir)?;
+            let nat_host = Host::new(nat_cfg, store, None)?;
+            *lock(&nat_host.inject_next_write_error) =
+                Some(StoreError::StateWriteFailed(std::io::Error::other("io")));
+            let err = nat_host
+                .commit(|_, s| {
+                    s.input_state = Some(WireInputState::Busy);
+                    Ok(())
+                })
+                .err()
+                .ok_or("expected native StateWriteFailed")?;
+            assert_eq!(err.code(), "state_write_failed");
+            assert!(
+                nat_host.is_poisoned(),
+                "Mandatory StateWriteFailed must poison host fail-closed"
+            );
+            nat_host.close().await;
+        }
         Ok(())
     }
 }

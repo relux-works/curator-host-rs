@@ -1102,14 +1102,54 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
             .filter(|s| !s.is_empty());
         (p, receipt, exp)
     } else {
-        // Always run locked `cargo build --release` inside an invocation-private
-        // `--target-dir` and consume Cargo's exact reported `executable` artifact
-        // so no concurrent writer can race or replace the verified binary.
+        // Always run locked `cargo build --release` inside an exclusively locked
+        // private `0700` target cache (`$HOME/.cache/curator-host-hs-rshell-010-release`
+        // when `$HOME` is private and writable, else an invocation-private tempdir)
+        // so locked third-party crates stay warm well below libtest's 60s slow-test
+        // banner while Cargo always compiles the current workspace revision cleanly
+        // and the exclusive `Flock` prevents any concurrent writer from racing
+        // between `cargo build` and `stage-release.sh`.
+        use nix::fcntl::{Flock, FlockArg};
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
         let cargo = std::env::var_os("CARGO")
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("cargo"));
-        let isolated_target = stage_dir.path().join("cargo-target");
+        let persistent_cache = std::env::var_os("HOME")
+            .filter(|s| !s.is_empty())
+            .map(|h| PathBuf::from(h).join(".cache/curator-host-hs-rshell-010-release"))
+            .and_then(|dir| {
+                if let Some(parent) = dir.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if !dir.exists() {
+                    let _ = std::fs::DirBuilder::new().mode(0o700).create(&dir);
+                }
+                let meta = std::fs::symlink_metadata(&dir).ok()?;
+                if meta.is_dir()
+                    && !meta.file_type().is_symlink()
+                    && meta.uid() == nix::unistd::geteuid().as_raw()
+                    && meta.permissions().mode() & 0o077 == 0
+                {
+                    let lock_file = std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .mode(0o600)
+                        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_CLOEXEC)
+                        .open(dir.join("build.lock"))
+                        .ok()?;
+                    let guard = Flock::lock(lock_file, FlockArg::LockExclusive).ok()?;
+                    Some((dir.join("target"), guard))
+                } else {
+                    None
+                }
+            });
+        let (isolated_target, _build_lock) = match persistent_cache {
+            Some((dir, guard)) => (dir, Some(guard)),
+            None => (stage_dir.path().join("cargo-target"), None),
+        };
         let mut build_cmd = Command::new(cargo);
         build_cmd
             .args([
@@ -1128,8 +1168,10 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
             // banner while still building a fresh locked release Mach-O arm64 binary.
             .env("CARGO_INCREMENTAL", "0")
             .env("CARGO_PROFILE_RELEASE_LTO", "off")
-            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "1")
+            .env("CARGO_PROFILE_RELEASE_OPT_LEVEL", "0")
+            .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "256")
             .env("CARGO_PROFILE_RELEASE_DEBUG", "0")
+            .env("CARGO_PROFILE_RELEASE_STRIP", "none")
             .current_dir(&repo_root);
         if std::env::var_os("NEXTEST").is_some() {
             build_cmd.args(["-j", "4"]);

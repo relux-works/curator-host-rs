@@ -731,9 +731,10 @@ impl Drop for RawMode {
         let _ = termios::tcsetattr(&self.fd, SetArg::TCSANOW, &self.saved);
     }
 }
-struct RawTerminal {
+pub(crate) struct RawTerminal {
     raw: Option<RawMode>,
     passthrough: bool,
+    alt_screen: bool,
 }
 impl RawTerminal {
     fn enter(passthrough: bool) -> Result<Self> {
@@ -744,14 +745,43 @@ impl RawTerminal {
         } else {
             None
         };
-        Ok(Self { raw, passthrough })
+        Ok(Self {
+            raw,
+            passthrough,
+            alt_screen: false,
+        })
+    }
+
+    /// Enters raw mode + alternate screen + bracketed paste for the host-owned
+    /// ACP split-input TUI (`HS-ACP-009`). Guarantees full restoration of
+    /// `\x1b[?2026l\x1b[?2004l\x1b[?25h\x1b[?1049l` + original `Termios` on Drop.
+    pub(crate) fn enter_for_acp() -> Result<Self> {
+        let raw = if std::io::stdin().is_terminal() {
+            Some(RawMode::enter(
+                std::io::stdin().as_fd().try_clone_to_owned()?,
+            )?)
+        } else {
+            None
+        };
+        let guard = Self {
+            raw,
+            passthrough: false,
+            alt_screen: true,
+        };
+        if std::io::stdout().is_terminal() {
+            let _ = output(b"\x1b[?1049h\x1b[?2004h\x1b[?25h");
+        }
+        Ok(guard)
     }
 }
 const RAW_TERMINAL_RESTORE: &[u8] = b"\x1b[?2004l\x1b[?2026l\x1b[r\x1b[?25h";
+const ACP_TERMINAL_RESTORE: &[u8] = b"\x1b[?2026l\x1b[?2004l\x1b[?25h\x1b[?1049l";
 
 impl Drop for RawTerminal {
     fn drop(&mut self) {
-        if self.raw.is_some() && std::io::stdout().is_terminal() {
+        if self.alt_screen && std::io::stdout().is_terminal() {
+            let _ = output(ACP_TERMINAL_RESTORE);
+        } else if self.raw.is_some() && std::io::stdout().is_terminal() {
             let _ = output(RAW_TERMINAL_RESTORE);
             if self.passthrough {
                 let _ = output(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1005l\x1b[?1006l\x1b[?1007l\x1b[?1015l\x1b[?1016l\x1b[?1049l");
@@ -760,7 +790,7 @@ impl Drop for RawTerminal {
         // raw's Drop restores the exact saved attributes, also on error paths.
     }
 }
-fn size() -> (u16, u16) {
+pub(crate) fn size() -> (u16, u16) {
     rustix::termios::tcgetwinsize(std::io::stdin())
         .ok()
         .filter(|s| s.ws_row > 0 && s.ws_col > 0)
@@ -772,7 +802,7 @@ fn size() -> (u16, u16) {
         .map(|s| (s.ws_row, s.ws_col))
         .unwrap_or((24, 80))
 }
-fn output(bytes: &[u8]) -> Result<()> {
+pub(crate) fn output(bytes: &[u8]) -> Result<()> {
     if !bytes.is_empty() {
         let mut out = std::io::stdout().lock();
         out.write_all(bytes)?;
@@ -780,7 +810,7 @@ fn output(bytes: &[u8]) -> Result<()> {
     }
     Ok(())
 }
-type InputChunk = std::io::Result<Vec<u8>>;
+pub(crate) type InputChunk = std::io::Result<Vec<u8>>;
 
 const INPUT_POLL_TIMEOUT_MS: u16 = 50;
 
@@ -986,7 +1016,7 @@ fn send_chunk(
     }
 }
 
-struct InputReader {
+pub(crate) struct InputReader {
     stop: Arc<AtomicBool>,
     wake_w: Option<OwnedFd>,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -994,7 +1024,7 @@ struct InputReader {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 impl InputReader {
-    fn start() -> Result<(tokio::sync::mpsc::Receiver<InputChunk>, Self)> {
+    pub(crate) fn start() -> Result<(tokio::sync::mpsc::Receiver<InputChunk>, Self)> {
         let source = open_input_source()?;
         Self::start_with_source(source, INPUT_POLL_TIMEOUT_MS)
     }

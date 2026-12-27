@@ -223,15 +223,16 @@ pub(crate) fn render_subcommand_help(
         ("start" | "serve", None) => format!(
             "Usage: curator-host {command} --execution {execution} [flags]\n\n\
              Key flags:\n  \
-             --mode headless|interactive          Session mode (default: headless)\n  \
-             --interactive-backend native|tmux    Interactive PTY backend\n  \
-             --interactive-delivery auto|wait_only Interactive delivery mode\n  \
-             --adapter NAME                       Runner adapter (json-fixture, codex, claude, ...)\n  \
-             --cmd COMMAND                        Interactive native PTY command\n  \
-             --plan FILE                          Runner plan JSON file (or stdin)\n  \
-             --access local|remote|locked         Session access ceiling\n  \
-             --supervisor SEAT                    Supervisor execution for WakeHooks\n  \
-             --detach                             Daemonize host process\n"
+             --mode headless|interactive              Session mode (default: headless)\n  \
+             --interactive-backend native|tmux|acp    Interactive backend (default: native)\n  \
+             --interactive-delivery auto|wait_only    Interactive delivery mode\n  \
+             --adapter NAME                           Runner adapter (json-fixture, codex, claude, ...)\n  \
+             --cmd COMMAND                            Interactive native PTY or ACP stdio command\n  \
+             --fresh-acp-session                      Skip ACP session/load without wiping host state\n  \
+             --plan FILE                              Runner plan JSON file (or stdin)\n  \
+             --access local|remote|locked             Session access ceiling\n  \
+             --supervisor SEAT                        Supervisor execution for WakeHooks\n  \
+             --detach                                 Daemonize host process\n"
         ),
         ("status", None) => format!(
             "Usage: curator-host status --execution {execution} [--timeout 5s] [--remote HOST:PORT --identity KEY]\n\n\

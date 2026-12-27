@@ -12,6 +12,7 @@ mod model;
 mod notice;
 pub mod osc7501;
 mod rpc;
+mod terminal_sanitize;
 
 pub use attachments::*;
 pub use codec::{GO_ZERO_TIME, GoBytes, GoRawJson, GoSlice, reject_duplicate_json_keys, to_go_json, to_go_json_pretty};
@@ -26,6 +27,7 @@ pub use osc7501::{
     Osc7501Event, Osc7501Kind, Osc7501State, Osc7501StreamParser, Osc7501StripFilter, ProgramStatus,
 };
 pub use rpc::*;
+pub use terminal_sanitize::{TerminalSanitizer, sanitize_terminal_text};
 
 pub const MAX_FRAME_BYTES: usize = 65_536;
 pub const MAX_NOTICE_PAYLOAD: usize = 32_768;

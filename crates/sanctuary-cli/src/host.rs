@@ -18,7 +18,7 @@ pub(crate) fn flags(args: &[String]) -> Result<Flags> {
     let flags = Flags::parse(
         args,
         "home socket socket-group socket-mode runner state execution session supervisor supervisor-socket adapter mode interactive-backend interactive-delivery scrollback-lines scroll-mode detach-key cmd tmux-session runner-pid access listen unstuck-config notice-mode codex-policy input-state vendor model reasoning io-timeout native-release workspace poll-interval plan stop-signal runtime-provider curator-bin haligward-bin startup-attachments",
-        "auto-supervisor-hook detach fresh resume-stopped __detached-child",
+        "auto-supervisor-hook detach fresh fresh-acp-session resume-stopped __detached-child",
     )?;
     flags.no_positionals()?;
     Ok(flags)
@@ -49,9 +49,40 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
     } else {
         global.features.interactive_backend.unwrap_or_default()
     };
+    if mode == WireMode::Interactive && backend == WireInteractiveBackend::Acp {
+        // Option B (`HS-ACP-010`): ACP seats MUST use `<home>/sessions/<exec>`
+        // (no relocated `--state` override) so ONE exclusive `host.lock` owns
+        // execution-scoped custody across same-root and cross-root admission.
+        if let Some(custom_state) = f.optional("state") {
+            let default_state = store::resolve_session_paths(
+                Some(&home),
+                &execution,
+                None,
+                None,
+                None,
+            )?
+            .state_dir;
+            let trimmed_custom = custom_state.trim_end_matches('/');
+            let trimmed_custom = if trimmed_custom.is_empty() {
+                "/"
+            } else {
+                trimmed_custom
+            };
+            if Path::new(trimmed_custom) != default_state.as_path() {
+                return Err(CliError::args("invalid_state_directory"));
+            }
+        }
+        let Some(raw_cmd) = f.get("cmd") else {
+            return Err(CliError::args("invalid_interactive_command"));
+        };
+        transport::parse_acp_argv(raw_cmd).map_err(|e| CliError::args(e.code().to_owned()))?;
+    }
     let adapter = f.optional("adapter").unwrap_or_else(|| {
         if mode == WireMode::Interactive
-            && backend == WireInteractiveBackend::Native
+            && matches!(
+                backend,
+                WireInteractiveBackend::Native | WireInteractiveBackend::Acp
+            )
             && f.optional("cmd").is_some()
         {
             "json-fixture".into()
@@ -237,6 +268,7 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         supervisor_socket: f.optional("supervisor-socket").map(PathBuf::from),
         auto_supervisor_hook: f.boolean("auto-supervisor-hook", true),
         fresh: f.boolean("fresh", false),
+        fresh_acp_session: f.boolean("fresh-acp-session", false),
         resume_stopped: f.boolean("resume-stopped", false),
         plan,
         spawn_runner: command == "start",
@@ -251,7 +283,7 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
 fn uses_nop_runner(cfg: &HostConfig) -> bool {
     cfg.mode == WireMode::Interactive
         && match cfg.interactive_backend {
-            WireInteractiveBackend::Native => cfg.cmd.is_some(),
+            WireInteractiveBackend::Native | WireInteractiveBackend::Acp => cfg.cmd.is_some(),
             WireInteractiveBackend::Tmux => cfg.tmux_session.is_some(),
         }
 }
@@ -328,13 +360,21 @@ pub(crate) async fn run(command: &str, args: &[String]) -> Result<u8> {
         let mut child_args = vec![command.to_owned()];
         child_args.extend_from_slice(args);
         child_args.push("--__detached-child=true".into());
+        let ready_timeout = if cfg.mode == WireMode::Interactive
+            && cfg.interactive_backend == WireInteractiveBackend::Acp
+        {
+            // HS-ACP-002: aligned outer detach timeout (15s) above ACP_HANDSHAKE_TIMEOUT (8s).
+            Duration::from_secs(15)
+        } else {
+            Duration::from_secs(10)
+        };
         let receipt = transport::spawn_detached(DetachConfig {
             exe: std::env::current_exe()?,
             args: child_args,
             socket_path: cfg.host_socket.clone(),
             log_path: cfg.state_dir.join("host.log"),
             stdin_plan,
-            ready_timeout: Duration::from_secs(10),
+            ready_timeout,
             extra_env: Vec::new(),
         })
         .await?;
@@ -456,6 +496,47 @@ mod tests {
             .err()
             .ok_or_else(|| CliError::runtime("expected invalid_tmux_session error"))?;
         assert!(tmux_err.to_string().contains("invalid_tmux_session"), "{tmux_err}");
+
+        // Option B (`HS-ACP-010`): custom `--state` relocation is rejected on
+        // `interactive_backend = acp` while matching default path succeeds and
+        // native relocated `--state` remains supported!
+        let relocated = home.path().join("custom-state");
+        let acp_reloc = vec![
+            "--home".to_owned(),
+            home.path().to_string_lossy().into_owned(),
+            "--execution=acp-seat".to_owned(),
+            "--mode=interactive".to_owned(),
+            "--interactive-backend=acp".to_owned(),
+            "--cmd=/bin/cat".to_owned(),
+            format!("--state={}", relocated.display()),
+        ];
+        let acp_err = config("start", &flags(&acp_reloc)?, None)
+            .err()
+            .ok_or_else(|| CliError::runtime("expected ACP relocated --state refusal"))?;
+        assert!(acp_err.to_string().contains("invalid_state_directory"), "{acp_err}");
+
+        let acp_default_state = home.path().join("sessions/acp-seat");
+        let acp_ok = vec![
+            "--home".to_owned(),
+            home.path().to_string_lossy().into_owned(),
+            "--execution=acp-seat".to_owned(),
+            "--mode=interactive".to_owned(),
+            "--interactive-backend=acp".to_owned(),
+            "--cmd=/bin/cat".to_owned(),
+            format!("--state={}", acp_default_state.display()),
+        ];
+        assert!(config("start", &flags(&acp_ok)?, None).is_ok());
+
+        let native_reloc = vec![
+            "--home".to_owned(),
+            home.path().to_string_lossy().into_owned(),
+            "--execution=nat-seat".to_owned(),
+            "--mode=interactive".to_owned(),
+            "--interactive-backend=native".to_owned(),
+            "--cmd=/bin/cat".to_owned(),
+            format!("--state={}", relocated.display()),
+        ];
+        assert!(config("start", &flags(&native_reloc)?, None).is_ok());
         Ok(())
     }
 }

@@ -198,13 +198,23 @@ async fn nonblocking_drain_and_persistent_wait_stream_armed() -> TestResult {
         }
         Err(_) => return Err("unacked stream item was lost".into()),
     }
-    match c.drain_begin("drain-stream").await? {
-        Ok(offer) => {
-            assert_eq!(offer.delivery().combined, "drain backlog item");
-            let state = offer.ack().await?;
-            assert!(state.pending_interactive.is_empty());
+    // Unacked two-phase `drain_begin` drop also preserves the item. Allow the
+    // server's socket EOF handler to release the dropped drain claim before
+    // asserting the unacked item is re-offered (avoids single-test scheduling race).
+    let reclaim_deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+        match c.drain_begin("drain-stream").await? {
+            Ok(offer) => {
+                assert_eq!(offer.delivery().combined, "drain backlog item");
+                let state = offer.ack().await?;
+                assert!(state.pending_interactive.is_empty());
+                break;
+            }
+            Err(_) if Instant::now() < reclaim_deadline => {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            Err(_) => return Err("unacked drain offer was lost".into()),
         }
-        Err(_) => return Err("unacked drain offer was lost".into()),
     }
 
     // 5. Orderly host shutdown sends an explicit terminal `"shutdown"` frame so

@@ -41,6 +41,8 @@ pub enum StoreError {
     InvalidExecution,
     #[error("invalid_socket_path")]
     InvalidSocketPath,
+    #[error("acp_cleanup_failed")]
+    CustodyUnresolved,
 }
 
 impl StoreError {
@@ -66,6 +68,7 @@ impl StoreError {
             Self::AccessExceedsGlobalCeiling => "access_exceeds_global_ceiling",
             Self::InvalidExecution => "invalid_execution",
             Self::InvalidSocketPath => "invalid_socket_path",
+            Self::CustodyUnresolved => "acp_cleanup_failed",
         }
     }
 }

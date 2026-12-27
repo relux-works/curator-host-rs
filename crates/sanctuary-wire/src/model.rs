@@ -263,6 +263,10 @@ pub struct State {
     pub tmux_session: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub native_session: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub acp_session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_inflight: Option<AcpInflightTurn>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalStatus>,
     #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
@@ -1074,6 +1078,255 @@ pub struct DriverUsage {
     pub cache_read_tokens: u64,
     pub native_session: String,
     pub native_turn: String,
+}
+
+/// Maximum byte length of a persisted ACP `sessionId` (`SPEC-013` `HS-ACP-002`).
+pub const MAX_ACP_SESSION_ID_BYTES: usize = 256;
+/// Maximum byte length of an ACP attach prompt correlation `req_id` (`HS-ACP-008`).
+pub const MAX_ACP_REQ_ID_BYTES: usize = 64;
+/// Maximum serialized UTF-8 JSON size of one `AcpAttachEvent` before Base64
+/// framing (`<= 43,723 B` inside `MAX_FRAME_BYTES = 65_536`, `HS-ACP-008`).
+pub const MAX_ACP_ATTACH_EVENT_BYTES: usize = 32_768;
+/// Maximum UTF-8 byte length per chunk when splitting long ACP text events.
+pub const MAX_ACP_TEXT_CHUNK_BYTES: usize = 16_384;
+/// Maximum serialized UTF-8 JSON size of a `PromptAck` event (`HS-ACP-008`).
+pub const MAX_ACP_PROMPT_ACK_JSON_BYTES: usize = 1024;
+
+/// Validates an ACP `sessionId` (`1..=256` bytes, zero ASCII control bytes `< 0x20` or `0x7f`).
+pub fn validate_acp_session_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty()
+        || id.len() > MAX_ACP_SESSION_ID_BYTES
+        || id.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("acp_protocol_error");
+    }
+    Ok(())
+}
+
+/// Validates an ACP attach prompt correlation `req_id` (`1..=64` ASCII `[A-Za-z0-9._-]`).
+pub fn validate_acp_req_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty()
+        || id.len() > MAX_ACP_REQ_ID_BYTES
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid_frame");
+    }
+    Ok(())
+}
+
+/// Truncates `s` to at most `max_bytes` along a valid UTF-8 character boundary.
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Splits `text` into valid UTF-8 slices each at most `max_bytes` bytes long.
+pub fn split_utf8_chunks(text: &str, max_bytes: usize) -> Vec<&str> {
+    let cap = max_bytes.max(4);
+    if text.is_empty() {
+        return vec![""];
+    }
+    let mut chunks = Vec::new();
+    let mut rest = text;
+    while !rest.is_empty() {
+        let piece = truncate_utf8_bytes(rest, cap);
+        chunks.push(piece);
+        rest = &rest[piece.len()..];
+    }
+    chunks
+}
+
+/// Durable pending-intent record persisted BEFORE writing `session/prompt` to
+/// an ACP child's `stdin` (`SPEC-013` `HS-ACP-005`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpInflightTurn {
+    pub item_id: String,
+    pub item_rev: u64,
+    pub source: String,
+    pub acp_session_id: String,
+    pub rpc_id: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub started_at: String,
+}
+
+/// Structured client->host prompt submission payload carried inside
+/// `AttachFrame { kind: "prompt", data: <UTF-8 JSON> }` (`HS-ACP-008`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpPromptSubmit {
+    pub req_id: String,
+    pub text: String,
+}
+
+/// Structured host->client event payload carried inside
+/// `AttachFrame { kind: "acp_event", data: <UTF-8 JSON> }` (`HS-ACP-008`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+pub enum AcpAttachEvent {
+    ReplayEnd {
+        seq: u64,
+        input_state: WireInputState,
+        queued: usize,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        acp_session_id: String,
+    },
+    Status {
+        seq: u64,
+        input_state: WireInputState,
+        queued: usize,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        acp_session_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+    TurnStart {
+        seq: u64,
+        turn_id: String,
+        source: String,
+        text: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        continuation: bool,
+    },
+    AssistantChunk {
+        seq: u64,
+        turn_id: String,
+        text: String,
+    },
+    ToolCall {
+        seq: u64,
+        turn_id: String,
+        tool_call_id: String,
+        title: String,
+        status: String,
+    },
+    TurnEnd {
+        seq: u64,
+        turn_id: String,
+        stop_reason: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        error: String,
+    },
+    SystemNotice {
+        seq: u64,
+        level: String,
+        text: String,
+    },
+    PromptAck {
+        seq: u64,
+        req_id: String,
+        accepted: bool,
+        code: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
+}
+
+impl AcpAttachEvent {
+    pub fn seq(&self) -> u64 {
+        match self {
+            Self::ReplayEnd { seq, .. }
+            | Self::Status { seq, .. }
+            | Self::TurnStart { seq, .. }
+            | Self::AssistantChunk { seq, .. }
+            | Self::ToolCall { seq, .. }
+            | Self::TurnEnd { seq, .. }
+            | Self::SystemNotice { seq, .. }
+            | Self::PromptAck { seq, .. } => *seq,
+        }
+    }
+
+    pub fn set_seq(&mut self, next: u64) {
+        match self {
+            Self::ReplayEnd { seq, .. }
+            | Self::Status { seq, .. }
+            | Self::TurnStart { seq, .. }
+            | Self::AssistantChunk { seq, .. }
+            | Self::ToolCall { seq, .. }
+            | Self::TurnEnd { seq, .. }
+            | Self::SystemNotice { seq, .. }
+            | Self::PromptAck { seq, .. } => *seq = next,
+        }
+    }
+
+    /// Builds a `PromptAck` guaranteed to serialize within
+    /// `MAX_ACP_PROMPT_ACK_JSON_BYTES` (`1024 B`) even under worst-case JSON
+    /// escaping (e.g. 512 quotation marks in `detail`).
+    pub fn prompt_ack(
+        seq: u64,
+        req_id: impl Into<String>,
+        accepted: bool,
+        code: impl Into<String>,
+        detail: &str,
+    ) -> Self {
+        let req_id = truncate_utf8_bytes(&req_id.into(), MAX_ACP_REQ_ID_BYTES).to_owned();
+        let code = truncate_utf8_bytes(&code.into(), 64).to_owned();
+        let mut max_detail = detail.len().min(512);
+        loop {
+            let candidate = Self::PromptAck {
+                seq,
+                req_id: req_id.clone(),
+                accepted,
+                code: code.clone(),
+                detail: truncate_utf8_bytes(detail, max_detail).to_owned(),
+            };
+            if serde_json::to_vec(&candidate)
+                .is_ok_and(|raw| raw.len() <= MAX_ACP_PROMPT_ACK_JSON_BYTES)
+                || max_detail == 0
+            {
+                return candidate;
+            }
+            max_detail /= 2;
+        }
+    }
+}
+
+/// Encodes one `AcpAttachEvent` into an `AttachFrame { kind: "acp_event" }`,
+/// enforcing BOTH `MAX_ACP_ATTACH_EVENT_BYTES` (`32_768 B`) and the newline-
+/// inclusive `MAX_FRAME_BYTES` (`65_536 B`) IPC wire ceiling (`HS-ACP-008`).
+pub fn encode_acp_attach_frame(event: &AcpAttachEvent) -> Result<AttachFrame, &'static str> {
+    let payload = serde_json::to_vec(event).map_err(|_| "invalid_frame")?;
+    if payload.len() > MAX_ACP_ATTACH_EVENT_BYTES {
+        return Err("frame_too_large");
+    }
+    let frame = AttachFrame {
+        kind: "acp_event".to_owned(),
+        data: GoBytes::from(payload),
+        rows: 0,
+        cols: 0,
+    };
+    let wire = to_go_json(&frame).map_err(|_| "invalid_frame")?;
+    if wire.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(frame)
+}
+
+/// Encodes and preflights a client `AcpPromptSubmit` into an
+/// `AttachFrame { kind: "prompt" }`, enforcing `validate_acp_req_id` and the
+/// exact serialized JSON+Base64+newline `MAX_FRAME_BYTES` ceiling (`HS-ACP-008`).
+pub fn encode_acp_prompt_frame(submit: &AcpPromptSubmit) -> Result<AttachFrame, &'static str> {
+    validate_acp_req_id(&submit.req_id)?;
+    let payload = serde_json::to_vec(submit).map_err(|_| "invalid_frame")?;
+    let frame = AttachFrame {
+        kind: "prompt".to_owned(),
+        data: GoBytes::from(payload),
+        rows: 0,
+        cols: 0,
+    };
+    let wire = to_go_json(&frame).map_err(|_| "invalid_frame")?;
+    if wire.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(frame)
 }
 
 #[cfg(test)]

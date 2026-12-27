@@ -2,6 +2,7 @@
 //! Thin async transport, PTY/tmux backend, runner, UDS/TLS 1.3 control server,
 //! zero FD-leak daemonizer, and supervision runtime (`SPEC-011`).
 
+mod acp;
 mod client;
 mod detach;
 mod exec_loop;
@@ -14,12 +15,15 @@ mod runner;
 mod seat_files;
 mod server;
 mod startup_attachments;
+mod structured;
 mod tls;
 mod tmux;
 mod unstuck;
 mod util;
 mod vt;
 
+pub use acp::{ACP_HANDSHAKE_TIMEOUT, parse_acp_argv};
+pub use structured::{CleanupStatus, StructuredEvent, SubmitTurn, TurnOrigin, TurnOutcome};
 pub use detach::mark_inherited_fds_cloexec;
 pub use exec_loop::{
     DeadLetterEscalation, DeadLetterFlushSummary, DeadLetterRecord, EXEC_LOOP_ENV_ALLOWLIST,
@@ -440,6 +444,9 @@ pub struct HostConfig {
     pub supervisor_socket: Option<PathBuf>,
     pub auto_supervisor_hook: bool,
     pub fresh: bool,
+    /// Skip `session/load` on first ACP startup without destructively wiping
+    /// host `state.json` (`SPEC-013` `HS-ACP-001`).
+    pub fresh_acp_session: bool,
     /// Opt-in (`--resume-stopped`, emitted by `up`): reopen a seat whose
     /// persisted state carries an ordinary `stop` latch. Never overrides a
     /// security stop or an unknown fence; `false` keeps the stop latch.
@@ -505,6 +512,7 @@ impl HostConfig {
             supervisor_socket: None,
             auto_supervisor_hook: false,
             fresh: false,
+            fresh_acp_session: false,
             resume_stopped: false,
             plan: None,
             spawn_runner: true,

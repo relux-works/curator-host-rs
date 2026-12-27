@@ -1364,3 +1364,122 @@ fn validate_state_enforces_valid_guard_and_tmux_session_names() -> TestResult {
     code(validate_state(&injected_dotted), "state_corrupt");
     Ok(())
 }
+
+// Claim (SPEC-013 ACP-V01): validate_state enforces `acp_session_id` bounds
+// and `acp_inflight` referential integrity against `pending_interactive`,
+// permitting post-recovery `acp_inflight.acp_session_id != state.acp_session_id`.
+#[test]
+fn validate_state_enforces_acp_session_id_and_inflight_referential_integrity() -> TestResult {
+    let base = fixture();
+
+    // Invalid acp_session_id -> state_corrupt
+    let mut bad_sid = base.clone();
+    bad_sid.acp_session_id = "sess\x1b[31m".into();
+    code(validate_state(&bad_sid), "state_corrupt");
+    let mut long_sid = base.clone();
+    long_sid.acp_session_id = "s".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES + 1);
+    code(validate_state(&long_sid), "state_corrupt");
+
+    // Valid acp_session_id + valid referential acp_inflight (including post-fallback
+    // session ID mismatch) -> Ok
+    let mut ok = base.clone();
+    ok.acp_session_id = "sess_new_2".into();
+    ok.pending_interactive = vec![sanctuary_wire::InteractiveQueueItem {
+        id: "iq-1".into(),
+        source: "enqueue".into(),
+        prompt: "hello".into(),
+        created_at: "2026-12-26T00:00:00Z".into(),
+        rev: 3,
+        ..Default::default()
+    }]
+    .into();
+    ok.acp_inflight = Some(sanctuary_wire::AcpInflightTurn {
+        item_id: "iq-1".into(),
+        item_rev: 3,
+        source: "enqueue".into(),
+        acp_session_id: "sess_old_1".into(),
+        rpc_id: 9,
+        started_at: "2026-12-26T00:00:00Z".into(),
+    });
+    validate_state(&ok)?;
+
+    // Negative: missing queue item -> state_corrupt
+    let mut missing = ok.clone();
+    missing.pending_interactive = Default::default();
+    code(validate_state(&missing), "state_corrupt");
+
+    // Negative: mismatched revision -> state_corrupt
+    let mut wrong_rev = ok.clone();
+    if let Some(t) = wrong_rev.acp_inflight.as_mut() {
+        t.item_rev = 4;
+    }
+    code(validate_state(&wrong_rev), "state_corrupt");
+
+    // Negative: rev == 0 -> state_corrupt
+    let mut zero_rev = ok.clone();
+    if let Some(t) = zero_rev.acp_inflight.as_mut() {
+        t.item_rev = 0;
+    }
+    code(validate_state(&zero_rev), "state_corrupt");
+
+    // Negative: rpc_id == 0 -> state_corrupt
+    let mut zero_rpc = ok.clone();
+    if let Some(t) = zero_rpc.acp_inflight.as_mut() {
+        t.rpc_id = 0;
+    }
+    code(validate_state(&zero_rpc), "state_corrupt");
+
+    // Negative: source mismatch -> state_corrupt
+    let mut wrong_src = ok.clone();
+    if let Some(t) = wrong_src.acp_inflight.as_mut() {
+        t.source = "human".into();
+    }
+    code(validate_state(&wrong_src), "state_corrupt");
+
+    // Negative: duplicate matching item in pending_interactive -> state_corrupt
+    let mut dup = ok;
+    let extra = dup.pending_interactive[0].clone();
+    dup.pending_interactive.make_mut().push(extra);
+    code(validate_state(&dup), "state_corrupt");
+    Ok(())
+}
+
+// Claim (P0-1 / P1-2):
+// 1. Pre-rename privacy/write failures (`StateNotPrivate` / `StateDirectoryNotPrivate`)
+//    clean `state.pending` cleanly instead of stranding a marker.
+// 2. Durable `mark_custody_unresolved` persists `custody.unresolved` and refuses
+//    `SessionStore::open` even after the original `SessionStore` handle is dropped!
+#[test]
+fn pre_rename_failure_cleans_pending_and_custody_interlock_survives_drop() -> TestResult {
+    let tmp = tempfile::tempdir()?;
+    let state_dir = tmp.path().join("seat-custody");
+    let store = SessionStore::open(&state_dir)?;
+    let state = fixture();
+    store.write(&state)?;
+
+    // Widen `state.json` permissions to 0644 -> pre-rename check fails with
+    // `StateNotPrivate` and MUST NOT leave a stranded `state.pending`!
+    fs::set_permissions(state_dir.join("state.json"), fs::Permissions::from_mode(0o644))?;
+    code(store.write(&state), "state_not_private");
+    assert!(
+        !state_dir.join("state.pending").exists(),
+        "pre-rename StateNotPrivate must not strand state.pending"
+    );
+    // Restore 0600 -> subsequent write succeeds cleanly!
+    fs::set_permissions(state_dir.join("state.json"), fs::Permissions::from_mode(0o600))?;
+    store.write(&state)?;
+
+    // Persist unresolved custody interlock, DROP original store (releasing flock),
+    // and verify a fresh `SessionStore::open` STILL fails closed (`acp_cleanup_failed`)!
+    store.mark_custody_unresolved(4242)?;
+    assert_eq!(
+        fs::metadata(state_dir.join("custody.unresolved"))?
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    drop(store);
+    code(SessionStore::open(&state_dir), "acp_cleanup_failed");
+    Ok(())
+}
