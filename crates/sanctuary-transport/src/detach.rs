@@ -71,35 +71,76 @@ pub(crate) async fn check_alternate_home_conflict_with_home(
     execution: &str,
     own_socket: &Path,
 ) -> Result<(), TransportError> {
-    for alt_home in sanctuary_store::alternate_default_home_roots_with(active_home, user_home) {
-        let Ok(alt_paths) =
-            sanctuary_store::resolve_session_paths(Some(&alt_home), execution, None, None, None)
-        else {
-            continue;
-        };
-        let sock_live = alt_paths.host_socket != own_socket
-            && ipc::probe_socket(&alt_paths.host_socket).await.ok() == Some(SocketProbe::Live);
-        let lock_held = sanctuary_store::is_lock_held(&alt_paths.state_dir).unwrap_or(false);
-        if sock_live || lock_held {
-            return Err(TransportError::coded(
-                "host_already_active",
-                format!(
-                    "execution {:?} is already live under alternate home {} ({})",
-                    execution,
-                    alt_home.display(),
-                    alt_paths.host_socket.display()
-                ),
-            ));
-        }
-        if sanctuary_store::has_unresolved_custody(&alt_paths.state_dir).unwrap_or(true) {
-            return Err(TransportError::coded(
+    let alt_roots = sanctuary_store::try_alternate_default_home_roots_with(active_home, user_home)
+        .map_err(|_| {
+            TransportError::coded(
                 "acp_cleanup_failed",
                 format!(
-                    "execution {:?} has unresolved process-group custody under alternate home {}",
-                    execution,
-                    alt_home.display()
+                    "failed to inspect alternate default home roots for execution {:?}",
+                    execution
                 ),
-            ));
+            )
+        })?;
+    for alt_home in alt_roots {
+        let alt_paths =
+            sanctuary_store::resolve_session_paths(Some(&alt_home), execution, None, None, None)
+                .map_err(|_| {
+                    TransportError::coded(
+                        "acp_cleanup_failed",
+                        format!(
+                            "failed to resolve alternate session paths under {}",
+                            alt_home.display()
+                        ),
+                    )
+                })?;
+        if alt_paths.host_socket != own_socket {
+            match ipc::probe_socket(&alt_paths.host_socket).await {
+                Ok(SocketProbe::Live) => {
+                    return Err(TransportError::coded(
+                        "host_already_active",
+                        format!(
+                            "execution {:?} is already live under alternate home {} ({})",
+                            execution,
+                            alt_home.display(),
+                            alt_paths.host_socket.display()
+                        ),
+                    ));
+                }
+                Ok(SocketProbe::Absent | SocketProbe::Stale) => {}
+                Err(err) => {
+                    return Err(TransportError::coded(
+                        "host_already_active",
+                        format!(
+                            "failed to probe alternate socket {} for execution {:?}: {err}",
+                            alt_paths.host_socket.display(),
+                            execution
+                        ),
+                    ));
+                }
+            }
+        }
+        match sanctuary_store::probe_alternate_session_dir(&alt_paths.state_dir) {
+            Ok(sanctuary_store::AlternateDirStatus::Clear) => {}
+            Ok(sanctuary_store::AlternateDirStatus::LockHeld) => {
+                return Err(TransportError::coded(
+                    "host_already_active",
+                    format!(
+                        "execution {:?} holds host.lock under alternate home {}",
+                        execution,
+                        alt_home.display()
+                    ),
+                ));
+            }
+            Ok(sanctuary_store::AlternateDirStatus::CustodyUnresolved) | Err(_) => {
+                return Err(TransportError::coded(
+                    "acp_cleanup_failed",
+                    format!(
+                        "execution {:?} has unresolved process-group custody under alternate home {}",
+                        execution,
+                        alt_home.display()
+                    ),
+                ));
+            }
         }
     }
     Ok(())

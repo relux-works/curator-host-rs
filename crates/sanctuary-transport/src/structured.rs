@@ -10,6 +10,7 @@
 //! or `codex_app_server` adapters) and emit normalized [`StructuredEvent`]s.
 
 use crate::TransportError;
+use sanctuary_wire::{ModelOption, SlashCommand, TurnUsage, truncate_utf8_bytes};
 use std::{
     future::Future,
     path::PathBuf,
@@ -51,11 +52,72 @@ pub struct SubmitTurn {
     pub text: String,
 }
 
+/// Sparse turn usage patch preserving per-counter presence across streaming
+/// `usage_update` notifications and final `Completed.usage` settlement (`DIR-259`),
+/// so a quota-only final response preserves streamed token counts while an
+/// explicit `0` overrides them.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TurnUsagePatch {
+    pub input_tokens: Option<u64>,
+    pub cached_tokens: Option<u64>,
+    pub output_tokens: Option<u64>,
+    pub quota_remaining_pct: Option<u8>,
+    pub quota_reset_at: Option<String>,
+}
+
+impl TurnUsagePatch {
+    #[must_use]
+    pub fn bounded(mut self) -> Self {
+        self.quota_remaining_pct = self.quota_remaining_pct.map(|p| p.min(100));
+        self.quota_reset_at = self
+            .quota_reset_at
+            .map(|s| truncate_utf8_bytes(&s, 64).to_owned())
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    pub fn merge_from(&mut self, newer: Self) {
+        let newer = newer.bounded();
+        if let Some(v) = newer.input_tokens {
+            self.input_tokens = Some(v);
+        }
+        if let Some(v) = newer.cached_tokens {
+            self.cached_tokens = Some(v);
+        }
+        if let Some(v) = newer.output_tokens {
+            self.output_tokens = Some(v);
+        }
+        if let Some(v) = newer.quota_remaining_pct {
+            self.quota_remaining_pct = Some(v);
+        }
+        if let Some(v) = newer.quota_reset_at {
+            self.quota_reset_at = Some(v);
+        }
+    }
+
+    #[must_use]
+    pub fn into_turn_usage(self, turns: u64) -> TurnUsage {
+        let bounded = self.bounded();
+        TurnUsage {
+            input_tokens: bounded.input_tokens.unwrap_or(0),
+            cached_tokens: bounded.cached_tokens.unwrap_or(0),
+            output_tokens: bounded.output_tokens.unwrap_or(0),
+            turns,
+            quota_remaining_pct: bounded.quota_remaining_pct,
+            quota_reset_at: bounded.quota_reset_at.unwrap_or_default(),
+        }
+    }
+}
+
 /// Normalized terminal outcome for one submitted structured turn (`SPEC-013` §3).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TurnOutcome {
-    /// Correlated normal terminal completion (`end_turn`, `max_tokens`, etc.).
-    Completed { stop_reason: String },
+    /// Correlated normal terminal completion (`end_turn`, `max_tokens`, etc.),
+    /// optionally carrying authoritative per-field turn usage metadata (`DIR-259`).
+    Completed {
+        stop_reason: String,
+        usage: Option<TurnUsagePatch>,
+    },
     /// Correlated explicit cancellation (`stopReason: "cancelled"` or `-32800`).
     Cancelled,
     /// Ambiguous outcome requiring durable `fence = Unknown` + operator release.
@@ -65,6 +127,10 @@ pub enum TurnOutcome {
 /// Normalized streaming event emitted by any [`StructuredBackend`] driver.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StructuredEvent {
+    ThoughtDelta {
+        turn_id: String,
+        text: String,
+    },
     TextDelta {
         turn_id: String,
         text: String,
@@ -72,8 +138,26 @@ pub enum StructuredEvent {
     ToolStatus {
         turn_id: String,
         tool_call_id: String,
+        kind: String,
         title: String,
         status: String,
+        detail: String,
+    },
+    AvailableCommands {
+        commands: Vec<SlashCommand>,
+    },
+    ModelChanged {
+        current_model: String,
+        available_models: Vec<ModelOption>,
+    },
+    /// Clears the active model identifier for this generation when a model
+    /// mutation returns an invalid or contradictory authoritative value (`DIR-259`).
+    ModelInvalidated {
+        available_models: Vec<ModelOption>,
+    },
+    UsageUpdate {
+        turn_id: String,
+        usage: TurnUsagePatch,
     },
     TurnCompleted {
         turn_id: String,
@@ -114,6 +198,26 @@ pub(crate) enum StructuredDriverKind {
 /// Sink receiving normalized [`StructuredEvent`]s emitted by any driver.
 pub(crate) trait StructuredEventSink: Send + Sync {
     fn emit(&self, event: StructuredEvent);
+    /// Emits a generation-tagged runtime event so a retiring generation's late
+    /// capability/model/usage emissions can NEVER clobber a freshly promoted
+    /// replacement generation (`DIR-259`).
+    fn emit_for_gen(&self, _generation: u64, event: StructuredEvent) {
+        self.emit(event);
+    }
+    /// Emits a handshake-scoped event tagged with its optional protocol session
+    /// ID so late notifications from a failed prior handshake attempt are
+    /// filtered cleanly before promotion (`DIR-259`).
+    fn emit_for_session(&self, _session_id: Option<&str>, event: StructuredEvent) {
+        self.emit(event);
+    }
+    /// Retains only staged pre-promotion events matching `session_id` (or
+    /// sessionless events), discarding any stale notifications from prior
+    /// handshake attempts (`DIR-259`).
+    fn retain_session_staged(&self, _session_id: &str) {}
+    /// Discards staged pre-promotion events (e.g. before `session/load` ->
+    /// `session/new` handshake fallback, `DIR-259`). Default is a no-op for
+    /// already-published sinks.
+    fn clear_staged(&self) {}
 }
 
 /// Runtime-agnostic custody handle for an unpublished handshake / restart
@@ -199,6 +303,15 @@ pub(crate) trait StructuredBackend: Send + Sync {
     fn unregister_turn(&self, rpc_id: u64);
     fn submit_turn(&self, req: SubmitTurn) -> Pin<Box<dyn Future<Output = TurnOutcome> + Send + '_>>;
     fn cancel_turn(&self, expected_gen: u64, target_rpc_id: u64) -> bool;
+    /// Optional runtime-agnostic model switch capability (`DIR-259`).
+    /// Drivers that do not support live model switching inherit the default
+    /// `unsupported_operation` refusal cleanly.
+    fn set_model(
+        &self,
+        _model_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<String, TransportError>> + Send + '_>> {
+        Box::pin(async { Err(crate::util::coded("unsupported_operation")) })
+    }
     /// Signals `SIGSTOP` strictly if the process group is live under custody
     /// serialization; returns `Ok(true)` if paused, or `Ok(false)` if the
     /// session entered `Terminating`/`Extinct` and callers must await confirmed
@@ -288,6 +401,11 @@ pub(crate) struct MockStructuredBackend {
     exited_rx: watch::Receiver<bool>,
     sink: Option<Arc<dyn StructuredEventSink>>,
     submitted: Mutex<Vec<SubmitTurn>>,
+    current_model: Mutex<String>,
+    #[cfg(test)]
+    set_model_gate: Mutex<Option<Arc<Notify>>>,
+    #[cfg(test)]
+    set_model_error: Mutex<Option<&'static str>>,
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -317,7 +435,26 @@ impl MockStructuredBackend {
             exited_rx,
             sink,
             submitted: Mutex::new(Vec::new()),
+            current_model: Mutex::new("mock-default".to_owned()),
+            #[cfg(test)]
+            set_model_gate: Mutex::new(None),
+            #[cfg(test)]
+            set_model_error: Mutex::new(None),
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_model_gate(&self, gate: Option<Arc<Notify>>) {
+        *lock_gate(&self.set_model_gate) = gate;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_model_error(&self, code: Option<&'static str>) {
+        *lock_gate(&self.set_model_error) = code;
+    }
+
+    pub(crate) fn current_model(&self) -> String {
+        lock_gate(&self.current_model).clone()
     }
 
     pub(crate) fn with_cleanup_status(mut self, status: CleanupStatus) -> Self {
@@ -416,8 +553,10 @@ impl StructuredBackend for MockStructuredBackend {
                 sink.emit(StructuredEvent::ToolStatus {
                     turn_id: req.turn_id.clone(),
                     tool_call_id: format!("mock-tc-{}", req.rpc_id),
+                    kind: "execute".to_owned(),
                     title: "MockTool".to_owned(),
                     status: "completed".to_owned(),
+                    detail: String::new(),
                 });
                 sink.emit(StructuredEvent::TextDelta {
                     turn_id: req.turn_id.clone(),
@@ -429,6 +568,7 @@ impl StructuredBackend for MockStructuredBackend {
                 let outcome = tokio::select! {
                     () = tokio::time::sleep(self.turn_delay) => TurnOutcome::Completed {
                         stop_reason: "end_turn".to_owned(),
+                        usage: None,
                     },
                     () = self.cancel_notify.notified() => {
                         if lock_gate(&self.gate).take_cancel(req.rpc_id) {
@@ -436,6 +576,7 @@ impl StructuredBackend for MockStructuredBackend {
                         } else {
                             TurnOutcome::Completed {
                                 stop_reason: "end_turn".to_owned(),
+                                usage: None,
                             }
                         }
                     }
@@ -456,6 +597,7 @@ impl StructuredBackend for MockStructuredBackend {
             lock_gate(&self.gate).unregister(req.rpc_id);
             let outcome = TurnOutcome::Completed {
                 stop_reason: "end_turn".to_owned(),
+                usage: None,
             };
             if let Some(sink) = &self.sink {
                 sink.emit(StructuredEvent::TurnCompleted {
@@ -477,6 +619,40 @@ impl StructuredBackend for MockStructuredBackend {
             self.cancel_notify.notify_one();
         }
         accepted
+    }
+
+    fn set_model(
+        &self,
+        model_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<String, TransportError>> + Send + '_>> {
+        Box::pin(async move {
+            #[cfg(test)]
+            {
+                let gate = lock_gate(&self.set_model_gate).clone();
+                if let Some(notify) = gate {
+                    notify.notified().await;
+                }
+                if let Some(err_code) = *lock_gate(&self.set_model_error) {
+                    return Err(crate::util::coded(err_code));
+                }
+            }
+            if !self.is_alive() {
+                return Err(crate::util::coded("acp_unavailable"));
+            }
+            sanctuary_wire::validate_acp_model_id(&model_id)
+                .map_err(crate::util::coded)?;
+            *lock_gate(&self.current_model) = model_id.clone();
+            if let Some(sink) = &self.sink {
+                sink.emit_for_gen(
+                    self.generation,
+                    StructuredEvent::ModelChanged {
+                        current_model: model_id.clone(),
+                        available_models: Vec::new(),
+                    },
+                );
+            }
+            Ok(model_id)
+        })
     }
 
     fn pause_group(&self) -> Result<bool, TransportError> {
@@ -552,7 +728,8 @@ mod tests {
         assert_eq!(
             out1,
             TurnOutcome::Completed {
-                stop_reason: "end_turn".to_owned()
+                stop_reason: "end_turn".to_owned(),
+                usage: None,
             }
         );
 
@@ -589,7 +766,8 @@ mod tests {
         assert_eq!(
             out2,
             TurnOutcome::Completed {
-                stop_reason: "end_turn".to_owned()
+                stop_reason: "end_turn".to_owned(),
+                usage: None,
             }
         );
 

@@ -317,6 +317,12 @@ pub struct AttachClientStream {
 }
 
 impl AttachClientStream {
+    /// Returns whether the daemon accepted additive ACP v2 attach capabilities
+    /// (`false` when negotiated down to a pre-DIR-259 v1 daemon).
+    pub fn acp_v2(&self) -> bool {
+        self.inner.acp_v2
+    }
+
     pub async fn send_frame(&mut self, frame: &AttachFrame) -> Result<(), TransportError> {
         self.inner.writer.send(frame).await
     }
@@ -330,7 +336,7 @@ impl AttachClientStream {
     /// Splits into independently owned halves (e.g. a dedicated reader task
     /// next to an input-forwarding writer).
     pub fn into_split(self) -> (AttachClientWriter, AttachClientReader) {
-        let client::AttachInner { reader, writer } = self.inner;
+        let client::AttachInner { reader, writer, .. } = self.inner;
         (
             AttachClientWriter {
                 _private: (),

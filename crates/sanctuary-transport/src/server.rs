@@ -13,9 +13,9 @@ use crate::{
     util::coded,
 };
 use sanctuary_wire::{
-    AcpAttachEvent, AcpPromptSubmit, AttachFrame, ControlOp, GoBytes, GoSlice, MAX_CONCURRENT_RPC,
-    MAX_FRAME_BYTES, Request, Response, State, WaitAck, WireAccessMode, encode_acp_attach_frame,
-    validate_acp_req_id,
+    AcpAttachEvent, AcpPromptSubmit, AcpSetModelSubmit, AttachFrame, ControlOp, GoBytes, GoSlice,
+    MAX_CONCURRENT_RPC, MAX_FRAME_BYTES, Request, Response, State, WaitAck, WireAccessMode,
+    encode_acp_attach_frame, validate_acp_model_id, validate_acp_req_id,
 };
 use std::{
     collections::VecDeque,
@@ -1172,18 +1172,99 @@ async fn serve_attach<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
+/// Projects an `AcpAttachEvent` for the negotiated attach protocol (`DIR-259`).
+/// Unnegotiated `SPEC-013` §3 v1 clients (`acp_v2 == false`) receive strictly
+/// the v1 event enumeration (`replay_end`, `status`, `turn_start`,
+/// `assistant_chunk`, `tool_call`, `turn_end`, `system_notice`, `prompt_ack`)
+/// with additive v2 fields stripped.
+fn project_acp_event_for_client(ev: AcpAttachEvent, acp_v2: bool) -> Option<AcpAttachEvent> {
+    if acp_v2 {
+        return Some(ev);
+    }
+    match ev {
+        AcpAttachEvent::ReplayEnd { .. }
+        | AcpAttachEvent::TurnStart { .. }
+        | AcpAttachEvent::AssistantChunk { .. }
+        | AcpAttachEvent::TurnEnd { .. }
+        | AcpAttachEvent::SystemNotice { .. }
+        | AcpAttachEvent::PromptAck { .. } => Some(ev),
+        AcpAttachEvent::Status {
+            seq,
+            input_state,
+            queued,
+            acp_session_id,
+            detail,
+            ..
+        } => Some(AcpAttachEvent::Status {
+            seq,
+            input_state,
+            queued,
+            acp_session_id,
+            detail,
+            model: String::new(),
+        }),
+        AcpAttachEvent::ToolCall {
+            seq,
+            turn_id,
+            tool_call_id,
+            title,
+            status,
+            ..
+        } => Some(AcpAttachEvent::ToolCall {
+            seq,
+            turn_id,
+            tool_call_id,
+            title,
+            status,
+            kind: String::new(),
+            detail: String::new(),
+        }),
+        AcpAttachEvent::ThoughtChunk { .. }
+        | AcpAttachEvent::AvailableCommands { .. }
+        | AcpAttachEvent::ModelInfo { .. }
+        | AcpAttachEvent::UsageUpdate { .. }
+        | AcpAttachEvent::SetModelAck { .. } => None,
+    }
+}
+
 /// Structured ACP `attach` (`HS-ACP-008`): single-seat `attach_in_use`,
 /// lock-symmetric transcript snapshot + subscribe + private `ReplayEnd`,
 /// validated `prompt` (`req_id` + `PromptAck`) and `cancel` frames.
 async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
     host: Arc<Host>,
     reader: BufReader<ReadHalf<BoxIo>>,
+    w: W,
+    req: Request,
+) {
+    serve_attach_acp_inner(
+        host,
+        reader,
+        w,
+        req,
+        #[cfg(test)]
+        None,
+    )
+    .await;
+}
+
+const ATTACH_DEFERRED_REQS: usize = 8;
+
+enum DeferredAcpReq {
+    Prompt(AcpPromptSubmit),
+    SetModel(AcpSetModelSubmit),
+}
+
+async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
+    host: Arc<Host>,
+    reader: BufReader<ReadHalf<BoxIo>>,
     mut w: W,
     req: Request,
+    #[cfg(test)] pending_depth_tx: Option<tokio::sync::watch::Sender<usize>>,
 ) {
     let timeout = io_timeout(&host);
     let write_timeout = attach_write_timeout(&host);
     let execution = host.snapshot().execution;
+    let acp_v2 = req.attach_acp_v2;
     let busy = {
         let mut inner = host.lock();
         let busy = inner.attach_active;
@@ -1196,9 +1277,21 @@ async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
     }
     let guard = AttachGuard { host: host.clone() };
     let transcript = host.acp_transcript();
-    let (replay, replay_end_seq, mut rx) = transcript.snapshot_and_subscribe();
+    let (raw_replay, cap_snapshot, replay_end_seq, mut rx) =
+        transcript.snapshot_and_subscribe_with_caps();
+    let replay: Vec<AcpAttachEvent> = raw_replay
+        .into_iter()
+        .filter_map(|ev| project_acp_event_for_client(ev, acp_v2))
+        .collect();
     let replay_end_event = host.current_acp_replay_end_event(replay_end_seq);
-    let initial_status = host.current_acp_status_event(None);
+    let initial_status =
+        project_acp_event_for_client(host.current_acp_status_event(None), acp_v2)
+            .unwrap_or_else(|| host.current_acp_status_event(None));
+    let cap_events = if acp_v2 {
+        cap_snapshot.into_private_events(replay_end_seq)
+    } else {
+        Vec::new()
+    };
     if let Err(reason) = send_attach(&mut w, &response("ok", host.snapshot()), write_timeout).await
     {
         drop(guard);
@@ -1229,72 +1322,50 @@ async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
             return Err("encode_err");
         };
         send_attach(&mut w, &status_frame, write_timeout).await?;
+        for ev in cap_events {
+            let Ok(af) = encode_acp_attach_frame(&ev) else {
+                return Err("encode_err");
+            };
+            send_attach(&mut w, &af, write_timeout).await?;
+        }
         while let Some(af) = out_rx.recv().await {
             send_attach(&mut w, &af, write_timeout).await?;
         }
         Ok::<(), &'static str>(())
     });
-    let mut pending_out: VecDeque<AttachFrame> = VecDeque::with_capacity(ATTACH_QUEUE_FRAMES);
+    // `(frame, is_ack)` tracks whether any queued response frame is a mandatory
+    // `PromptAck` / `SetModelAck` so graceful close never truncates accepted ACKs.
+    let mut pending_out: VecDeque<(AttachFrame, bool)> = VecDeque::with_capacity(ATTACH_QUEUE_FRAMES);
+    // Dedicated priority completion slot for the pinned in-flight `set_model`
+    // future so its ACK NEVER overflows `ATTACH_QUEUE_FRAMES` or gets lost (`DIR-259`).
+    let mut pending_set_model_ack: Option<AttachFrame> = None;
+    struct InflightSetModel {
+        req_id: String,
+        model_id: String,
+        rx: tokio::sync::oneshot::Receiver<Result<String, TransportError>>,
+    }
+    let mut inflight_set_model: Option<InflightSetModel> = None;
+    // Bounded backpressure buffer for validated ACK-producing client requests
+    // arriving while outbound pending capacity is transiently full (`HS-ACP-008`):
+    // prevents premature disconnects, keeps control frames responsive, and
+    // mutates host state ONLY once ACK capacity is guaranteed.
+    let mut deferred_reqs: VecDeque<DeferredAcpReq> = VecDeque::with_capacity(ATTACH_DEFERRED_REQS);
+    let mut client_eof = false;
+    let mut close_flush_ack = false;
     let (mut frames, reader_task) = spawn_attach_frame_reader(reader);
     let mut shutdown = host.shutdown_rx();
 
     let disconnect_reason = loop {
-        tokio::select! {
-            done = &mut writer_task => {
-                break done.ok().and_then(Result::err).unwrap_or("eof");
+        let mut hard_stop: Option<&'static str> = None;
+        while !deferred_reqs.is_empty() {
+            let reserved =
+                usize::from(pending_set_model_ack.is_some() || inflight_set_model.is_some());
+            if pending_out.len().saturating_add(reserved) >= ATTACH_QUEUE_FRAMES {
+                break;
             }
-            permit = out_tx.reserve(), if !pending_out.is_empty() && !out_tx.is_closed() => {
-                if let Ok(permit) = permit
-                    && let Some(next) = pending_out.pop_front()
-                {
-                    permit.send(next);
-                }
-            }
-            ev = rx.recv(), if pending_out.len() < ATTACH_QUEUE_FRAMES => match ev {
-                Ok(event) => {
-                    let Ok(af) = encode_acp_attach_frame(&event) else {
-                        host.append_host_log(&format!(
-                            "attach event=encode_err backend=acp execution={execution}"
-                        ));
-                        break "encode_err";
-                    };
-                    pending_out.push_back(af);
-                }
-                Err(RecvError::Lagged(skipped)) => {
-                    host.append_host_log(&format!(
-                        "attach event=lagged backend=acp execution={execution} skipped={skipped}"
-                    ));
-                    let notice = AcpAttachEvent::SystemNotice {
-                        seq: transcript.next_private_seq(),
-                        level: "warn".to_owned(),
-                        text: format!("attach transcript lagged; skipped {skipped} events"),
-                    };
-                    if let Ok(af) = encode_acp_attach_frame(&notice) {
-                        pending_out.push_back(af);
-                    }
-                }
-                Err(RecvError::Closed) => break "transcript_closed",
-            },
-            // Apply symmetric backpressure to inbound client frames whenever
-            // `pending_out` is full so private ACKs cannot grow the buffer
-            // unboundedly on a slow attach reader (`HS-ACP-008`).
-            incoming = frames.recv(), if pending_out.len() < ATTACH_QUEUE_FRAMES => {
-                let raw = match incoming {
-                    None => break "eof",
-                    Some(Err(reason)) => break reason,
-                    Some(Ok(raw)) => raw,
-                };
-                let Ok(f) = ipc::decode::<AttachFrame>(&raw) else {
-                    break "decode_err";
-                };
-                match f.kind.as_str() {
-                    "prompt" => {
-                        let Ok(submit) = serde_json::from_slice::<AcpPromptSubmit>(&f.data) else {
-                            break "decode_err";
-                        };
-                        if validate_acp_req_id(&submit.req_id).is_err() {
-                            break "decode_err";
-                        }
+            if let Some(req_item) = deferred_reqs.pop_front() {
+                match req_item {
+                    DeferredAcpReq::Prompt(submit) => {
                         let ack_seq = transcript.next_private_seq();
                         match host.enqueue_acp_human_prompt(&submit.text) {
                             Ok((item_id, item_rev)) => {
@@ -1306,7 +1377,7 @@ async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
                                     &format!("queued {item_id} rev={item_rev}"),
                                 );
                                 if let Ok(af) = encode_acp_attach_frame(&ack) {
-                                    pending_out.push_back(af);
+                                    pending_out.push_back((af, true));
                                 }
                             }
                             Err(err) => {
@@ -1321,7 +1392,7 @@ async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
                                     &detail,
                                 );
                                 if let Ok(af) = encode_acp_attach_frame(&ack) {
-                                    pending_out.push_back(af);
+                                    pending_out.push_back((af, true));
                                 }
                                 let hard_disconnect = match raw_code.as_str() {
                                     "security_stopped" => Some("security_stopped"),
@@ -1334,10 +1405,218 @@ async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
                                     _ => None,
                                 };
                                 if let Some(reason) = hard_disconnect {
-                                    break reason;
+                                    close_flush_ack = true;
+                                    hard_stop = Some(reason);
+                                    break;
                                 }
                             }
                         }
+                    }
+                    DeferredAcpReq::SetModel(submit) => {
+                        if inflight_set_model.is_some() || pending_set_model_ack.is_some() {
+                            let ack = AcpAttachEvent::set_model_ack(
+                                transcript.next_private_seq(),
+                                submit.req_id,
+                                false,
+                                submit.model_id,
+                                "request_in_progress",
+                                "another model switch is already in progress",
+                            );
+                            if let Ok(af) = encode_acp_attach_frame(&ack) {
+                                pending_out.push_back((af, true));
+                            }
+                            continue;
+                        }
+                        match host.start_acp_set_model(submit.model_id.clone()) {
+                            Ok(rx_done) => {
+                                inflight_set_model = Some(InflightSetModel {
+                                    req_id: submit.req_id,
+                                    model_id: submit.model_id,
+                                    rx: rx_done,
+                                });
+                            }
+                            Err(err) => {
+                                let code = error_code(&err);
+                                let raw_code = err.code().to_owned();
+                                let detail = err.to_string();
+                                let ack = AcpAttachEvent::set_model_ack(
+                                    transcript.next_private_seq(),
+                                    submit.req_id,
+                                    false,
+                                    submit.model_id,
+                                    &code,
+                                    &detail,
+                                );
+                                if let Ok(af) = encode_acp_attach_frame(&ack) {
+                                    pending_out.push_back((af, true));
+                                }
+                                let hard_disconnect = match raw_code.as_str() {
+                                    "security_stopped" => Some("security_stopped"),
+                                    "session_stopped" => Some("shutdown"),
+                                    "session_frozen" => Some("session_frozen"),
+                                    "access_locked" => Some("access_locked"),
+                                    "host_unavailable" | "host_storage_unavailable" => {
+                                        Some("shutdown")
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(reason) = hard_disconnect {
+                                    close_flush_ack = true;
+                                    hard_stop = Some(reason);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(reason) = hard_stop {
+            break reason;
+        }
+        if client_eof && deferred_reqs.is_empty() && inflight_set_model.is_none() {
+            break "eof";
+        }
+
+        let has_outbound = pending_set_model_ack.is_some() || !pending_out.is_empty();
+        // Aggregate bounded pending-frame accounting across ALL producers
+        // (queued broadcasts + queued ACKs + reserved completion slot for
+        // `pending_set_model_ack` / `inflight_set_model`) strictly `<= ATTACH_QUEUE_FRAMES` (`DIR-259`).
+        let reserved_completion =
+            usize::from(pending_set_model_ack.is_some() || inflight_set_model.is_some());
+        let total_pending = pending_out.len().saturating_add(reserved_completion);
+        #[cfg(test)]
+        if let Some(tx) = pending_depth_tx.as_ref() {
+            tx.send_replace(total_pending);
+        }
+        // Pause broadcast ingress while any validated client request is awaiting
+        // ACK headroom so broadcasts can never starve deferred submissions (`DIR-259`).
+        let can_recv_broadcast =
+            total_pending < ATTACH_QUEUE_FRAMES.saturating_sub(2) && deferred_reqs.is_empty();
+        let can_complete_set_model =
+            inflight_set_model.is_some() && pending_set_model_ack.is_none();
+        let can_recv_client = !client_eof && deferred_reqs.len() < ATTACH_DEFERRED_REQS;
+        tokio::select! {
+            done = &mut writer_task => {
+                break done.ok().and_then(Result::err).unwrap_or("eof");
+            }
+            permit = out_tx.reserve(), if has_outbound && !out_tx.is_closed() => {
+                if let Ok(permit) = permit
+                    && let Some(next) = pending_set_model_ack
+                        .take()
+                        .or_else(|| pending_out.pop_front().map(|(f, _)| f))
+                {
+                    permit.send(next);
+                }
+            }
+            res = async {
+                match inflight_set_model.as_mut() {
+                    Some(pending) => (&mut pending.rx).await,
+                    None => std::future::pending().await,
+                }
+            }, if can_complete_set_model => {
+                if let Some(InflightSetModel { req_id, model_id: requested_model, .. }) =
+                    inflight_set_model.take()
+                {
+                    let ack_seq = transcript.next_private_seq();
+                    let ack = match res {
+                        Ok(Ok(active_model)) => AcpAttachEvent::set_model_ack(
+                            ack_seq,
+                            req_id,
+                            true,
+                            active_model,
+                            "ok",
+                            "model updated",
+                        ),
+                        Ok(Err(err)) => {
+                            let code = error_code(&err);
+                            let detail = err.to_string();
+                            AcpAttachEvent::set_model_ack(
+                                ack_seq,
+                                req_id,
+                                false,
+                                requested_model,
+                                &code,
+                                &detail,
+                            )
+                        }
+                        Err(_) => AcpAttachEvent::set_model_ack(
+                            ack_seq,
+                            req_id,
+                            false,
+                            requested_model,
+                            "acp_unavailable",
+                            "model switch task closed",
+                        ),
+                    };
+                    if let Ok(af) = encode_acp_attach_frame(&ack) {
+                        pending_set_model_ack = Some(af);
+                    }
+                }
+            }
+            ev = rx.recv(), if can_recv_broadcast => match ev {
+                Ok(event) => {
+                    let Some(projected) = project_acp_event_for_client(event, acp_v2) else {
+                        continue;
+                    };
+                    let Ok(af) = encode_acp_attach_frame(&projected) else {
+                        host.append_host_log(&format!(
+                            "attach event=encode_err backend=acp execution={execution}"
+                        ));
+                        break "encode_err";
+                    };
+                    pending_out.push_back((af, false));
+                }
+                Err(RecvError::Lagged(skipped)) => {
+                    host.append_host_log(&format!(
+                        "attach event=lagged backend=acp execution={execution} skipped={skipped}"
+                    ));
+                    let notice = AcpAttachEvent::SystemNotice {
+                        seq: transcript.next_private_seq(),
+                        level: "warn".to_owned(),
+                        text: format!("attach transcript lagged; skipped {skipped} events"),
+                    };
+                    if let Ok(af) = encode_acp_attach_frame(&notice) {
+                        pending_out.push_back((af, false));
+                    }
+                }
+                Err(RecvError::Closed) => break "transcript_closed",
+            },
+            incoming = frames.recv(), if can_recv_client => {
+                let raw = match incoming {
+                    None => {
+                        client_eof = true;
+                        continue;
+                    }
+                    Some(Err(reason)) => break reason,
+                    Some(Ok(raw)) => raw,
+                };
+                let Ok(f) = ipc::decode::<AttachFrame>(&raw) else {
+                    break "decode_err";
+                };
+                match f.kind.as_str() {
+                    "prompt" => {
+                        let Ok(submit) = serde_json::from_slice::<AcpPromptSubmit>(&f.data) else {
+                            break "decode_err";
+                        };
+                        if validate_acp_req_id(&submit.req_id).is_err() {
+                            break "decode_err";
+                        }
+                        deferred_reqs.push_back(DeferredAcpReq::Prompt(submit));
+                    }
+                    "set_model" => {
+                        if !acp_v2 {
+                            break "decode_err";
+                        }
+                        let Ok(submit) = serde_json::from_slice::<AcpSetModelSubmit>(&f.data) else {
+                            break "decode_err";
+                        };
+                        if validate_acp_req_id(&submit.req_id).is_err()
+                            || validate_acp_model_id(&submit.model_id).is_err()
+                        {
+                            break "decode_err";
+                        }
+                        deferred_reqs.push_back(DeferredAcpReq::SetModel(submit));
                     }
                     "cancel" => {
                         if let Err(err) = host.cancel_active_acp_turn_from_attach() {
@@ -1364,9 +1643,24 @@ async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
         "attach event=disconnected backend=acp execution={execution} reason={disconnect_reason}"
     ));
 
-    let deadline = Instant::now() + ATTACH_CLOSE_TIMEOUT;
+    let has_pending_ack = close_flush_ack
+        || pending_set_model_ack.is_some()
+        || pending_out.iter().any(|(_, is_ack)| *is_ack);
+    let close_budget = match disconnect_reason {
+        "eof"
+        | "security_stopped"
+        | "session_frozen"
+        | "access_locked"
+        | "attach_refused" => write_timeout,
+        "shutdown" if has_pending_ack => write_timeout,
+        _ => ATTACH_CLOSE_TIMEOUT,
+    };
+    let deadline = Instant::now() + close_budget;
     let finish = async {
-        for next in pending_out {
+        if let Some(next) = pending_set_model_ack {
+            out_tx.send(next).await.ok()?;
+        }
+        for (next, _) in pending_out {
             out_tx.send(next).await.ok()?;
         }
         let kind = match disconnect_reason {
@@ -2354,6 +2648,412 @@ mod tests {
         );
         assert!(!sanctuary_store::has_unresolved_custody(&nat_cfg.state_dir)?);
         let _reopened = SessionStore::open(&nat_cfg.state_dir)?;
+        Ok(())
+    }
+
+    // Claim (DIR-259 P1-3, P1-7 & Test Tightening #2):
+    // 1. Deterministic blocked-writer saturation (using retained `watch` state
+    //    and an explicit pending-depth barrier, zero sleeps) proves `"detach"`
+    //    stays responsive under permanent stall.
+    // 2. Temporary output stall at exact `ATTACH_QUEUE_FRAMES` (64) applies
+    //    bounded backpressure without disconnecting: after resuming reads, BOTH
+    //    v2 (`set_model` + 3 prompts) AND unnegotiated v1 (2 prompts) clients
+    //    receive every `PromptAck`/`SetModelAck` cleanly with zero dropped ACKs.
+    // 3. Unnegotiated strict `SPEC-013` §3 v1 attach (`attach_acp_v2 = false`)
+    //    omits ALL v2 events & additive fields across replay and live stream and
+    //    refuses `"set_model"` with `decode_err`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn acp_attach_output_saturation_enforces_cap_and_keeps_detach_responsive() -> TestResult {
+        use crate::{
+            HostConfig,
+            host::{Host, Interactive},
+            structured::{MockStructuredBackend, StructuredEventSink},
+        };
+        use sanctuary_store::SessionStore;
+        use sanctuary_wire::{
+            AcpAttachEvent, AcpPromptSubmit, AcpSetModelSubmit, AttachFrame, Request, Selection,
+            SlashCommand, WireFence, WireInputState, WireInteractiveBackend, WireMode,
+            encode_acp_prompt_frame, encode_acp_set_model_frame,
+        };
+        use std::pin::Pin;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use std::task::{Context, Poll, Waker};
+        use std::time::{Duration, Instant};
+        use tokio::io::{AsyncWrite, BufReader};
+        use tokio::sync::watch;
+
+        struct GatedWriter {
+            inner: tokio::io::DuplexStream,
+            block: Arc<AtomicBool>,
+            stalled_tx: watch::Sender<bool>,
+            waker: Arc<std::sync::Mutex<Option<Waker>>>,
+        }
+        impl AsyncWrite for GatedWriter {
+            fn poll_write(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+                buf: &[u8],
+            ) -> Poll<std::io::Result<usize>> {
+                if self.block.load(Ordering::Acquire) {
+                    if let Ok(mut slot) = self.waker.lock() {
+                        *slot = Some(cx.waker().clone());
+                    }
+                    self.stalled_tx.send_replace(true);
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_write(cx, buf)
+            }
+            fn poll_flush(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                if self.block.load(Ordering::Acquire) {
+                    if let Ok(mut slot) = self.waker.lock() {
+                        *slot = Some(cx.waker().clone());
+                    }
+                    return Poll::Pending;
+                }
+                Pin::new(&mut self.inner).poll_flush(cx)
+            }
+            fn poll_shutdown(
+                mut self: Pin<&mut Self>,
+                cx: &mut Context<'_>,
+            ) -> Poll<std::io::Result<()>> {
+                Pin::new(&mut self.inner).poll_shutdown(cx)
+            }
+        }
+
+        let dir = tempfile::Builder::new().prefix("srv-acp-sat-").tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(dir.path(), "srv-acp-sat")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Acp;
+        cfg.cmd = Some("true".to_owned());
+        cfg.attach_write_timeout = Duration::from_secs(15);
+        cfg.selection = Selection {
+            vendor: "fixture".to_owned(),
+            model: "fixture-model".to_owned(),
+            reasoning: "medium".to_owned(),
+        };
+        crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg, store, None)?;
+        host.commit(|_, s| {
+            s.fence = Some(WireFence::Open);
+            s.input_state = Some(WireInputState::Idle);
+            Ok(())
+        })?;
+        let sink: Arc<dyn StructuredEventSink> = host.acp_transcript();
+        let mock = MockStructuredBackend::new(1, "sat-sid", 3, Duration::from_secs(5), Some(sink));
+        host.lock().interactive = Some(Interactive::Acp(mock));
+
+        struct GatedAttachHandle {
+            client_in: tokio::net::UnixStream,
+            client_out: tokio::io::DuplexStream,
+            block: Arc<AtomicBool>,
+            waker: Arc<std::sync::Mutex<Option<Waker>>>,
+            stalled_rx: watch::Receiver<bool>,
+            depth_rx: watch::Receiver<usize>,
+            task: tokio::task::JoinHandle<()>,
+        }
+        impl GatedAttachHandle {
+            fn unblock(&self) {
+                self.block.store(false, Ordering::Release);
+                if let Ok(mut slot) = self.waker.lock()
+                    && let Some(w) = slot.take()
+                {
+                    w.wake();
+                }
+            }
+        }
+        let open_gated_attach = async |h: Arc<Host>,
+                                       acp_v2: bool|
+               -> Result<GatedAttachHandle, Box<dyn std::error::Error>> {
+            let (client_in, server_in) = tokio::net::UnixStream::pair()?;
+            let (stream, _) =
+                ipc::peer_allowed(server_in, ipc::ListenAcl::Private)?.into_parts();
+            let (server_io, _) = tokio::io::split(stream);
+            let (mut client_out, server_out) = tokio::io::duplex(256 * 1024);
+            let block = Arc::new(AtomicBool::new(false));
+            let waker = Arc::new(std::sync::Mutex::new(None));
+            let (stalled_tx, stalled_rx) = watch::channel(false);
+            let (depth_tx, depth_rx) = watch::channel(0usize);
+            let gated = GatedWriter {
+                inner: server_out,
+                block: Arc::clone(&block),
+                stalled_tx,
+                waker: Arc::clone(&waker),
+            };
+            let req = Request {
+                op: "attach".into(),
+                execution: "srv-acp-sat".into(),
+                attach_rows: 24,
+                attach_cols: 80,
+                attach_acp_v2: acp_v2,
+                ..Request::default()
+            };
+            let task = tokio::spawn(super::serve_attach_acp_inner(
+                h,
+                BufReader::new(server_io),
+                gated,
+                req,
+                Some(depth_tx),
+            ));
+            let mut out_reader = BufReader::new(&mut client_out);
+            let resp_raw = ipc::read_frame(&mut out_reader)
+                .await?
+                .ok_or("missing attach ok response")?;
+            let resp: Response = serde_json::from_slice(&resp_raw)?;
+            assert_eq!(resp.code, "ok");
+            let mut saw_initial_ready = false;
+            let dl = Instant::now() + Duration::from_secs(2);
+            while !saw_initial_ready && Instant::now() < dl {
+                let raw = ipc::read_frame(&mut out_reader)
+                    .await?
+                    .ok_or("unexpected EOF before initial handshake events")?;
+                let f: AttachFrame = serde_json::from_slice(&raw)?;
+                if f.kind == "acp_event" {
+                    let ev = serde_json::from_slice::<AcpAttachEvent>(&f.data)?;
+                    if (acp_v2 && matches!(ev, AcpAttachEvent::ModelInfo { .. }))
+                        || (!acp_v2 && matches!(ev, AcpAttachEvent::Status { .. }))
+                    {
+                        saw_initial_ready = true;
+                    }
+                }
+            }
+            assert!(saw_initial_ready, "must observe initial attach handshake events");
+            Ok(GatedAttachHandle {
+                client_in,
+                client_out,
+                block,
+                waker,
+                stalled_rx,
+                depth_rx,
+                task,
+            })
+        };
+
+        // 1. Sub-case A: deterministically stall writer + wait on retained `stalled_rx`
+        //    and exact `depth_rx == ATTACH_QUEUE_FRAMES - 2` barrier (zero sleeps!),
+        //    then verify `"detach"` completes promptly (< 2s, well before 15s timeout).
+        let mut h_a = open_gated_attach(Arc::clone(&host), true).await?;
+        h_a.block.store(true, Ordering::Release);
+        let chunk = "x".repeat(64);
+        host.acp_transcript().push_assistant_chunk("t-sat-a", &chunk);
+        tokio::time::timeout(Duration::from_secs(2), h_a.stalled_rx.wait_for(|&v| v)).await??;
+        for _ in 0..140 {
+            host.acp_transcript().push_assistant_chunk("t-sat-a", &chunk);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            h_a.depth_rx
+                .wait_for(|&d| d == super::ATTACH_QUEUE_FRAMES - 2),
+        )
+        .await??;
+        ipc::write_frame(
+            &mut h_a.client_in,
+            &AttachFrame {
+                kind: "detach".to_owned(),
+                ..AttachFrame::default()
+            },
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(2), h_a.task).await??;
+        let log_a = std::fs::read_to_string(host.cfg.state_dir.join("host.log"))?;
+        assert!(
+            log_a.contains("reason=detach"),
+            "detach under saturated output must finish cleanly: {log_a}"
+        );
+
+        // 2. Sub-case B (P1-3 backpressure + valid-submission ACK guarantee):
+        //    Temporarily stall writer until `depth_rx == 62`, submit `set_model` +
+        //    3 valid prompts (`sat-p-0`, `sat-p-1`, `sat-p-2`), confirm exact capacity
+        //    bound (`depth_rx == 64`, `pending_interactive.len() == 1`, zero disconnect),
+        //    then unblock writer and assert ALL 4 ACKs arrive cleanly!
+        let mut h_b = open_gated_attach(Arc::clone(&host), true).await?;
+        h_b.block.store(true, Ordering::Release);
+        host.acp_transcript().push_assistant_chunk("t-sat-b", &chunk);
+        tokio::time::timeout(Duration::from_secs(2), h_b.stalled_rx.wait_for(|&v| v)).await??;
+        for _ in 0..140 {
+            host.acp_transcript().push_assistant_chunk("t-sat-b", &chunk);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            h_b.depth_rx
+                .wait_for(|&d| d == super::ATTACH_QUEUE_FRAMES - 2),
+        )
+        .await??;
+        let sm_frame = encode_acp_set_model_frame(&AcpSetModelSubmit {
+            req_id: "sat-sm-1".to_owned(),
+            model_id: "model-next".to_owned(),
+        })?;
+        ipc::write_frame(&mut h_b.client_in, &sm_frame).await?;
+        for idx in 0..3 {
+            let pf = encode_acp_prompt_frame(&AcpPromptSubmit {
+                req_id: format!("sat-p-{idx}"),
+                text: format!("prompt-{idx}"),
+            })?;
+            ipc::write_frame(&mut h_b.client_in, &pf).await?;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            h_b.depth_rx.wait_for(|&d| d == super::ATTACH_QUEUE_FRAMES),
+        )
+        .await??;
+        assert!(
+            !h_b.task.is_finished(),
+            "temporary output stall MUST backpressure rather than disconnect valid submissions"
+        );
+        assert_eq!(
+            host.snapshot().pending_interactive.len(),
+            1,
+            "prompts past exact ATTACH_QUEUE_FRAMES headroom must remain parked until ACK space frees"
+        );
+        h_b.unblock();
+        let mut b_reader = BufReader::new(&mut h_b.client_out);
+        let mut got_p_acks = std::collections::HashSet::new();
+        let mut got_sm_ack = false;
+        let dl_b = Instant::now() + Duration::from_secs(5);
+        while (got_p_acks.len() < 3 || !got_sm_ack) && Instant::now() < dl_b {
+            let raw = ipc::read_frame(&mut b_reader)
+                .await?
+                .ok_or("unexpected EOF while draining backpressured ACKs")?;
+            let f: AttachFrame = serde_json::from_slice(&raw)?;
+            if f.kind == "acp_event" {
+                match serde_json::from_slice::<AcpAttachEvent>(&f.data)? {
+                    AcpAttachEvent::PromptAck {
+                        req_id, accepted, ..
+                    } => {
+                        assert!(accepted, "backpressured prompt {req_id} must be accepted");
+                        got_p_acks.insert(req_id);
+                    }
+                    AcpAttachEvent::SetModelAck {
+                        req_id, accepted, ..
+                    } => {
+                        assert!(accepted, "backpressured set_model {req_id} must be accepted");
+                        assert_eq!(req_id, "sat-sm-1");
+                        got_sm_ack = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert_eq!(got_p_acks.len(), 3, "every valid prompt must receive PromptAck: {got_p_acks:?}");
+        assert!(got_sm_ack, "set_model must receive SetModelAck");
+        assert_eq!(host.snapshot().pending_interactive.len(), 3);
+        ipc::write_frame(
+            &mut h_b.client_in,
+            &AttachFrame {
+                kind: "detach".to_owned(),
+                ..AttachFrame::default()
+            },
+        )
+        .await?;
+        tokio::time::timeout(Duration::from_secs(2), h_b.task).await??;
+
+        // 3. Sub-case C (`SPEC-013` §3 strict v1 compatibility + temporary stall ACK guarantee):
+        //    Unnegotiated client (`attach_acp_v2: false`) MUST receive ONLY strict v1 events/fields,
+        //    survive temporary output saturation with every valid `PromptAck` delivered, AND
+        //    reject `"set_model"` with `decode_err`!
+        host.acp_transcript().push_available_commands(vec![SlashCommand {
+            name: "compact".to_owned(),
+            description: "Compact".to_owned(),
+            input_hint: String::new(),
+        }]);
+        host.acp_transcript().push_model_info("v2-model".to_owned(), vec![], true);
+        host.acp_transcript().push_thought_chunk("t-v1", "hidden-v2-thought");
+        host.acp_transcript()
+            .push_tool_call("t-v1", "tc-v1", "execute", "Run", "completed", "secret-detail");
+        host.acp_transcript().push_assistant_chunk("t-v1", "visible-v1-text");
+        let mut h_v1 = open_gated_attach(Arc::clone(&host), false).await?;
+        h_v1.block.store(true, Ordering::Release);
+        host.acp_transcript().push_thought_chunk("t-v1-live", "live-hidden-thought");
+        host.acp_transcript().push_assistant_chunk("t-v1-live", "live-v1-text");
+        tokio::time::timeout(Duration::from_secs(2), h_v1.stalled_rx.wait_for(|&v| v)).await??;
+        for _ in 0..140 {
+            host.acp_transcript().push_assistant_chunk("t-v1-live", &chunk);
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            h_v1.depth_rx
+                .wait_for(|&d| d == super::ATTACH_QUEUE_FRAMES - 2),
+        )
+        .await??;
+        for idx in 0..3 {
+            let pf = encode_acp_prompt_frame(&AcpPromptSubmit {
+                req_id: format!("v1-p-{idx}"),
+                text: format!("v1-prompt-{idx}"),
+            })?;
+            ipc::write_frame(&mut h_v1.client_in, &pf).await?;
+        }
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            h_v1.depth_rx.wait_for(|&d| d == super::ATTACH_QUEUE_FRAMES),
+        )
+        .await??;
+        assert!(!h_v1.task.is_finished(), "v1 client must not disconnect on temporary stall");
+        h_v1.unblock();
+        let mut v1_reader = BufReader::new(&mut h_v1.client_out);
+        let mut saw_live_v1 = false;
+        let mut got_v1_acks = std::collections::HashSet::new();
+        let dl_v1 = Instant::now() + Duration::from_secs(5);
+        while (!saw_live_v1 || got_v1_acks.len() < 3) && Instant::now() < dl_v1 {
+            let raw = ipc::read_frame(&mut v1_reader)
+                .await?
+                .ok_or("unexpected v1 EOF")?;
+            let f: AttachFrame = serde_json::from_slice(&raw)?;
+            assert_eq!(f.kind, "acp_event");
+            let v: serde_json::Value = serde_json::from_slice(&f.data)?;
+            let ev_name = v.get("event").and_then(serde_json::Value::as_str).unwrap_or("");
+            assert!(
+                matches!(
+                    ev_name,
+                    "replay_end"
+                        | "status"
+                        | "turn_start"
+                        | "assistant_chunk"
+                        | "tool_call"
+                        | "turn_end"
+                        | "system_notice"
+                        | "prompt_ack"
+                ),
+                "unnegotiated v1 client received non-SPEC-013 event: {v}"
+            );
+            assert!(v.get("model").is_none(), "v1 status must omit v2 model field: {v}");
+            if ev_name == "tool_call" {
+                assert!(v.get("detail").is_none(), "v1 tool_call must omit v2 detail: {v}");
+                assert!(v.get("kind").is_none(), "v1 tool_call must omit v2 kind: {v}");
+            }
+            if ev_name == "assistant_chunk"
+                && v.get("text").and_then(serde_json::Value::as_str) == Some("live-v1-text")
+            {
+                saw_live_v1 = true;
+            }
+            if ev_name == "prompt_ack"
+                && let Some(rid) = v.get("req_id").and_then(serde_json::Value::as_str)
+            {
+                assert_eq!(v.get("accepted").and_then(serde_json::Value::as_bool), Some(true));
+                got_v1_acks.insert(rid.to_owned());
+            }
+        }
+        assert!(saw_live_v1, "v1 client must receive live v1 assistant_chunk");
+        assert_eq!(got_v1_acks.len(), 3, "v1 client must receive all 3 PromptAcks: {got_v1_acks:?}");
+        // Unnegotiated v1 client sending `set_model` MUST disconnect with `decode_err`!
+        let sm_v1 = encode_acp_set_model_frame(&AcpSetModelSubmit {
+            req_id: "v1-sm".to_owned(),
+            model_id: "m".to_owned(),
+        })?;
+        ipc::write_frame(&mut h_v1.client_in, &sm_v1).await?;
+        tokio::time::timeout(Duration::from_secs(2), h_v1.task).await??;
+        let log_v1 = std::fs::read_to_string(host.cfg.state_dir.join("host.log"))?;
+        assert!(
+            log_v1.contains("reason=decode_err"),
+            "v1 client sending set_model must disconnect with decode_err: {log_v1}"
+        );
+
+        host.close().await;
         Ok(())
     }
 }

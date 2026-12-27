@@ -133,8 +133,12 @@ try:
         shutil.copy2(release_bin, tmp_bin)
         os.chmod(tmp_bin, 0o755)
         if os_name == "Darwin":
-            subprocess.run(["codesign", "-s", "-", "--force", str(tmp_bin)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            subprocess.run(["codesign", "--verify", "--verbose=2", str(tmp_bin)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["codesign", "-s", "-", "--force", "-i", "curator-host", str(tmp_bin)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(tmp_bin)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            dvv = subprocess.run(["codesign", "-dvv", str(tmp_bin)], check=True, capture_output=True, text=True)
+            if "Identifier=curator-host" not in dvv.stderr.splitlines():
+                sys.stderr.write(f"ERROR: staged binary codesign identifier mismatch:\n{dvv.stderr}\n")
+                sys.exit(1)
         digest = sha256_file(tmp_bin)
         with open(tmp_sha, "w", encoding="utf-8") as fh:
             fh.write(f"{digest}  {out_p.name}\n")

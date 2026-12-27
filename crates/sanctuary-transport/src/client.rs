@@ -86,6 +86,7 @@ impl AttachWriterInner {
 pub(crate) struct AttachInner {
     pub reader: AttachReaderInner,
     pub writer: AttachWriterInner,
+    pub acp_v2: bool,
 }
 
 pub(crate) async fn connect(
@@ -647,35 +648,46 @@ pub(crate) async fn attach(
     cols: u16,
 ) -> Result<(Response, AttachInner), TransportError> {
     let timeout = effective_io_timeout(timeout);
-    let mut io = connect(endpoint, timeout).await?;
-    let req = Request {
-        op: "attach".to_owned(),
-        execution: execution.to_owned(),
-        attach_rows: rows,
-        attach_cols: cols,
-        ..Request::default()
-    };
-    write_line(&mut io, sanctuary_wire::to_go_json(&req)?.as_bytes(), timeout).await?;
-    let (r, writer) = tokio::io::split(io);
-    let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
-    let first = read_response(&mut reader, Some(timeout)).await?;
-    if first.code != "ok" {
-        return Err(TransportError::coded(first.code.clone(), first.code));
+    // Negotiate additive ACP v2 attach capabilities first (`DIR-259`), falling
+    // back seamlessly to omitting `attach_acp_v2` when connecting to a pre-DIR-259
+    // daemon whose `Request` decoder rejects unknown fields with `invalid_frame`.
+    for attach_acp_v2 in [true, false] {
+        let mut io = connect(endpoint, timeout).await?;
+        let req = Request {
+            op: "attach".to_owned(),
+            execution: execution.to_owned(),
+            attach_rows: rows,
+            attach_cols: cols,
+            attach_acp_v2,
+            ..Request::default()
+        };
+        write_line(&mut io, sanctuary_wire::to_go_json(&req)?.as_bytes(), timeout).await?;
+        let (r, writer) = tokio::io::split(io);
+        let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, r);
+        let first = read_response(&mut reader, Some(timeout)).await?;
+        if first.code == "invalid_frame" && attach_acp_v2 {
+            continue;
+        }
+        if first.code != "ok" {
+            return Err(TransportError::coded(first.code.clone(), first.code));
+        }
+        // Bytes already buffered behind the first response stay in `reader`.
+        return Ok((
+            first,
+            AttachInner {
+                reader: AttachReaderInner {
+                    reader,
+                    pending: Vec::new(),
+                },
+                writer: AttachWriterInner {
+                    writer: Some(writer),
+                    write_timeout: timeout,
+                },
+                acp_v2: attach_acp_v2,
+            },
+        ));
     }
-    // Bytes already buffered behind the first response stay in `reader`.
-    Ok((
-        first,
-        AttachInner {
-            reader: AttachReaderInner {
-                reader,
-                pending: Vec::new(),
-            },
-            writer: AttachWriterInner {
-                writer: Some(writer),
-                write_timeout: timeout,
-            },
-        },
-    ))
+    Err(TransportError::coded("invalid_frame", "invalid_frame"))
 }
 
 #[cfg(test)]
@@ -705,6 +717,43 @@ mod tests {
         }).await?;
         assert_eq!(err.code(), "attach_write_timeout");
         assert!(writer.writer.is_none(), "a partial frame must end the write stream");
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn attach_propagates_negotiated_v1_fallback_flag() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::Builder::new().prefix("cli-v1-neg-").tempdir_in("/tmp")?;
+        let sock = dir.path().join("host.sock");
+        let listener = tokio::net::UnixListener::bind(&sock)?;
+        let srv = tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    let (r, mut w) = stream.into_split();
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let _ = br.read_line(&mut line).await;
+                    let code = if line.contains("attach_acp_v2") {
+                        "invalid_frame"
+                    } else {
+                        "ok"
+                    };
+                    let resp = Response {
+                        code: code.to_owned(),
+                        ..Response::default()
+                    };
+                    if let Ok(raw) = sanctuary_wire::to_go_json(&resp) {
+                        let _ = w.write_all(raw.as_bytes()).await;
+                        let _ = w.write_all(b"\n").await;
+                    }
+                }
+            }
+        });
+        let ep = ControlEndpoint::Unix(sock);
+        let (resp, inner) = attach(&ep, Duration::from_secs(2), "legacy-seat", 24, 80).await?;
+        assert_eq!(resp.code, "ok");
+        assert!(!inner.acp_v2, "fallback after invalid_frame must report acp_v2 == false");
+        let _ = srv.await;
         Ok(())
     }
 }

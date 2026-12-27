@@ -216,6 +216,12 @@ pub struct Request {
     pub attach_rows: u16,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attach_cols: u16,
+    /// Opt-in negotiation for additive ACP v2 attach events (`thought_chunk`,
+    /// `available_commands`, `model_info`, `usage_update`, `set_model_ack`) and
+    /// client `set_model` frames (`DIR-259`). Omitted (`false`) preserves the
+    /// strict `SPEC-013` §3 v1 attach event set and closed frame grammar.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub attach_acp_v2: bool,
 }
 
 impl Request {

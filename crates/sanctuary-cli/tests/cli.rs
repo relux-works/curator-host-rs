@@ -1325,9 +1325,10 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         "HS-RSHELL-010 requires Mach-O 64-bit executable arm64, got: {file_desc}"
     );
 
-    // Verify EXISTING codesign signature on the staged artifact (never sign here!).
+    // Verify EXISTING codesign signature on the staged artifact (never sign here!)
+    // AND assert canonical identifier `Identifier=curator-host` (`DIR-259`).
     let verify = Command::new("codesign")
-        .args(["--verify", "--verbose=2"])
+        .args(["--verify", "--strict", "--verbose=2"])
         .arg(&staged)
         .output()?;
     assert!(
@@ -1335,6 +1336,21 @@ fn hs_rshell_010_staged_release_artifact_signing_digest_and_isolation()
         "existing codesign signature invalid on {}: {}",
         staged.display(),
         String::from_utf8_lossy(&verify.stderr)
+    );
+    let dvv = Command::new("codesign")
+        .args(["-dvv"])
+        .arg(&staged)
+        .output()?;
+    assert!(
+        dvv.status.success(),
+        "codesign -dvv failed on {}: {}",
+        staged.display(),
+        String::from_utf8_lossy(&dvv.stderr)
+    );
+    let dvv_stderr = String::from_utf8_lossy(&dvv.stderr);
+    assert!(
+        dvv_stderr.lines().any(|line| line == "Identifier=curator-host"),
+        "staged binary must carry canonical Identifier=curator-host, got:\n{dvv_stderr}"
     );
 
     // Verify computed SHA-256 equals recorded digest in `<staged>.sha256`

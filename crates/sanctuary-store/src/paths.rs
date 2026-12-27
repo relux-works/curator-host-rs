@@ -138,8 +138,18 @@ pub fn alternate_default_home_roots_with(
     active_home: &Path,
     user_home: Option<&std::ffi::OsStr>,
 ) -> Vec<PathBuf> {
+    try_alternate_default_home_roots_with(active_home, user_home).unwrap_or_default()
+}
+
+/// Fallible counterpart to [`alternate_default_home_roots_with`] that propagates
+/// inaccessible alternate-root metadata errors fail-closed instead of letting
+/// `Path::exists()` silently hide permission-denied roots (`DIR-259`).
+pub fn try_alternate_default_home_roots_with(
+    active_home: &Path,
+    user_home: Option<&std::ffi::OsStr>,
+) -> Result<Vec<PathBuf>, StoreError> {
     let Some(home) = user_home.filter(|v| !v.is_empty()).map(PathBuf::from) else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     let candidates: Vec<PathBuf> = DEFAULT_HOME_REL_DIRS
         .iter()
@@ -147,20 +157,27 @@ pub fn alternate_default_home_roots_with(
         .collect();
     let active_canon = std::fs::canonicalize(active_home).unwrap_or_else(|_| active_home.to_owned());
     let is_default_root = candidates.iter().any(|cand| {
-        cand == active_home
-            || std::fs::canonicalize(cand).is_ok_and(|c| c == active_canon)
+        cand == active_home || std::fs::canonicalize(cand).is_ok_and(|c| c == active_canon)
     });
     if !is_default_root {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    candidates
-        .into_iter()
-        .filter(|cand| {
-            cand != active_home
-                && !std::fs::canonicalize(cand).is_ok_and(|c| c == active_canon)
-                && cand.exists()
-        })
-        .collect()
+    let mut out = Vec::new();
+    for cand in candidates {
+        if cand == active_home {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cand) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(StoreError::StateDirectoryNotPrivate),
+            Ok(_) => {}
+        }
+        if std::fs::canonicalize(&cand).is_ok_and(|c| c == active_canon) {
+            continue;
+        }
+        out.push(cand);
+    }
+    Ok(out)
 }
 
 /// Acquires an exclusive process-wide admission lock for `(user_home, execution)`

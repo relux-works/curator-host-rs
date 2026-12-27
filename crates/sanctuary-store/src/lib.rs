@@ -12,6 +12,7 @@ pub use config::*;
 pub use error::StoreError;
 pub use paths::*;
 pub use session::{
-    HostLockGuard, PrivateStateDir, PrivateSubDir, SessionStore, has_unresolved_custody,
-    is_lock_held, resolve_home_dir, serialized_state_len, validate_state,
+    AlternateDirStatus, HostLockGuard, PrivateStateDir, PrivateSubDir, SessionStore,
+    has_unresolved_custody, is_lock_held, probe_alternate_session_dir, resolve_home_dir,
+    serialized_state_len, validate_state,
 };

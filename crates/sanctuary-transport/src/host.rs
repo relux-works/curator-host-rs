@@ -255,6 +255,12 @@ pub(crate) struct Inner {
     acp_retiring: bool,
     unresolved_custody: bool,
     acp_gen_seq: u64,
+    /// Generation currently draining `StagedCandidateSink::publish()` after
+    /// `commit_transition` installed `interactive`. Gates `flush_acp` and
+    /// `start_acp_set_model` so no turn/model RPC runs before staged handshake
+    /// events have been published into `AcpTranscript` (`DIR-259`).
+    acp_publishing_gen: Option<u64>,
+    acp_model_switch_inflight: bool,
     last_prompt: Option<PromptObservation>,
     last_delivery_error: Option<String>,
     last_starvation_persist: Option<Instant>,
@@ -2989,12 +2995,18 @@ impl Host {
                 detail,
             )
         };
+        let model = sanctuary_wire::truncate_utf8_bytes(
+            &self.acp_transcript.current_model(),
+            sanctuary_wire::MAX_ACP_MODEL_ID_BYTES,
+        )
+        .to_owned();
         sanctuary_wire::AcpAttachEvent::Status {
             seq: self.acp_transcript.next_private_seq(),
             input_state,
             queued,
             acp_session_id,
             detail,
+            model,
         }
     }
 
@@ -3104,52 +3116,194 @@ impl Host {
     ) -> Result<T, TransportError> {
         self.commit_transition(CommitKind::Admission, |inner, next| f(inner, next), publish)
     }
+}
 
-    fn acp_prospective_fits_admission_budget(next: &State) -> bool {
-        let mut prospective = next.clone();
-        let worst_id = prospective
-            .pending_interactive
-            .iter()
-            .map(|i| i.id.as_str())
-            .max_by_key(|s| {
-                sanctuary_wire::to_go_json_pretty(s)
-                    .map_or(s.len().saturating_mul(6), |v| v.len())
-            })
-            .unwrap_or("iq-00000000000000000000")
-            .to_owned();
-        let worst_source = prospective
-            .pending_interactive
-            .iter()
-            .map(|i| i.source.as_str())
-            .max_by_key(|s| {
-                sanctuary_wire::to_go_json_pretty(s)
-                    .map_or(s.len().saturating_mul(6), |v| v.len())
-            })
-            .unwrap_or("enqueue")
-            .to_owned();
-        let worst_sid = "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES);
-        prospective.acp_session_id = worst_sid.clone();
-        prospective.input_state = Some(WireInputState::Busy);
-        if let Some(finding) = prospective.starvation.as_mut() {
-            finding.oldest_age_ms = u64::MAX;
+/// Maximum Go-JSON encoded content length (excluding quotes) persisted in
+/// `WakeHook.last_delivery_error` and `QueueStarvationFinding.last_escalation_error`
+/// on ACP seats so worst-case starvation reservation is exact even for
+/// HTML-escaped strings (`&`/`<`/`>` -> `\u0026`, `DIR-259`).
+const ACP_MAX_ESCALATION_ERROR_JSON_BYTES: usize = 256;
+
+fn go_json_encoded_len(s: &str) -> usize {
+    sanctuary_wire::to_go_json_pretty(s).map_or(s.len().saturating_mul(6).saturating_add(2), |v| {
+        v.len()
+    })
+}
+
+fn keep_longer_go_json(cur: &mut String, candidate: &str) {
+    if go_json_encoded_len(candidate) > go_json_encoded_len(cur) {
+        *cur = candidate.to_owned();
+    }
+}
+
+fn truncate_go_json_content_bytes(raw: &str, max_content_bytes: usize) -> String {
+    let limit = max_content_bytes.saturating_add(2);
+    if go_json_encoded_len(raw) <= limit {
+        return raw.to_owned();
+    }
+    let mut end = raw.len().min(max_content_bytes);
+    while end > 0 {
+        while end > 0 && !raw.is_char_boundary(end) {
+            end -= 1;
         }
-        prospective.acp_inflight = Some(AcpInflightTurn {
-            item_id: worst_id,
-            item_rev: u64::MAX,
-            source: worst_source,
-            acp_session_id: worst_sid,
-            rpc_id: u64::MAX,
-            started_at: "2026-12-27T00:00:00.000000000Z".to_owned(),
-        });
-        serialized_state_len(&prospective).is_some_and(|n| n <= MAX_ADMISSION_STATE_BYTES)
+        if go_json_encoded_len(&raw[..end]) <= limit {
+            return raw[..end].to_owned();
+        }
+        end = end.saturating_sub(1);
+    }
+    String::new()
+}
+
+fn hook_matches_starvation_event(hook: &WakeHook) -> bool {
+    (hook_state(hook).event_mask & event_bit("intervention_needed")) != 0
+}
+
+fn acp_prospective_fits_admission_budget_inner(next: &State, project_starvation: bool) -> bool {
+    let mut prospective = next.clone();
+    let worst_id = prospective
+        .pending_interactive
+        .iter()
+        .map(|i| i.id.as_str())
+        .max_by_key(|s| go_json_encoded_len(s))
+        .unwrap_or("iq-00000000000000000000")
+        .to_owned();
+    let worst_source = prospective
+        .pending_interactive
+        .iter()
+        .map(|i| i.source.as_str())
+        .max_by_key(|s| go_json_encoded_len(s))
+        .unwrap_or("enqueue")
+        .to_owned();
+    let worst_sid = "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES);
+    prospective.acp_session_id = worst_sid.clone();
+    prospective.input_state = Some(WireInputState::Busy);
+    if project_starvation && !prospective.pending_interactive.is_empty() {
+        prospective.starvation_episode_seq = u64::MAX;
+        let exec = prospective.execution.clone();
+        let worst_reason = "wait_subscribers_idle(18446744073709551615)";
+        let worst_ts = "2026-12-27T00:00:00.000000000Z";
+        let worst_key = format!(
+            "queue_starvation:{exec}:ep{}-s{}-{}",
+            u64::MAX,
+            u64::MAX,
+            u64::MAX
+        );
+        let ordinary_nid = starvation_notice_id(&exec, u64::MAX - 1, "");
+        let saturated_nid =
+            starvation_notice_id(&exec, u64::MAX, "s18446744073709551615-18446744073709551615");
+        let worst_nid = if go_json_encoded_len(&ordinary_nid) >= go_json_encoded_len(&saturated_nid)
+        {
+            ordinary_nid
+        } else {
+            saturated_nid
+        };
+        let worst_payload = format!(
+            "QUEUE_STARVATION episode={} oldest_age_ms={} reason={worst_reason}",
+            u64::MAX,
+            u64::MAX
+        );
+        let worst_err = "e".repeat(ACP_MAX_ESCALATION_ERROR_JSON_BYTES);
+
+        let orig_persisted_payload = next
+            .starvation
+            .as_ref()
+            .map(|f| f.escalation_payload.clone())
+            .unwrap_or_default();
+        let orig_persisted_key = next
+            .starvation
+            .as_ref()
+            .map(|f| f.escalation_key.clone())
+            .unwrap_or_default();
+
+        let finding = prospective
+            .starvation
+            .get_or_insert_with(QueueStarvationFinding::default);
+        finding.episode_id = u64::MAX;
+        finding.oldest_age_ms = u64::MAX;
+        keep_longer_go_json(&mut finding.oldest_item_id, &worst_id);
+        keep_longer_go_json(&mut finding.blocking_reason, worst_reason);
+        keep_longer_go_json(&mut finding.first_seen_at, worst_ts);
+        keep_longer_go_json(&mut finding.updated_at, worst_ts);
+        finding.escalated = true;
+        keep_longer_go_json(&mut finding.escalation_status, "no_destination");
+        keep_longer_go_json(&mut finding.escalation_key, &worst_key);
+        keep_longer_go_json(&mut finding.escalation_notice_id, &worst_nid);
+        keep_longer_go_json(&mut finding.escalation_payload, &worst_payload);
+        keep_longer_go_json(&mut finding.last_escalation_error, &worst_err);
+
+        if features(&prospective).wake_hooks {
+            // Project template expansion against BOTH the original persisted
+            // `escalation_payload` (captured BEFORE `keep_longer_go_json` above,
+            // since a shorter payload containing `{{hook_id}}` can expand larger
+            // than `worst_payload`!) AND the worst-case synthetic payload using the
+            // exact same normalized event-mask predicate as runtime dispatch (`DIR-259`).
+            let rendered_updates: Vec<(String, String, String)> = prospective
+                .wake_hooks
+                .iter()
+                .filter(|h| hook_matches_starvation_event(h))
+                .map(|h| {
+                    let r_synth =
+                        render_hook_message(h, "intervention_needed", &exec, &worst_payload);
+                    let r_exist = if orig_persisted_payload.is_empty() {
+                        String::new()
+                    } else {
+                        render_hook_message(
+                            h,
+                            "intervention_needed",
+                            &exec,
+                            &orig_persisted_payload,
+                        )
+                    };
+                    (h.id.clone(), r_synth, r_exist)
+                })
+                .collect();
+            if let Some(finding) = prospective.starvation.as_mut() {
+                for (hook_id, r_synth, r_exist) in rendered_updates {
+                    let entry = finding.escalation_rendered.entry(hook_id).or_default();
+                    keep_longer_go_json(entry, &r_synth);
+                    if !r_exist.is_empty() {
+                        keep_longer_go_json(entry, &r_exist);
+                    }
+                }
+            }
+            for h in prospective.wake_hooks.make_mut().iter_mut() {
+                if hook_matches_starvation_event(h) {
+                    h.fired_count = i64::MAX;
+                    keep_longer_go_json(&mut h.last_fired_at, worst_ts);
+                    keep_longer_go_json(&mut h.last_trigger_key, &worst_key);
+                    if !orig_persisted_key.is_empty() {
+                        keep_longer_go_json(&mut h.last_trigger_key, &orig_persisted_key);
+                    }
+                    keep_longer_go_json(&mut h.last_delivery_error, &worst_err);
+                }
+            }
+        }
+    } else if let Some(finding) = prospective.starvation.as_mut() {
+        finding.oldest_age_ms = u64::MAX;
+    }
+    prospective.acp_inflight = Some(AcpInflightTurn {
+        item_id: worst_id,
+        item_rev: u64::MAX,
+        source: worst_source,
+        acp_session_id: worst_sid,
+        rpc_id: u64::MAX,
+        started_at: "2026-12-27T00:00:00.000000000Z".to_owned(),
+    });
+    serialized_state_len(&prospective).is_some_and(|n| n <= MAX_ADMISSION_STATE_BYTES)
+}
+
+impl Host {
+    fn acp_prospective_fits_admission_budget(next: &State) -> bool {
+        acp_prospective_fits_admission_budget_inner(next, true)
     }
 
     /// Validates that an ACP seat's pending queue (either ordinary restored
     /// queues OR post-reconciliation successor queues after `op_fence(release)`
     /// removes the exact protected `(item_id, item_rev)`, clears `acp_inflight`,
-    /// and rebinds any active `starvation` finding to a surviving item ID) fits
-    /// within `MAX_ADMISSION_STATE_BYTES` with dual worst-case 6x-escaped
-    /// 256-byte SIDs (`HS-ACP-005`). Always preserves recovery admission when
+    /// and any newly materialized or rebound `starvation` finding + matching
+    /// hook receipts settle before dispatch) fits within
+    /// `MAX_ADMISSION_STATE_BYTES` with dual worst-case 6x-escaped 256-byte
+    /// SIDs (`HS-ACP-005`, `DIR-259`). Always preserves recovery admission when
     /// the protected ambiguous turn is the only queued item.
     fn acp_startup_fits_dispatch_budget(state: &State) -> bool {
         let mut check = state.clone();
@@ -3171,10 +3325,7 @@ impl Host {
                         .pending_interactive
                         .iter()
                         .map(|i| i.id.as_str())
-                        .max_by_key(|s| {
-                            sanctuary_wire::to_go_json_pretty(s)
-                                .map_or(s.len().saturating_mul(6), |v| v.len())
-                        })
+                        .max_by_key(|s| go_json_encoded_len(s))
                 {
                     finding.oldest_item_id = worst_id.to_owned();
                 }
@@ -4074,11 +4225,11 @@ impl Host {
                     let existing = self.lock().state.acp_session_id.clone();
                     (!existing.is_empty()).then_some(existing)
                 };
-                let session = match self
+                let (session, staged_sink) = match self
                     .spawn_acp_candidate(acp_gen, resume_session_id, fresh_session)
                     .await
                 {
-                    Ok(session) => session,
+                    Ok(pair) => pair,
                     Err(err) => {
                         if err.code() == "acp_cleanup_failed" {
                             let pgid = self.registered_candidate_pgid(acp_gen);
@@ -4115,6 +4266,7 @@ impl Host {
                         },
                         |inner, _| {
                             inner.interactive = Some(Interactive::Acp(Arc::clone(&session)));
+                            inner.acp_publishing_gen = Some(acp_gen);
                             self.acp_published_this_lifetime
                                 .store(true, std::sync::atomic::Ordering::Release);
                         },
@@ -4135,6 +4287,13 @@ impl Host {
                     return Err(err);
                 }
                 self.register_acp_candidate(acp_gen, None);
+                staged_sink.publish(Arc::clone(&self.acp_transcript), acp_gen);
+                {
+                    let mut inner = self.lock();
+                    if inner.acp_publishing_gen == Some(acp_gen) {
+                        inner.acp_publishing_gen = None;
+                    }
+                }
                 self.bump_interactive_gen();
                 drop(lifecycle);
                 return Ok(());
@@ -4160,7 +4319,7 @@ impl Host {
         acp_gen: u64,
         resume_session_id: Option<String>,
         fresh_session: bool,
-    ) -> Result<Arc<dyn StructuredBackend>, TransportError> {
+    ) -> Result<(Arc<dyn StructuredBackend>, Arc<acp::StagedCandidateSink>), TransportError> {
         let raw_cmd = self
             .cfg
             .cmd
@@ -4210,8 +4369,9 @@ impl Host {
             };
             store.arm_custody(&format!("gen={acp_gen}"))?;
         }
-        let sink: Arc<dyn StructuredEventSink> = self.acp_transcript.clone();
-        spawn_structured_backend(
+        let staged_sink = acp::StagedCandidateSink::new();
+        let sink: Arc<dyn StructuredEventSink> = staged_sink.clone();
+        let backend = spawn_structured_backend(
             StructuredDriverKind::Acp,
             StructuredSpawnSpec {
                 generation: acp_gen,
@@ -4231,7 +4391,8 @@ impl Host {
                 cancel_grace: acp::ACP_TURN_CANCEL_GRACE,
             },
         )
-        .await
+        .await?;
+        Ok((backend, staged_sink))
     }
 
     /// Generation-bound crash-restart supervisor for `watch_workload` (`HS-ACP-006`).
@@ -4239,7 +4400,7 @@ impl Host {
     /// restarted, deferred while frozen, or superseded by a newer generation),
     /// or `false` if the host has entered shutdown.
     pub(crate) async fn handle_acp_child_exit(&self, expected_acp_gen: u64) -> bool {
-        let (dead_session, frozen_now) = {
+        let dead_session = {
             let _lifecycle = self.mode_freeze_lock.lock().await;
             let inner = self.lock();
             if self.is_shutting_down()
@@ -4255,7 +4416,7 @@ impl Host {
                     if cur.is_alive() {
                         return true;
                     }
-                    (Arc::clone(cur), inner.state.frozen)
+                    Arc::clone(cur)
                 }
                 _ => return true,
             }
@@ -4274,15 +4435,50 @@ impl Host {
             self.push_acp_status_snapshot(Some("unavailable"));
             return false;
         }
-        self.append_host_log(&format!(
-            "acp event=child_exited acp_gen={expected_acp_gen} frozen={frozen_now}"
-        ));
+        // Revalidate lifecycle, generation, and frozen state AFTER cleanup awaits,
+        // retaining `mode_freeze_lock` across exit-event publication (releasing
+        // `inner` before `acp_transcript` access and releasing `_lifecycle` before
+        // waiting) so concurrent unfreeze/replacement never sees stale notices (`HS-ACP-006`).
+        let frozen_now = {
+            let _lifecycle = self.mode_freeze_lock.lock().await;
+            let frozen_now = {
+                let inner = self.lock();
+                if self.is_shutting_down()
+                    || inner.state.stop_requested
+                    || inner.acp_retiring
+                    || inner.unresolved_custody
+                    || inner.poisoned
+                {
+                    return false;
+                }
+                let same_gen = matches!(
+                    inner.interactive.as_ref(),
+                    Some(Interactive::Acp(cur)) if cur.generation() == expected_acp_gen
+                );
+                if !same_gen {
+                    return true;
+                }
+                inner.state.frozen
+            };
+            self.append_host_log(&format!(
+                "acp event=child_exited acp_gen={expected_acp_gen} frozen={frozen_now}"
+            ));
+            if frozen_now {
+                self.acp_transcript.push_system_notice(
+                    "warn",
+                    "ACP child exited while frozen; restart deferred until unfreeze",
+                );
+                self.push_acp_status_snapshot(Some("frozen"));
+            } else {
+                self.acp_transcript.push_system_notice(
+                    "warn",
+                    "ACP child exited unexpectedly; attempting restart",
+                );
+                self.push_acp_status_snapshot(Some("restarting"));
+            }
+            frozen_now
+        };
         if frozen_now {
-            self.acp_transcript.push_system_notice(
-                "warn",
-                "ACP child exited while frozen; restart deferred until unfreeze",
-            );
-            self.push_acp_status_snapshot(Some("frozen"));
             // Wait until unfreeze (which spawns a fresh ACP generation) or shutdown.
             let mut shutdown = self.shutdown_rx();
             let mut gen_rx = self.interactive_gen();
@@ -4320,12 +4516,6 @@ impl Host {
                     () = tokio::time::sleep(Duration::from_millis(100)) => {}
                 }
             }
-        } else {
-            self.acp_transcript.push_system_notice(
-                "warn",
-                "ACP child exited unexpectedly; attempting restart",
-            );
-            self.push_acp_status_snapshot(Some("restarting"));
         }
 
         let mut shutdown = self.shutdown_rx();
@@ -4460,7 +4650,7 @@ impl Host {
                 return false;
             };
             match self.spawn_acp_candidate(new_acp_gen, resume_sid, false).await {
-                Ok(new_session) => {
+                Ok((new_session, staged_sink)) => {
                     let pid = new_session.pid();
                     let sid = new_session.session_id().to_owned();
                     let started_at = self.runner_started_at_for(pid).await;
@@ -4499,6 +4689,7 @@ impl Host {
                                 if *published {
                                     inner.interactive =
                                         Some(Interactive::Acp(Arc::clone(&new_session)));
+                                    inner.acp_publishing_gen = Some(new_acp_gen);
                                     self.acp_published_this_lifetime
                                         .store(true, std::sync::atomic::Ordering::Release);
                                 }
@@ -4510,6 +4701,13 @@ impl Host {
                     match publish_res {
                         Ok(true) => {
                             self.register_acp_candidate(new_acp_gen, None);
+                            staged_sink.publish(Arc::clone(&self.acp_transcript), new_acp_gen);
+                            {
+                                let mut inner = self.lock();
+                                if inner.acp_publishing_gen == Some(new_acp_gen) {
+                                    inner.acp_publishing_gen = None;
+                                }
+                            }
                             self.bump_interactive_gen();
                             drop(lifecycle);
                             drop(spawn_guard);
@@ -7227,8 +7425,10 @@ impl Host {
                     Some(Interactive::Acp(cur)) if cur.generation() == acp_gen && cur.is_alive()
                 );
                 if !live_same
+                    || inner.acp_publishing_gen == Some(acp_gen)
                     || !inner.waiters.is_empty()
                     || inner.active_claim.is_some()
+                    || inner.acp_model_switch_inflight
                     || self.effective_interactive_delivery(s) != WireInteractiveDelivery::Auto
                     || s.acp_inflight.is_some()
                 {
@@ -7342,7 +7542,7 @@ impl Host {
         acp.unregister_turn(rpc_id);
 
         match outcome {
-            TurnOutcome::Completed { stop_reason } => self.settle_acp_success(
+            TurnOutcome::Completed { stop_reason, usage } => self.settle_acp_success(
                 &mut claim_guard,
                 token_id,
                 acp_gen,
@@ -7350,6 +7550,8 @@ impl Host {
                 &item,
                 &turn_id,
                 &stop_reason,
+                usage,
+                true,
             ),
             TurnOutcome::Cancelled => self.settle_acp_success(
                 &mut claim_guard,
@@ -7359,8 +7561,11 @@ impl Host {
                 &item,
                 &turn_id,
                 "cancelled",
+                None,
+                false,
             ),
             TurnOutcome::Indeterminate { code, detail } => {
+                self.acp_transcript.clear_current_turn_usage();
                 self.settle_acp_indeterminate(
                     &mut claim_guard,
                     token_id,
@@ -7385,6 +7590,8 @@ impl Host {
         item: &InteractiveQueueItem,
         turn_id: &str,
         stop_reason: &str,
+        final_usage: Option<crate::structured::TurnUsagePatch>,
+        record_completed_turn: bool,
     ) -> Result<bool, TransportError> {
         enum SuccessCommit {
             Settled,
@@ -7472,6 +7679,14 @@ impl Host {
         match commit_res {
             Ok((SuccessCommit::Settled, _)) => {
                 claim_guard.disarm();
+                // Commit authoritative turn metering ONCE strictly after durable
+                // settlement (`DIR-259`), before emitting TurnEnd/Status.
+                if record_completed_turn {
+                    self.acp_transcript
+                        .commit_completed_turn_usage(turn_id, final_usage);
+                } else {
+                    self.acp_transcript.clear_current_turn_usage();
+                }
                 // HS-ACP-005: emit TurnEnd strictly AFTER durable settlement commit succeeds.
                 self.acp_transcript.push_turn_end(turn_id, stop_reason, "");
                 self.push_acp_status_snapshot(None);
@@ -7480,6 +7695,7 @@ impl Host {
                 Ok(true)
             }
             Ok((SuccessCommit::Retired, _)) => {
+                self.acp_transcript.clear_current_turn_usage();
                 self.settle_acp_indeterminate(
                     claim_guard,
                     token_id,
@@ -7491,8 +7707,12 @@ impl Host {
                 );
                 Ok(false)
             }
-            Ok((SuccessCommit::Stale, _)) => Ok(false),
+            Ok((SuccessCommit::Stale, _)) => {
+                self.acp_transcript.clear_current_turn_usage();
+                Ok(false)
+            }
             Err(err) => {
+                self.acp_transcript.clear_current_turn_usage();
                 self.append_host_log(&format!(
                     "acp event=settlement_commit_failed acp_gen={acp_gen} rpc_id={rpc_id} uncertain={} poisoned={} err={}",
                     is_uncertain_store_error(&err),
@@ -8511,6 +8731,113 @@ impl Host {
     pub(crate) fn check_attach_admitted(&self) -> Result<(), TransportError> {
         let inner = self.lock();
         Self::check_attach_admitted_state(&inner.state)
+    }
+
+    /// Strict admission guard for live runtime model switching over ACP attach
+    /// (`DIR-259`): requires attach admission, `model_switch` feature authority,
+    /// open reconciliation fence, and no active in-flight turn.
+    pub(crate) fn check_acp_model_switch_admitted_state(s: &State) -> Result<(), TransportError> {
+        Self::check_attach_admitted_state(s)?;
+        if !features(s).model_switch {
+            return Err(coded("model_switch_disabled"));
+        }
+        core::check_fence_open(guard_of(s).fence).map_err(core_err)?;
+        if s.acp_inflight.is_some() {
+            return Err(coded("turn_in_progress"));
+        }
+        Ok(())
+    }
+
+    /// Atomically reserves exclusive model-switch exclusion against `flush_acp`,
+    /// spawns a host-owned resolution task holding an RAII guard (so dropping
+    /// the attach stream NEVER leaks `acp_model_switch_inflight` or cancels
+    /// actor resolution), and returns a receiver for the terminal outcome (`DIR-259`).
+    pub(crate) fn start_acp_set_model(
+        self: &Arc<Self>,
+        model_id: String,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<String, TransportError>>, TransportError> {
+        sanctuary_wire::validate_acp_model_id(&model_id).map_err(coded)?;
+        let backend = {
+            let mut inner = self.lock();
+            if self.is_shutting_down() || inner.acp_retiring {
+                return Err(coded("host_unavailable"));
+            }
+            if inner.poisoned {
+                return Err(coded("host_storage_unavailable"));
+            }
+            if inner.unresolved_custody {
+                return Err(coded("acp_cleanup_failed"));
+            }
+            Self::check_acp_model_switch_admitted_state(&inner.state)?;
+            if inner.active_claim.is_some() {
+                return Err(coded("turn_in_progress"));
+            }
+            if inner.acp_model_switch_inflight {
+                return Err(coded("request_in_progress"));
+            }
+            let Some(Interactive::Acp(backend)) = inner.interactive.as_ref() else {
+                return Err(coded("acp_unavailable"));
+            };
+            if !backend.is_alive() || inner.acp_publishing_gen == Some(backend.generation()) {
+                return Err(coded("acp_unavailable"));
+            }
+            let backend = Arc::clone(backend);
+            inner.acp_model_switch_inflight = true;
+            backend
+        };
+
+        struct AcpModelSwitchGuard {
+            host: Arc<Host>,
+        }
+        impl Drop for AcpModelSwitchGuard {
+            fn drop(&mut self) {
+                self.host.lock().acp_model_switch_inflight = false;
+                self.host.wake.notify_one();
+            }
+        }
+
+        let origin_gen = backend.generation();
+        let host = Arc::clone(self);
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let guard = AcpModelSwitchGuard {
+                host: Arc::clone(&host),
+            };
+            let raw_res = backend.set_model(model_id).await;
+            let same_gen = matches!(
+                host.lock().interactive.as_ref(),
+                Some(Interactive::Acp(cur)) if cur.generation() == origin_gen
+            );
+            // Reject stale-generation completions cleanly and perform atomic
+            // generation-checked invalidation under `AcpTranscript::inner` so a
+            // concurrent generation replacement's model is NEVER clobbered (`DIR-259`).
+            let final_res = match raw_res {
+                Ok(model) => {
+                    if same_gen {
+                        host.push_acp_status_snapshot(None);
+                        Ok(model)
+                    } else {
+                        Err(coded("acp_unavailable"))
+                    }
+                }
+                Err(err) if acp::is_fatal_set_model_error(err.code()) => {
+                    if same_gen
+                        && host
+                            .acp_transcript
+                            .invalidate_current_model_for_gen(origin_gen)
+                    {
+                        host.push_acp_status_snapshot(Some("restarting"));
+                    }
+                    Err(err)
+                }
+                Err(err) => Err(err),
+            };
+            // Drop exclusion guard BEFORE replying so the receiver never
+            // observes completion while `acp_model_switch_inflight` is true (`DIR-259`).
+            drop(guard);
+            let _ = tx.send(final_res);
+        });
+        Ok(rx)
     }
 
     /// Confines WakeHook `target_socket` destinations to trusted Curator Host
@@ -9622,11 +9949,11 @@ impl Host {
                 self.push_acp_status_snapshot(Some("unavailable"));
                 return Err(coded("acp_unavailable"));
             }
-            let candidate = match self
+            let (candidate, staged_sink) = match self
                 .spawn_acp_candidate(acp_gen, resume_sid, fresh_session)
                 .await
             {
-                Ok(candidate) => candidate,
+                Ok(pair) => pair,
                 Err(err) => {
                     if err.code() == "acp_cleanup_failed" {
                         let pgid = self.registered_candidate_pgid(acp_gen);
@@ -9702,6 +10029,7 @@ impl Host {
                     },
                     |inner, _| {
                         inner.interactive = Some(Interactive::Acp(Arc::clone(&candidate)));
+                        inner.acp_publishing_gen = Some(acp_gen);
                         self.acp_published_this_lifetime
                             .store(true, std::sync::atomic::Ordering::Release);
                         inner.idle_since = None;
@@ -9725,6 +10053,13 @@ impl Host {
                 return Err(err);
             }
             self.register_acp_candidate(acp_gen, None);
+            staged_sink.publish(Arc::clone(&self.acp_transcript), acp_gen);
+            {
+                let mut inner = self.lock();
+                if inner.acp_publishing_gen == Some(acp_gen) {
+                    inner.acp_publishing_gen = None;
+                }
+            }
             self.bump_interactive_gen();
             drop(lifecycle);
             drop(spawn_guard);
@@ -9994,6 +10329,15 @@ impl Host {
             let Some(idx) = hooks.iter().position(|h| h.id == hook.id) else {
                 return Ok(());
             };
+            let is_acp_seat = s.interactive_backend == Some(WireInteractiveBackend::Acp);
+            let delivery_err_text = || {
+                let raw = format!("{last_error} after {attempts} attempts");
+                if is_acp_seat {
+                    truncate_go_json_content_bytes(&raw, ACP_MAX_ESCALATION_ERROR_JSON_BYTES)
+                } else {
+                    raw
+                }
+            };
             let settled = core::settle_wake_hook(hook_state(&hooks[idx]), fp, outcome);
             if settled.remove {
                 hooks.remove(idx);
@@ -10005,7 +10349,7 @@ impl Host {
                     h.last_trigger_key = key.to_owned();
                     h.last_delivery_error = String::new();
                 } else {
-                    h.last_delivery_error = format!("{last_error} after {attempts} attempts");
+                    h.last_delivery_error = delivery_err_text();
                 }
             }
             // Commit starvation delivery receipt atomically in the exact same
@@ -10020,7 +10364,7 @@ impl Host {
                     st.last_escalation_error = String::new();
                 } else if !st.escalated {
                     st.escalation_status = "failed".to_owned();
-                    st.last_escalation_error = format!("{last_error} after {attempts} attempts");
+                    st.last_escalation_error = delivery_err_text();
                 }
                 if inner.starvation_escalation_inflight.as_deref() == Some(key) {
                     inner.starvation_escalation_inflight = None;
@@ -10647,11 +10991,7 @@ impl Host {
             let health = core::classify_queue_health(oldest_age_ms);
             let feats = features(s);
             let has_hook = feats.wake_hooks
-                && s.wake_hooks.iter().any(|h| {
-                    h.events.iter().any(|e| {
-                        e == "*" || e == "intervention_needed" || e == "supervisor_required"
-                    })
-                });
+                && s.wake_hooks.iter().any(hook_matches_starvation_event);
             let effectively_delivered = s.starvation.as_ref().is_some_and(|f| {
                 if !f.escalation_status.is_empty() {
                     f.escalation_status == "delivered"
@@ -17908,14 +18248,43 @@ mod tests {
             .err()
             .ok_or("canonical home must refuse admission when legacy home has custody.unresolved")?;
             assert_eq!(xerr.code(), "acp_cleanup_failed");
+
+            // Legacy `0770` shared-socket-only alternate dir (no custody.unresolved,
+            // no host.lock, no state files) MUST NOT block cross-root native restart (`DIR-259`)!
+            let legacy_0770_home = xhome.path().join(".curator/session-host");
+            let legacy_0770_dir = legacy_0770_home.join("sessions/native-legacy");
+            std::fs::create_dir_all(&legacy_0770_dir)?;
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&legacy_0770_dir, std::fs::Permissions::from_mode(0o770))?;
+            let stale_sock = legacy_0770_dir.join("host.sock");
+            let l = std::os::unix::net::UnixListener::bind(&stale_sock)?;
+            drop(l);
+            crate::detach::check_alternate_home_conflict_with_home(
+                &canon_home,
+                Some(xhome.path().as_os_str()),
+                "native-legacy",
+                &canon_home.join("sessions/native-legacy/host.sock"),
+            )
+            .await?;
+
+            // Placing `custody.unresolved` in that `0770` dir MUST still fail closed!
+            std::fs::write(legacy_0770_dir.join("custody.unresolved"), b"gen=9\n")?;
+            let err_0770 = crate::detach::check_alternate_home_conflict_with_home(
+                &canon_home,
+                Some(xhome.path().as_os_str()),
+                "native-legacy",
+                &canon_home.join("sessions/native-legacy/host.sock"),
+            )
+            .await
+            .err()
+            .ok_or("0770 dir with custody.unresolved must fail closed")?;
+            assert_eq!(err_0770.code(), "acp_cleanup_failed");
         }
 
-        // 8d. Post-reconciliation successor budget validation (`P1-6`), including
-        //     starvation rebinding growth (`oldest_item_id` 1B -> 128B + `oldest_age_ms`):
-        //     restoring a small protected `acp_inflight` turn bound by an active
-        //     `StarvationFinding` PLUS a large 128-byte-ID successor that fits ONLY
-        //     without starvation rebinding MUST fail closed! Restoring ONLY the
-        //     protected ambiguous turn preserves recovery admission cleanly.
+        // 8d. Post-reconciliation successor budget validation (`P1-6`, `DIR-259`),
+        //     including BOTH starvation rebinding growth (`oldest_item_id` 1B -> 128B)
+        //     AND newly materialized `QueueStarvationFinding` + matching hook receipt
+        //     growth during recovery before `release`:
         {
             let mut rec_cfg = HostConfig::for_session(dir.path(), "acp-rec-succ")?;
             rec_cfg.mode = WireMode::Interactive;
@@ -17957,17 +18326,16 @@ mod tests {
                 ..sanctuary_wire::QueueStarvationFinding::default()
             });
             let long_succ_id = "s".repeat(128);
-            // Tune successor payload so it fits WITHOUT starvation rebind
-            // (`oldest_item_id == "x"`), but EXCEEDS 61,440 B WITH starvation
-            // rebind (`oldest_item_id == long_succ_id`, +127 B + age digits)!
-            let fits_without_rebind = |st: &State| -> bool {
+            // Tune successor payload so it fits WITHOUT starvation projection,
+            // but EXCEEDS 61,440 B WITH full starvation + rebind projection!
+            let fits_without_projection = |st: &State| -> bool {
                 let mut c = st.clone();
                 if let Some(inf) = c.acp_inflight.take() {
                     c.pending_interactive
                         .make_mut()
                         .retain(|i| !(i.id == inf.item_id && i.rev == inf.item_rev));
                 }
-                Host::acp_prospective_fits_admission_budget(&c)
+                acp_prospective_fits_admission_budget_inner(&c, false)
             };
             let mut pad_len = 32_000usize;
             loop {
@@ -17994,7 +18362,7 @@ mod tests {
                         ..InteractiveQueueItem::default()
                     },
                 ]);
-                if fits_without_rebind(&prior) {
+                if fits_without_projection(&prior) {
                     break;
                 }
                 pad_len = pad_len.saturating_sub(64);
@@ -18004,7 +18372,7 @@ mod tests {
             while lo + 1 < hi {
                 let mid = (lo + hi) / 2;
                 prior.pending_interactive.make_mut()[2].prompt = "d".repeat(mid);
-                if fits_without_rebind(&prior) {
+                if fits_without_projection(&prior) {
                     lo = mid;
                 } else {
                     hi = mid;
@@ -18012,18 +18380,363 @@ mod tests {
             }
             prior.pending_interactive.make_mut()[2].prompt = "d".repeat(lo);
             assert!(
-                fits_without_rebind(&prior),
-                "boundary fixture must fit without starvation rebind"
+                fits_without_projection(&prior),
+                "boundary fixture must fit without starvation projection"
             );
             assert!(
                 !Host::acp_startup_fits_dispatch_budget(&prior),
-                "starvation rebinding 1B -> 128B MUST push projection past 61,440 B"
+                "starvation projection MUST push boundary fixture past 61,440 B"
             );
             let store = SessionStore::open(&rec_cfg.state_dir)?;
             let new_err = Host::new(rec_cfg.clone(), store, Some(prior.clone()))
                 .err()
                 .ok_or("Host::new must refuse starved-rebind successor exceeding 61,440 B")?;
             assert_eq!(new_err.code(), "state_capacity_exceeded");
+
+            // Newly materialized `starvation: None` + matching `*`/`supervisor_required`
+            // hooks during recovery -> startup -> watchdog -> hook settlement ->
+            // `op_fence(release)` -> `flush_acp` dispatches successor cleanly (`DIR-259`)!
+            let mut watch_prior = prior.clone();
+            watch_prior.starvation = None;
+            watch_prior.wake_hooks = GoSlice::from(vec![
+                WakeHook {
+                    id: "wild-hook".to_owned(),
+                    events: GoSlice::from(vec!["*".to_owned()]),
+                    target_execution: "sup-a".to_owned(),
+                    target_socket: dir.path().join("sessions/sup-a/host.sock").to_string_lossy().into_owned(),
+                    prompt_template: "alert {{execution}} {{event}}: {{detail}}".to_owned(),
+                    ..WakeHook::default()
+                },
+                WakeHook {
+                    id: "mixed-case-hook".to_owned(),
+                    events: GoSlice::from(vec![" INTERVENTION_NEEDED ".to_owned()]),
+                    target_execution: "sup-b".to_owned(),
+                    target_socket: dir.path().join("sessions/sup-b/host.sock").to_string_lossy().into_owned(),
+                    prompt_template: "sup {{execution}}: {{detail}}".to_owned(),
+                    ..WakeHook::default()
+                },
+            ]);
+            assert!(hook_matches_starvation_event(&watch_prior.wake_hooks[1]));
+            let mut w_cfg = HostConfig::for_session(dir.path(), "acp-rec-watchdog")?;
+            w_cfg.mode = WireMode::Interactive;
+            w_cfg.interactive_backend = WireInteractiveBackend::Acp;
+            w_cfg.cmd = Some("true".to_owned());
+            w_cfg.auto_supervisor_hook = false;
+            w_cfg.selection = Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            // Apply final execution identity and recovery flags BEFORE binary-searching
+            // the exact admission boundary so the test exercises the true tight bound!
+            watch_prior.execution = w_cfg.execution.clone();
+            watch_prior.frozen = false;
+            watch_prior.pre_freeze_fence = None;
+            let mut w_lo = 100usize;
+            let mut w_hi = lo;
+            while w_lo + 1 < w_hi {
+                let mid = (w_lo + w_hi) / 2;
+                watch_prior.pending_interactive.make_mut()[2].prompt = "d".repeat(mid);
+                if Host::acp_startup_fits_dispatch_budget(&watch_prior) {
+                    w_lo = mid;
+                } else {
+                    w_hi = mid;
+                }
+            }
+            watch_prior.pending_interactive.make_mut()[2].prompt = "d".repeat(w_lo);
+            assert!(Host::acp_startup_fits_dispatch_budget(&watch_prior));
+            watch_prior.pending_interactive.make_mut()[2].prompt = "d".repeat(w_hi);
+            assert!(
+                !Host::acp_startup_fits_dispatch_budget(&watch_prior),
+                "1 B above starvation+hook budget must be rejected at startup"
+            );
+            watch_prior.pending_interactive.make_mut()[2].prompt = "d".repeat(w_lo);
+            crate::detach::create_private_dir_tree(&w_cfg.state_dir)?;
+            let w_store = SessionStore::open(&w_cfg.state_dir)?;
+            let w_host = Host::new(w_cfg, w_store, Some(watch_prior.clone()))?;
+            // Spin up REAL supervisor UDS listeners: `sup-a` acknowledges with `"ok"`,
+            // `sup-b` (mixed-case ` INTERVENTION_NEEDED ` hook) returns an ampersand-heavy
+            // failure code so the REAL `evaluate_queue_starvation()` exercises both
+            // succeeding and failing delivery, bounded receipt persistence, `release`,
+            // and successor `flush_acp` right at the binary-searched admission limit!
+            let sup_a_sock = dir.path().join("sessions/sup-a/host.sock");
+            let sup_b_sock = dir.path().join("sessions/sup-b/host.sock");
+            crate::detach::create_private_dir_tree(sup_a_sock.parent().ok_or("sup-a parent")?)?;
+            crate::detach::create_private_dir_tree(sup_b_sock.parent().ok_or("sup-b parent")?)?;
+            let sup_a_listener = tokio::net::UnixListener::bind(&sup_a_sock)?;
+            let sup_b_listener = tokio::net::UnixListener::bind(&sup_b_sock)?;
+            let sup_a_task = tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                while let Ok((stream, _)) = sup_a_listener.accept().await {
+                    let (r, mut w) = stream.into_split();
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let _ = br.read_line(&mut line).await;
+                    let resp = Response {
+                        code: "ok".to_owned(),
+                        state: State {
+                            execution: "sup-a".to_owned(),
+                            ..State::default()
+                        },
+                        ..Response::default()
+                    };
+                    if let Ok(raw) = sanctuary_wire::to_go_json(&resp) {
+                        let _ = w.write_all(raw.as_bytes()).await;
+                        let _ = w.write_all(b"\n").await;
+                    }
+                }
+            });
+            let sup_b_task = tokio::spawn(async move {
+                use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+                let amp_code = format!("{}_fail", "&".repeat(240));
+                while let Ok((stream, _)) = sup_b_listener.accept().await {
+                    let (r, mut w) = stream.into_split();
+                    let mut br = BufReader::new(r);
+                    let mut line = String::new();
+                    let _ = br.read_line(&mut line).await;
+                    let is_status = line.contains("\"status\"");
+                    let resp = Response {
+                        code: if is_status { "ok".to_owned() } else { amp_code.clone() },
+                        state: State {
+                            execution: "sup-b".to_owned(),
+                            ..State::default()
+                        },
+                        ..Response::default()
+                    };
+                    if let Ok(raw) = sanctuary_wire::to_go_json(&resp) {
+                        let _ = w.write_all(raw.as_bytes()).await;
+                        let _ = w.write_all(b"\n").await;
+                    }
+                }
+            });
+            {
+                let mut inner = w_host.lock();
+                inner.first_pending_origin.insert(
+                    long_succ_id.clone(),
+                    (
+                        Instant::now()
+                            .checked_sub(Duration::from_secs(240))
+                            .unwrap_or_else(Instant::now),
+                        util::now_ms().saturating_sub(240_000),
+                    ),
+                );
+            }
+            w_host.evaluate_queue_starvation().await;
+            let dl_wd = Instant::now() + Duration::from_secs(5);
+            while Instant::now() < dl_wd {
+                let done = {
+                    let inner = w_host.lock();
+                    inner.hooks_inflight.is_empty()
+                        && inner.starvation_escalation_inflight.is_none()
+                        && inner.state.starvation.as_ref().is_some_and(|f| {
+                            f.escalation_rendered.contains_key("wild-hook")
+                                && f.escalation_rendered.contains_key("mixed-case-hook")
+                        })
+                };
+                if done {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            sup_a_task.abort();
+            sup_b_task.abort();
+            let wd_snap = w_host.snapshot();
+            let wd_finding = wd_snap
+                .starvation
+                .as_ref()
+                .ok_or("real evaluate_queue_starvation must materialize finding at admission limit")?;
+            assert!(
+                wd_finding.escalation_rendered.contains_key("wild-hook")
+                    && wd_finding.escalation_rendered.contains_key("mixed-case-hook"),
+                "both wildcard and mixed-case hook receipts must be persisted: {:?}",
+                wd_finding.escalation_rendered.keys().collect::<Vec<_>>()
+            );
+            let wild_hook = wd_snap
+                .wake_hooks
+                .iter()
+                .find(|h| h.id == "wild-hook")
+                .ok_or("missing wild-hook")?;
+            assert!(
+                wild_hook.fired_count >= 1
+                    && wild_hook.last_trigger_key == wd_finding.escalation_key,
+                "succeeding wildcard hook must persist delivery receipt and trigger key"
+            );
+            let mixed_hook = wd_snap
+                .wake_hooks
+                .iter()
+                .find(|h| h.id == "mixed-case-hook")
+                .ok_or("missing mixed-case-hook")?;
+            assert!(
+                !mixed_hook.last_delivery_error.is_empty(),
+                "failing mixed-case hook must persist bounded delivery error"
+            );
+            let mixed_err_json = sanctuary_wire::to_go_json(&mixed_hook.last_delivery_error)?;
+            assert!(
+                mixed_err_json.len() <= ACP_MAX_ESCALATION_ERROR_JSON_BYTES + 2,
+                "ampersand-heavy delivery error must obey exact Go-JSON ceiling: {} > {}",
+                mixed_err_json.len(),
+                ACP_MAX_ESCALATION_ERROR_JSON_BYTES + 2
+            );
+            assert!(
+                !w_host.is_poisoned(),
+                "real watchdog + mixed hook receipts at exact boundary must stay within MAX_ADMISSION_STATE_BYTES"
+            );
+            // Install live mock backend BEFORE releasing fence -> successor dispatches cleanly via `flush_acp`!
+            let mock_w = MockStructuredBackend::new(
+                1,
+                "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES),
+                3,
+                Duration::ZERO,
+                Some(w_host.acp_transcript()),
+            );
+            w_host.lock().interactive = Some(Interactive::Acp(mock_w.clone()));
+            w_host.op_fence(true).await?;
+            assert!(
+                w_host.flush_acp(mock_w.clone()).await?,
+                "post-watchdog+hook-settlement successor MUST dispatch inside MAX_ADMISSION_STATE_BYTES"
+            );
+            assert_eq!(mock_w.submitted_turns().len(), 1);
+            assert_eq!(mock_w.submitted_turns()[0].text, "c".repeat(28_000));
+            // P1-2 regression: restored undelivered starvation episode carrying a 4 KiB
+            // persisted `escalation_key` + matching persistent hook MUST reserve the full
+            // 4 KiB key inside `hook.last_trigger_key` so successful retry + successor
+            // dispatch never crosses `MAX_ADMISSION_STATE_BYTES`!
+            let mut bigkey_prior = watch_prior.clone();
+            let big_key = format!("queue_starvation:acp-rec-bigkey:ep1-{}", "k".repeat(4096));
+            bigkey_prior.execution = "acp-rec-bigkey".to_owned();
+            bigkey_prior.starvation = Some(QueueStarvationFinding {
+                episode_id: 1,
+                oldest_item_id: long_succ_id.clone(),
+                oldest_age_ms: 240_000,
+                blocking_reason: "active_claim".to_owned(),
+                first_seen_at: "2026-12-27T00:00:00.000000000Z".to_owned(),
+                updated_at: "2026-12-27T00:04:00.000000000Z".to_owned(),
+                escalated: false,
+                escalation_status: "failed".to_owned(),
+                escalation_key: big_key.clone(),
+                escalation_notice_id: "starve-bigkey-1".to_owned(),
+                escalation_payload: "QUEUE_STARVATION episode=1".to_owned(),
+                ..QueueStarvationFinding::default()
+            });
+            bigkey_prior.wake_hooks = GoSlice::from(vec![WakeHook {
+                id: "persist-bigkey-hook".to_owned(),
+                events: GoSlice::from(vec!["intervention_needed".to_owned()]),
+                target_execution: "sup-a".to_owned(),
+                target_socket: sup_a_sock.to_string_lossy().into_owned(),
+                prompt_template: "alert: {{detail}}".to_owned(),
+                ..WakeHook::default()
+            }]);
+            let mut bk_lo = 100usize;
+            let mut bk_hi = w_lo;
+            while bk_lo + 1 < bk_hi {
+                let mid = (bk_lo + bk_hi) / 2;
+                bigkey_prior.pending_interactive.make_mut()[2].prompt = "d".repeat(mid);
+                if Host::acp_startup_fits_dispatch_budget(&bigkey_prior) {
+                    bk_lo = mid;
+                } else {
+                    bk_hi = mid;
+                }
+            }
+            bigkey_prior.pending_interactive.make_mut()[2].prompt = "d".repeat(bk_lo);
+            assert!(Host::acp_startup_fits_dispatch_budget(&bigkey_prior));
+            bigkey_prior.pending_interactive.make_mut()[2].prompt = "d".repeat(bk_hi);
+            assert!(!Host::acp_startup_fits_dispatch_budget(&bigkey_prior));
+            // Mutate exact post-retry state (copying full 4 KiB persisted key into
+            // `hook.last_trigger_key` + `release` + `acp_inflight`) -> MUST fit!
+            bigkey_prior.pending_interactive.make_mut()[2].prompt = "d".repeat(bk_lo);
+            bigkey_prior.pending_interactive.make_mut().remove(0);
+            bigkey_prior.fence = Some(WireFence::Open);
+            bigkey_prior.wake_hooks.make_mut()[0].fired_count = 1;
+            bigkey_prior.wake_hooks.make_mut()[0].last_fired_at =
+                "2026-12-27T00:05:00.000000000Z".to_owned();
+            bigkey_prior.wake_hooks.make_mut()[0].last_trigger_key = big_key;
+            if let Some(st) = bigkey_prior.starvation.as_mut() {
+                st.escalated = true;
+                st.escalation_status = "delivered".to_owned();
+            }
+            bigkey_prior.acp_inflight = Some(AcpInflightTurn {
+                item_id: long_succ_id.clone(),
+                item_rev: 2,
+                source: "human".to_owned(),
+                acp_session_id: "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES),
+                rpc_id: 3,
+                started_at: "2026-12-27T00:05:01.000000000Z".to_owned(),
+            });
+            assert!(
+                serialized_state_len(&bigkey_prior)
+                    .is_some_and(|n| n <= MAX_ADMISSION_STATE_BYTES),
+                "copying persisted 4 KiB escalation_key into persistent hook + successor dispatch must fit 61,440 B"
+            );
+            assert!(
+                !w_host
+                    .snapshot()
+                    .pending_interactive
+                    .iter()
+                    .any(|i| i.id == long_succ_id),
+                "surviving 128B-ID successor must be settled after dispatch"
+            );
+            w_host.close().await;
+
+            // Verify P1-5: a shorter persisted `escalation_payload` containing repeated
+            // `{{hook_id}}` placeholders (expanding larger than synthetic `worst_payload`!)
+            // MUST be reserved against the original persisted payload BEFORE `keep_longer_go_json`!
+            let mut short_tpl = State {
+                execution: "acp-short-tpl".to_owned(),
+                mode: Some(WireMode::Interactive),
+                interactive_backend: Some(WireInteractiveBackend::Acp),
+                features: Some(sanctuary_wire::Features {
+                    wake_hooks: true,
+                    ..sanctuary_wire::Features::default()
+                }),
+                wake_hooks: GoSlice::from(vec![WakeHook {
+                    id: "h".repeat(120),
+                    events: GoSlice::from(vec!["intervention_needed".to_owned()]),
+                    target_execution: "sup-x".to_owned(),
+                    target_socket: dir.path().join("sessions/sup-x/host.sock").to_string_lossy().into_owned(),
+                    prompt_template: "{{detail}}".to_owned(),
+                    ..WakeHook::default()
+                }]),
+                pending_interactive: GoSlice::from(vec![InteractiveQueueItem {
+                    id: "iq-1".to_owned(),
+                    source: "enqueue".to_owned(),
+                    prompt: "x".to_owned(),
+                    rev: 1,
+                    ..InteractiveQueueItem::default()
+                }]),
+                starvation: Some(QueueStarvationFinding {
+                    episode_id: 1,
+                    escalation_payload: "{{hook_id}}{{hook_id}}{{hook_id}}{{hook_id}}".to_owned(),
+                    ..QueueStarvationFinding::default()
+                }),
+                ..State::default()
+            };
+            let mut big_pad = 0usize;
+            let mut hi_pad = MAX_ADMISSION_STATE_BYTES;
+            while big_pad + 1 < hi_pad {
+                let mid = (big_pad + hi_pad) / 2;
+                short_tpl.pending_interactive.make_mut()[0].prompt = "p".repeat(mid);
+                if acp_prospective_fits_admission_budget_inner(&short_tpl, true) {
+                    big_pad = mid;
+                } else {
+                    hi_pad = mid;
+                }
+            }
+            let mut plain_tpl = short_tpl.clone();
+            plain_tpl.starvation = Some(QueueStarvationFinding {
+                episode_id: 1,
+                escalation_payload: "plain-short".to_owned(),
+                ..QueueStarvationFinding::default()
+            });
+            plain_tpl.pending_interactive.make_mut()[0].prompt = "p".repeat(big_pad + 200);
+            assert!(
+                acp_prospective_fits_admission_budget_inner(&plain_tpl, true),
+                "shorter persisted {{hook_id}} payload must reserve strictly more budget than plain-short"
+            );
+            short_tpl.pending_interactive.make_mut()[0].prompt = "p".repeat(big_pad + 200);
+            assert!(
+                !acp_prospective_fits_admission_budget_inner(&short_tpl, true),
+                "repeated {{hook_id}} expansion in shorter persisted payload must be budgeted"
+            );
 
             // Positive control: restoring ONLY the protected ambiguous turn succeeds!
             prior.pending_interactive = GoSlice::from(vec![InteractiveQueueItem {
@@ -18120,6 +18833,133 @@ mod tests {
                 "Mandatory StateWriteFailed must poison host fail-closed"
             );
             nat_host.close().await;
+        }
+
+        // 10. `DIR-259` host model-switch authority (`model_switch` feature gate,
+        //     Unknown fence refusal) and exclusive prompt/model dispatch guard!
+        {
+            let ms_host = new_acp_test_host(dir.path(), "acp-model-auth")?;
+            let ms_mock = MockStructuredBackend::new(
+                1,
+                "ms-sid",
+                3,
+                Duration::ZERO,
+                Some(ms_host.acp_transcript()),
+            );
+            ms_host.lock().interactive = Some(Interactive::Acp(ms_mock.clone()));
+
+            // Disabled `model_switch` feature MUST refuse with `model_switch_disabled`!
+            ms_host.commit(|_, s| {
+                s.features.get_or_insert_with(sanctuary_wire::Features::default).model_switch = false;
+                Ok(())
+            })?;
+            let err_dis = ms_host
+                .start_acp_set_model("model-x".to_owned())
+                .err()
+                .ok_or("disabled model_switch must refuse")?;
+            assert_eq!(err_dis.code(), "model_switch_disabled");
+
+            // Re-enable `model_switch`, set `fence = Unknown` -> MUST refuse `reconciliation_required`!
+            ms_host.commit(|_, s| {
+                s.features.get_or_insert_with(sanctuary_wire::Features::default).model_switch = true;
+                s.fence = Some(WireFence::Unknown);
+                Ok(())
+            })?;
+            let err_fence = ms_host
+                .start_acp_set_model("model-x".to_owned())
+                .err()
+                .ok_or("Unknown fence must refuse set_model")?;
+            assert_eq!(err_fence.code(), "reconciliation_required");
+
+            // Open fence -> test generation-readiness publication gate (`acp_publishing_gen`),
+            // controlled async overlapping `set_model` vs `flush_acp` exclusion, fatal
+            // `acp_stdin_write_failed` invalidation, and stale-generation completion rejection!
+            ms_host.commit(|_, s| {
+                s.fence = Some(WireFence::Open);
+                Ok(())
+            })?;
+            // While `acp_publishing_gen == Some(1)`, BOTH `flush_acp` and `start_acp_set_model` are gated!
+            ms_host.lock().acp_publishing_gen = Some(1);
+            assert_eq!(
+                ms_host.start_acp_set_model("model-blocked".to_owned()).err().map(|e| e.code().to_owned()),
+                Some("acp_unavailable".to_owned()),
+                "set_model must be gated while staged handshake events are publishing"
+            );
+            let _ = ms_host.enqueue_acp_human_prompt("queued-while-publishing")?;
+            assert!(
+                !ms_host.flush_acp(ms_mock.clone()).await?,
+                "flush_acp must not claim prompts while acp_publishing_gen == Some(1)"
+            );
+            ms_host.lock().acp_publishing_gen = None;
+
+            // Hold `set_model` in-flight via async gate -> verify concurrent `flush_acp`
+            // is blocked while in-flight, and guard releases strictly BEFORE rx resolves!
+            let gate_ok = Arc::new(Notify::new());
+            ms_mock.set_model_gate(Some(Arc::clone(&gate_ok)));
+            let rx_ok = ms_host.start_acp_set_model("model-next".to_owned())?;
+            assert!(
+                !ms_host.flush_acp(ms_mock.clone()).await?,
+                "flush_acp must wait while set_model is in-flight"
+            );
+            assert_eq!(
+                ms_host.start_acp_set_model("model-overlap".to_owned()).err().map(|e| e.code().to_owned()),
+                Some("request_in_progress".to_owned())
+            );
+            gate_ok.notify_one();
+            let switched = rx_ok.await??;
+            assert!(
+                !ms_host.lock().acp_model_switch_inflight,
+                "exclusion guard MUST be released strictly before receiver observes completion"
+            );
+            assert_eq!(switched, "model-next");
+            assert_eq!(ms_mock.current_model(), "model-next");
+            assert_eq!(ms_host.acp_transcript().current_model(), "model-next");
+            ms_mock.set_model_gate(None);
+            assert!(ms_host.flush_acp(ms_mock.clone()).await?, "queued prompt dispatches after model switch");
+
+            // Fatal writer failure (`acp_stdin_write_failed`) MUST invalidate originating gen model!
+            ms_mock.set_model_error(Some("acp_stdin_write_failed"));
+            let rx_fail = ms_host.start_acp_set_model("model-fail".to_owned())?;
+            let err_wf = rx_fail.await?.err().ok_or("expected fatal write error")?;
+            assert_eq!(err_wf.code(), "acp_stdin_write_failed");
+            assert!(
+                ms_host.acp_transcript().current_model().is_empty(),
+                "acp_stdin_write_failed must invalidate originating gen cached model"
+            );
+            ms_mock.set_model_error(None);
+
+            // Generation replacement while gen-1 `set_model` is in-flight:
+            // gen-2 publishes `"gen2-model"`, then gen-1 completes with `Ok` ->
+            // host MUST reject stale gen-1 `Ok` as `acp_unavailable` and preserve `"gen2-model"`!
+            let gate_stale = Arc::new(Notify::new());
+            ms_mock.set_model_gate(Some(Arc::clone(&gate_stale)));
+            let rx_stale = ms_host.start_acp_set_model("gen1-stale".to_owned())?;
+            let gen2_staged = acp::StagedCandidateSink::new();
+            gen2_staged.emit_for_session(
+                Some("ms-sid-2"),
+                crate::structured::StructuredEvent::ModelChanged {
+                    current_model: "gen2-model".to_owned(),
+                    available_models: Vec::new(),
+                },
+            );
+            let gen2_mock = MockStructuredBackend::new(
+                2,
+                "ms-sid-2",
+                3,
+                Duration::ZERO,
+                Some(ms_host.acp_transcript()),
+            );
+            ms_host.lock().interactive = Some(Interactive::Acp(gen2_mock));
+            gen2_staged.publish(ms_host.acp_transcript(), 2);
+            gate_stale.notify_one();
+            let stale_err = rx_stale.await?.err().ok_or("stale gen-1 Ok must be rejected")?;
+            assert_eq!(stale_err.code(), "acp_unavailable");
+            assert_eq!(
+                ms_host.acp_transcript().current_model(),
+                "gen2-model",
+                "stale gen-1 completion must never clobber gen-2 published model"
+            );
+            ms_host.close().await;
         }
         Ok(())
     }

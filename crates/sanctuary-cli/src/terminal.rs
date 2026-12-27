@@ -735,6 +735,7 @@ pub(crate) struct RawTerminal {
     raw: Option<RawMode>,
     passthrough: bool,
     alt_screen: bool,
+    acp_emit_styling: bool,
 }
 impl RawTerminal {
     fn enter(passthrough: bool) -> Result<Self> {
@@ -749,13 +750,16 @@ impl RawTerminal {
             raw,
             passthrough,
             alt_screen: false,
+            acp_emit_styling: false,
         })
     }
 
-    /// Enters raw mode + alternate screen + bracketed paste for the host-owned
-    /// ACP split-input TUI (`HS-ACP-009`). Guarantees full restoration of
+    /// Enters raw mode + alternate screen + absolute origin (`DECOM` off) +
+    /// auto-wrap (`DECAWM` on) + bracketed paste for the host-owned ACP
+    /// split-input TUI (`HS-ACP-009`, `DIR-259`). Guarantees profile-aware
+    /// cleanup + DECSTBM reset + exact contiguous restoration suffix
     /// `\x1b[?2026l\x1b[?2004l\x1b[?25h\x1b[?1049l` + original `Termios` on Drop.
-    pub(crate) fn enter_for_acp() -> Result<Self> {
+    pub(crate) fn enter_for_acp(emit_styling: bool) -> Result<Self> {
         let raw = if std::io::stdin().is_terminal() {
             Some(RawMode::enter(
                 std::io::stdin().as_fd().try_clone_to_owned()?,
@@ -767,20 +771,29 @@ impl RawTerminal {
             raw,
             passthrough: false,
             alt_screen: true,
+            acp_emit_styling: emit_styling,
         };
         if std::io::stdout().is_terminal() {
-            let _ = output(b"\x1b[?1049h\x1b[?2004h\x1b[?25h");
+            let _ = output(b"\x1b[?1049h\x1b[?6l\x1b[?7h\x1b[?2004h\x1b[?25h");
         }
         Ok(guard)
     }
 }
 const RAW_TERMINAL_RESTORE: &[u8] = b"\x1b[?2004l\x1b[?2026l\x1b[r\x1b[?25h";
-const ACP_TERMINAL_RESTORE: &[u8] = b"\x1b[?2026l\x1b[?2004l\x1b[?25h\x1b[?1049l";
+const ACP_TERMINAL_RESTORE_STYLED: &[u8] =
+    b"\x1b]8;;\x1b\\\x1b[0m\x1b[r\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?25h\x1b[?1049l";
+const ACP_TERMINAL_RESTORE_PLAIN: &[u8] =
+    b"\x1b[r\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?25h\x1b[?1049l";
 
 impl Drop for RawTerminal {
     fn drop(&mut self) {
         if self.alt_screen && std::io::stdout().is_terminal() {
-            let _ = output(ACP_TERMINAL_RESTORE);
+            let seq = if self.acp_emit_styling {
+                ACP_TERMINAL_RESTORE_STYLED
+            } else {
+                ACP_TERMINAL_RESTORE_PLAIN
+            };
+            let _ = output(seq);
         } else if self.raw.is_some() && std::io::stdout().is_terminal() {
             let _ = output(RAW_TERMINAL_RESTORE);
             if self.passthrough {

@@ -45,7 +45,34 @@ for raw in sys.stdin:
         sys.stdout.write(json.dumps(send_obj) + "\n")
         sys.stdout.flush()
     elif method in ("session/new", "session/load"):
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": sid}}) + "\n")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "availableCommands": [{"name": "compact", "description": "Compact context"}],
+                },
+            },
+        }) + "\n")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": sid,
+                "models": {
+                    "currentModelId": "e2e-model-a",
+                    "availableModels": [
+                        {"modelId": "e2e-model-a", "name": "Model A"},
+                        {"modelId": "e2e-model-b", "name": "Model B"},
+                    ],
+                },
+            },
+        }) + "\n")
+        sys.stdout.flush()
+    elif method == "session/set_model":
+        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {}}) + "\n")
         sys.stdout.flush()
     elif method == "session/prompt":
         prompt_items = params.get("prompt") or []
@@ -56,8 +83,20 @@ for raw in sys.stdin:
             "params": {
                 "sessionId": sid,
                 "update": {
+                    "sessionUpdate": "agent_thought_chunk",
+                    "content": {"type": "text", "text": "e2e-thought-body"},
+                },
+            },
+        }) + "\n")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": sid,
+                "update": {
                     "sessionUpdate": "tool_call",
                     "toolCallId": f"tc-{req_id}",
+                    "kind": "execute",
                     "title": "CheckStatus",
                     "status": "completed",
                 },
@@ -66,6 +105,8 @@ for raw in sys.stdin:
         reply = f"REPLY:{text}"
         if text == "HOSTILE_ESC":
             reply = "SAFE_PREFIX \x1b]52;c;ZXZpbA==\x07 \x1b[200~FAKEPASTE\x1b[201~ \u202eSAFE_SUFFIX"
+        elif text == "LONG_BASH_600":
+            reply = "```bash\n" + ("echo LONG_BASH_SEGMENT_" + "x" * 580 + "_END") + "\n```"
         sys.stdout.write(json.dumps({
             "jsonrpc": "2.0",
             "method": "session/update",
@@ -77,7 +118,11 @@ for raw in sys.stdin:
                 },
             },
         }) + "\n")
-        sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}}) + "\n")
+        sys.stdout.write(json.dumps({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"stopReason": "end_turn", "usage": {"inputTokens": 42, "outputTokens": 11}},
+        }) + "\n")
         sys.stdout.flush()
 "#;
 
@@ -291,11 +336,11 @@ fn acp_v08_pty_split_draft_non_interference_sanitize_and_reattach() -> R {
 
     // 1. Attach over a genuine PTY.
     let mut att1 = PtyAttach::spawn(home, "acp-seat")?;
-    att1.out.wait_for("[acp] acp-seat")?;
+    att1.out.wait_for("acp-seat ·")?;
 
     // 2. Human types HALF a draft (no Enter yet!).
     att1.write_all(b"my half typed ")?;
-    att1.out.wait_for("you> my half typed ")?;
+    att1.out.wait_for("my half typed ")?;
 
     // 3. While human is mid-sentence, external `enqueue` arrives and completes!
     let enq = run_json(
@@ -310,14 +355,30 @@ fn acp_v08_pty_split_draft_non_interference_sanitize_and_reattach() -> R {
     )?;
     assert_eq!(enq["code"], "ok");
     att1.out.wait_for("REPLY:external-burst-msg")?;
-    att1.out.wait_for("[tool] CheckStatus (completed)")?;
+    att1.out.wait_for("CheckStatus")?;
 
     // Verify `wait_subscribers == 0` throughout and ZERO `prompt:user_typing` starvation!
     let st_mid = run_json(home, &["status", "--execution", "acp-seat"])?;
     assert_eq!(st_mid["state"]["wait_subscribers"].as_i64().unwrap_or(0), 0);
     assert!(st_mid["state"]["starvation"].is_null());
 
-    // 4. Also enqueue a hostile ESC/OSC/paste/bidi response and confirm sanitization in TUI output!
+    // 4. Enqueue a 600-char single-line bash script and verify it streams
+    //    UNBROKEN with zero synthetic newlines inside DECSTBM (`DIR-259`)!
+    let expected_long = format!("echo LONG_BASH_SEGMENT_{}_END", "x".repeat(580));
+    let enq_long = run_json(
+        home,
+        &[
+            "enqueue",
+            "--execution",
+            "acp-seat",
+            "--prompt",
+            "LONG_BASH_600",
+        ],
+    )?;
+    assert_eq!(enq_long["code"], "ok");
+    att1.out.wait_for(&expected_long)?;
+
+    // 4b. Also enqueue a hostile ESC/OSC/paste/bidi response and confirm sanitization in TUI output!
     let enq_esc = run_json(
         home,
         &["enqueue", "--execution", "acp-seat", "--prompt", "HOSTILE_ESC"],
@@ -332,6 +393,15 @@ fn acp_v08_pty_split_draft_non_interference_sanitize_and_reattach() -> R {
     // 5. Human finishes typing the SECOND half of their draft and hits Enter!
     att1.write_all(b"draft sentence\r")?;
     att1.out.wait_for("REPLY:my half typed draft sentence")?;
+
+    // 5b. Ctrl+O expands thought details, `/usage` renders metering panel,
+    //     and `/model e2e-model-b` switches runtime model cleanly (`DIR-259`)!
+    att1.write_all(&[0x0f])?;
+    att1.out.wait_for("e2e-thought-body")?;
+    att1.write_all(b"/usage\r")?;
+    att1.out.wait_for("model=e2e-model-a")?;
+    att1.write_all(b"/model e2e-model-b\r")?;
+    att1.out.wait_for("model switched to e2e-model-b")?;
 
     // 6. Detach with `ctrl-] d` and verify EXACT pinned restoration sequence
     //    `\x1b[?2026l\x1b[?2004l\x1b[?25h\x1b[?1049l` AND saved Termios restoration!

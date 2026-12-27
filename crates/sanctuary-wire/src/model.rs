@@ -1084,12 +1084,14 @@ pub struct DriverUsage {
 pub const MAX_ACP_SESSION_ID_BYTES: usize = 256;
 /// Maximum byte length of an ACP attach prompt correlation `req_id` (`HS-ACP-008`).
 pub const MAX_ACP_REQ_ID_BYTES: usize = 64;
+/// Maximum byte length of a runtime model identifier (`DIR-259`).
+pub const MAX_ACP_MODEL_ID_BYTES: usize = 128;
 /// Maximum serialized UTF-8 JSON size of one `AcpAttachEvent` before Base64
 /// framing (`<= 43,723 B` inside `MAX_FRAME_BYTES = 65_536`, `HS-ACP-008`).
 pub const MAX_ACP_ATTACH_EVENT_BYTES: usize = 32_768;
 /// Maximum UTF-8 byte length per chunk when splitting long ACP text events.
 pub const MAX_ACP_TEXT_CHUNK_BYTES: usize = 16_384;
-/// Maximum serialized UTF-8 JSON size of a `PromptAck` event (`HS-ACP-008`).
+/// Maximum serialized UTF-8 JSON size of a `PromptAck` / `SetModelAck` event (`HS-ACP-008`).
 pub const MAX_ACP_PROMPT_ACK_JSON_BYTES: usize = 1024;
 
 /// Validates an ACP `sessionId` (`1..=256` bytes, zero ASCII control bytes `< 0x20` or `0x7f`).
@@ -1099,6 +1101,19 @@ pub fn validate_acp_session_id(id: &str) -> Result<(), &'static str> {
         || id.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
         return Err("acp_protocol_error");
+    }
+    Ok(())
+}
+
+/// Validates a runtime model identifier (`1..=128` bytes, no ASCII control bytes `< 0x20` or `0x7f`).
+pub fn validate_acp_model_id(id: &str) -> Result<(), &'static str> {
+    let trimmed = id.trim();
+    if trimmed.is_empty()
+        || trimmed.len() != id.len()
+        || id.len() > MAX_ACP_MODEL_ID_BYTES
+        || id.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err("invalid_model_selection");
     }
     Ok(())
 }
@@ -1158,6 +1173,42 @@ pub struct AcpInflightTurn {
     pub started_at: String,
 }
 
+/// Runtime-agnostic slash command advertised by a structured backend (`DIR-259`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SlashCommand {
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub input_hint: String,
+}
+
+/// Runtime-agnostic model option advertised by a structured backend (`DIR-259`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ModelOption {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+}
+
+/// Runtime-agnostic turn / session token & quota metering snapshot (`DIR-259`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TurnUsage {
+    pub input_tokens: u64,
+    pub cached_tokens: u64,
+    pub output_tokens: u64,
+    pub turns: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_remaining_pct: Option<u8>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub quota_reset_at: String,
+}
+
 /// Structured client->host prompt submission payload carried inside
 /// `AttachFrame { kind: "prompt", data: <UTF-8 JSON> }` (`HS-ACP-008`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1167,8 +1218,17 @@ pub struct AcpPromptSubmit {
     pub text: String,
 }
 
+/// Structured client->host runtime model switch payload carried inside
+/// `AttachFrame { kind: "set_model", data: <UTF-8 JSON> }` (`DIR-259`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpSetModelSubmit {
+    pub req_id: String,
+    pub model_id: String,
+}
+
 /// Structured host->client event payload carried inside
-/// `AttachFrame { kind: "acp_event", data: <UTF-8 JSON> }` (`HS-ACP-008`).
+/// `AttachFrame { kind: "acp_event", data: <UTF-8 JSON> }` (`HS-ACP-008`, `DIR-259`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum AcpAttachEvent {
@@ -1187,6 +1247,8 @@ pub enum AcpAttachEvent {
         acp_session_id: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
     },
     TurnStart {
         seq: u64,
@@ -1195,6 +1257,11 @@ pub enum AcpAttachEvent {
         text: String,
         #[serde(default, skip_serializing_if = "is_zero")]
         continuation: bool,
+    },
+    ThoughtChunk {
+        seq: u64,
+        turn_id: String,
+        text: String,
     },
     AssistantChunk {
         seq: u64,
@@ -1207,6 +1274,10 @@ pub enum AcpAttachEvent {
         tool_call_id: String,
         title: String,
         status: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        kind: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
     },
     TurnEnd {
         seq: u64,
@@ -1228,6 +1299,37 @@ pub enum AcpAttachEvent {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
     },
+    AvailableCommands {
+        seq: u64,
+        #[serde(default)]
+        commands: Vec<SlashCommand>,
+    },
+    ModelInfo {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        current_model: String,
+        #[serde(default)]
+        available_models: Vec<ModelOption>,
+    },
+    UsageUpdate {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model: String,
+        #[serde(default)]
+        turn: TurnUsage,
+        #[serde(default)]
+        session: TurnUsage,
+    },
+    SetModelAck {
+        seq: u64,
+        req_id: String,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        model_id: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
 }
 
 impl AcpAttachEvent {
@@ -1236,11 +1338,16 @@ impl AcpAttachEvent {
             Self::ReplayEnd { seq, .. }
             | Self::Status { seq, .. }
             | Self::TurnStart { seq, .. }
+            | Self::ThoughtChunk { seq, .. }
             | Self::AssistantChunk { seq, .. }
             | Self::ToolCall { seq, .. }
             | Self::TurnEnd { seq, .. }
             | Self::SystemNotice { seq, .. }
-            | Self::PromptAck { seq, .. } => *seq,
+            | Self::PromptAck { seq, .. }
+            | Self::AvailableCommands { seq, .. }
+            | Self::ModelInfo { seq, .. }
+            | Self::UsageUpdate { seq, .. }
+            | Self::SetModelAck { seq, .. } => *seq,
         }
     }
 
@@ -1249,11 +1356,16 @@ impl AcpAttachEvent {
             Self::ReplayEnd { seq, .. }
             | Self::Status { seq, .. }
             | Self::TurnStart { seq, .. }
+            | Self::ThoughtChunk { seq, .. }
             | Self::AssistantChunk { seq, .. }
             | Self::ToolCall { seq, .. }
             | Self::TurnEnd { seq, .. }
             | Self::SystemNotice { seq, .. }
-            | Self::PromptAck { seq, .. } => *seq = next,
+            | Self::PromptAck { seq, .. }
+            | Self::AvailableCommands { seq, .. }
+            | Self::ModelInfo { seq, .. }
+            | Self::UsageUpdate { seq, .. }
+            | Self::SetModelAck { seq, .. } => *seq = next,
         }
     }
 
@@ -1275,6 +1387,39 @@ impl AcpAttachEvent {
                 seq,
                 req_id: req_id.clone(),
                 accepted,
+                code: code.clone(),
+                detail: truncate_utf8_bytes(detail, max_detail).to_owned(),
+            };
+            if serde_json::to_vec(&candidate)
+                .is_ok_and(|raw| raw.len() <= MAX_ACP_PROMPT_ACK_JSON_BYTES)
+                || max_detail == 0
+            {
+                return candidate;
+            }
+            max_detail /= 2;
+        }
+    }
+
+    /// Builds a `SetModelAck` guaranteed to serialize within
+    /// `MAX_ACP_PROMPT_ACK_JSON_BYTES` (`1024 B`) even under worst-case escaping.
+    pub fn set_model_ack(
+        seq: u64,
+        req_id: impl Into<String>,
+        accepted: bool,
+        model_id: impl Into<String>,
+        code: impl Into<String>,
+        detail: &str,
+    ) -> Self {
+        let req_id = truncate_utf8_bytes(&req_id.into(), MAX_ACP_REQ_ID_BYTES).to_owned();
+        let model_id = truncate_utf8_bytes(&model_id.into(), MAX_ACP_MODEL_ID_BYTES).to_owned();
+        let code = truncate_utf8_bytes(&code.into(), 64).to_owned();
+        let mut max_detail = detail.len().min(512);
+        loop {
+            let candidate = Self::SetModelAck {
+                seq,
+                req_id: req_id.clone(),
+                accepted,
+                model_id: model_id.clone(),
                 code: code.clone(),
                 detail: truncate_utf8_bytes(detail, max_detail).to_owned(),
             };
@@ -1318,6 +1463,26 @@ pub fn encode_acp_prompt_frame(submit: &AcpPromptSubmit) -> Result<AttachFrame, 
     let payload = serde_json::to_vec(submit).map_err(|_| "invalid_frame")?;
     let frame = AttachFrame {
         kind: "prompt".to_owned(),
+        data: GoBytes::from(payload),
+        rows: 0,
+        cols: 0,
+    };
+    let wire = to_go_json(&frame).map_err(|_| "invalid_frame")?;
+    if wire.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(frame)
+}
+
+/// Encodes and preflights a client `AcpSetModelSubmit` into an
+/// `AttachFrame { kind: "set_model" }`, enforcing `validate_acp_req_id`,
+/// `validate_acp_model_id`, and `MAX_FRAME_BYTES` (`DIR-259`).
+pub fn encode_acp_set_model_frame(submit: &AcpSetModelSubmit) -> Result<AttachFrame, &'static str> {
+    validate_acp_req_id(&submit.req_id)?;
+    validate_acp_model_id(&submit.model_id)?;
+    let payload = serde_json::to_vec(submit).map_err(|_| "invalid_frame")?;
+    let frame = AttachFrame {
+        kind: "set_model".to_owned(),
         data: GoBytes::from(payload),
         rows: 0,
         cols: 0,

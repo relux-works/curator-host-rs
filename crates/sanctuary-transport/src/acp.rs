@@ -14,7 +14,7 @@ use crate::{
     structured::{
         CandidateRegisterFn, CleanupStatus, StructuredBackend, StructuredCandidateCustody,
         StructuredEvent, StructuredEventSink, StructuredSpawnSpec, StructuredTurnGate, SubmitTurn,
-        TurnOutcome,
+        TurnOutcome, TurnUsagePatch,
     },
     util::coded,
 };
@@ -24,8 +24,9 @@ use nix::{
     unistd::Pid,
 };
 use sanctuary_wire::{
-    AcpAttachEvent, MAX_ACP_TEXT_CHUNK_BYTES, WireInputState, encode_acp_attach_frame,
-    sanitize_terminal_text, truncate_utf8_bytes, validate_acp_session_id,
+    AcpAttachEvent, MAX_ACP_MODEL_ID_BYTES, MAX_ACP_TEXT_CHUNK_BYTES, ModelOption, SlashCommand,
+    TurnUsage, WireInputState, encode_acp_attach_frame, sanitize_terminal_text,
+    truncate_utf8_bytes, validate_acp_model_id, validate_acp_session_id,
 };
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
@@ -58,6 +59,11 @@ pub(crate) const ACP_STDERR_LINE_MAX: usize = 4096;
 pub const ACP_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
 /// Grace window after sending `session/cancel` while unfrozen (`HS-ACP-007`).
 pub(crate) const ACP_TURN_CANCEL_GRACE: Duration = Duration::from_secs(5);
+/// Freeze-aware timeout for `session/set_model` / `session/set_config_option` (`DIR-259`).
+pub(crate) const ACP_SET_MODEL_TIMEOUT: Duration = Duration::from_secs(5);
+const ACP_MAX_AVAILABLE_COMMANDS: usize = 64;
+const ACP_MAX_AVAILABLE_MODELS: usize = 32;
+const ACP_MAX_STAGED_EVENTS: usize = 128;
 /// Per-write timeout on the independent `stdin_writer_task` (`HS-ACP-003`).
 pub(crate) const ACP_STDIN_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Bounded capacity of the non-blocking outbound JSON-RPC stdin channel.
@@ -172,7 +178,48 @@ fn is_forbidden_dynamic_loader_var(key: &str) -> bool {
     upper.starts_with("LD_") || upper.starts_with("DYLD_")
 }
 
-/// Host-owned bounded transcript ring (`HS-ACP-008`).
+/// Atomic capability + metering snapshot captured alongside transcript replay
+/// under ONE `AcpTranscript::inner` lock acquisition (`DIR-259`).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct AcpCapabilitySnapshot {
+    pub available_commands: Vec<SlashCommand>,
+    pub current_model: String,
+    pub available_models: Vec<ModelOption>,
+    pub last_turn_usage: TurnUsage,
+    pub session_usage: TurnUsage,
+}
+
+impl AcpCapabilitySnapshot {
+    /// Emits bounded private snapshot events at the exact `replay_end_seq`
+    /// boundary so freshly attached / re-attached clients receive consistent
+    /// authoritative capabilities and metering (including empty capabilities
+    /// after a generation replacement, preventing stale ring resurrection, `DIR-259`).
+    pub(crate) fn into_private_events(self, seq: u64) -> Vec<AcpAttachEvent> {
+        let mut out = Vec::with_capacity(3);
+        out.push(bound_available_commands_event(seq, self.available_commands));
+        out.push(bound_model_info_event(
+            seq,
+            self.current_model.clone(),
+            self.available_models,
+        ));
+        if self.session_usage.turns > 0
+            || self.session_usage.input_tokens > 0
+            || self.session_usage.output_tokens > 0
+            || self.session_usage.quota_remaining_pct.is_some()
+            || !self.current_model.is_empty()
+        {
+            out.push(AcpAttachEvent::UsageUpdate {
+                seq,
+                model: truncate_utf8_bytes(&self.current_model, MAX_ACP_MODEL_ID_BYTES).to_owned(),
+                turn: bound_turn_usage(self.last_turn_usage),
+                session: bound_turn_usage(self.session_usage),
+            });
+        }
+        out
+    }
+}
+
+/// Host-owned bounded transcript ring (`HS-ACP-008`, `DIR-259`).
 ///
 /// Lock discipline: `inner` is a short synchronous leaf lock NEVER nested with
 /// `Host::inner` and NEVER held across `.await`. Both `push` (append +
@@ -183,10 +230,39 @@ pub(crate) struct AcpTranscript {
     tx: broadcast::Sender<AcpAttachEvent>,
 }
 
+/// Centralized classification of fatal `set_model` mutation failures that leave
+/// the originating generation's active model state uncertain (`DIR-259`).
+pub(crate) fn is_fatal_set_model_error(code: &str) -> bool {
+    matches!(
+        code,
+        "acp_rpc_timeout"
+            | "acp_stdin_saturated"
+            | "acp_stdin_write_failed"
+            | "acp_stdin_write_timeout"
+            | "acp_unavailable"
+            | "acp_line_too_large"
+            | "acp_protocol_error"
+            | "acp_shutdown"
+    )
+}
+
+fn validate_raw_model_id(raw: &str) -> Option<String> {
+    validate_acp_model_id(raw).ok().map(|()| raw.to_owned())
+}
+
 struct TranscriptInner {
     next_seq: u64,
+    published_gen: u64,
     events: VecDeque<(AcpAttachEvent, usize)>,
     bytes: usize,
+    available_commands: Vec<SlashCommand>,
+    current_model: String,
+    available_models: Vec<ModelOption>,
+    /// Latest streaming usage keyed by exact correlated `turn_id` (`t-{gen}-{rpc_id}`),
+    /// preserving per-counter presence so quota-only final updates keep streamed tokens.
+    current_turn_usage: Option<(String, TurnUsagePatch)>,
+    last_turn_usage: TurnUsage,
+    session_usage: TurnUsage,
 }
 
 impl AcpTranscript {
@@ -195,20 +271,31 @@ impl AcpTranscript {
         Self {
             inner: Mutex::new(TranscriptInner {
                 next_seq: 0,
+                published_gen: 0,
                 events: VecDeque::new(),
                 bytes: 0,
+                available_commands: Vec::new(),
+                current_model: String::new(),
+                available_models: Vec::new(),
+                current_turn_usage: None,
+                last_turn_usage: TurnUsage::default(),
+                session_usage: TurnUsage::default(),
             }),
             tx,
         }
     }
 
-    /// Assigns the next monotonic sequence number, appends to the bounded ring,
-    /// and synchronously broadcasts to all attached subscribers under ONE lock.
-    pub(crate) fn push(&self, mut event: AcpAttachEvent) -> u64 {
-        let mut inner = lock(&self.inner);
-        inner.next_seq = inner.next_seq.saturating_add(1);
-        let seq = inner.next_seq;
-        event.set_seq(seq);
+    fn push_locked(
+        inner: &mut TranscriptInner,
+        tx: &broadcast::Sender<AcpAttachEvent>,
+        mut event: AcpAttachEvent,
+    ) -> u64 {
+        let next_seq = inner.next_seq.saturating_add(1);
+        event.set_seq(next_seq);
+        if encode_acp_attach_frame(&event).is_err() {
+            return inner.next_seq;
+        }
+        inner.next_seq = next_seq;
         let sz = serde_json::to_vec(&event).map_or(256, |v| v.len());
         while inner.events.len() >= ACP_MAX_TRANSCRIPT_EVENTS
             || (inner.bytes.saturating_add(sz) > ACP_MAX_TRANSCRIPT_BYTES
@@ -220,8 +307,15 @@ impl AcpTranscript {
         }
         inner.bytes = inner.bytes.saturating_add(sz);
         inner.events.push_back((event.clone(), sz));
-        let _ = self.tx.send(event);
-        seq
+        let _ = tx.send(event);
+        next_seq
+    }
+
+    /// Assigns the next monotonic sequence number, validates wire encodability,
+    /// appends to the bounded ring, and synchronously broadcasts under ONE lock.
+    pub(crate) fn push(&self, event: AcpAttachEvent) -> u64 {
+        let mut inner = lock(&self.inner);
+        Self::push_locked(&mut inner, &self.tx, event)
     }
 
     pub(crate) fn next_private_seq(&self) -> u64 {
@@ -230,15 +324,39 @@ impl AcpTranscript {
         inner.next_seq
     }
 
-    /// Atomically snapshots retained history and subscribes to live updates
-    /// strictly after `last_seq`.
+    pub(crate) fn current_model(&self) -> String {
+        lock(&self.inner).current_model.clone()
+    }
+
+    /// Atomically snapshots retained history, capability/metering state, and
+    /// subscribes to live updates strictly after `last_seq` under ONE lock.
+    pub(crate) fn snapshot_and_subscribe_with_caps(
+        &self,
+    ) -> (
+        Vec<AcpAttachEvent>,
+        AcpCapabilitySnapshot,
+        u64,
+        broadcast::Receiver<AcpAttachEvent>,
+    ) {
+        let inner = lock(&self.inner);
+        let events = inner.events.iter().map(|(ev, _)| ev.clone()).collect();
+        let caps = AcpCapabilitySnapshot {
+            available_commands: inner.available_commands.clone(),
+            current_model: inner.current_model.clone(),
+            available_models: inner.available_models.clone(),
+            last_turn_usage: inner.last_turn_usage.clone(),
+            session_usage: inner.session_usage.clone(),
+        };
+        let last_seq = inner.next_seq;
+        let rx = self.tx.subscribe();
+        (events, caps, last_seq, rx)
+    }
+
+    #[cfg(test)]
     pub(crate) fn snapshot_and_subscribe(
         &self,
     ) -> (Vec<AcpAttachEvent>, u64, broadcast::Receiver<AcpAttachEvent>) {
-        let inner = lock(&self.inner);
-        let events = inner.events.iter().map(|(ev, _)| ev.clone()).collect();
-        let last_seq = inner.next_seq;
-        let rx = self.tx.subscribe();
+        let (events, _caps, last_seq, rx) = self.snapshot_and_subscribe_with_caps();
         (events, last_seq, rx)
     }
 
@@ -258,6 +376,20 @@ impl AcpTranscript {
         }
     }
 
+    pub(crate) fn push_thought_chunk(&self, turn_id: &str, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let turn_id = truncate_utf8_bytes(turn_id, 128).to_owned();
+        for ev in split_for_acp_event_budget(text, |chunk, _| AcpAttachEvent::ThoughtChunk {
+            seq: u64::MAX,
+            turn_id: turn_id.clone(),
+            text: chunk.to_owned(),
+        }) {
+            self.push(ev);
+        }
+    }
+
     pub(crate) fn push_assistant_chunk(&self, turn_id: &str, text: &str) {
         if text.is_empty() {
             return;
@@ -272,14 +404,286 @@ impl AcpTranscript {
         }
     }
 
-    pub(crate) fn push_tool_call(&self, turn_id: &str, tool_call_id: &str, title: &str, status: &str) {
-        self.push(AcpAttachEvent::ToolCall {
-            seq: 0,
-            turn_id: truncate_utf8_bytes(turn_id, 128).to_owned(),
-            tool_call_id: truncate_utf8_bytes(tool_call_id, 128).to_owned(),
-            title: truncate_utf8_bytes(title, 512).to_owned(),
-            status: truncate_utf8_bytes(status, 64).to_owned(),
-        });
+    pub(crate) fn push_tool_call(
+        &self,
+        turn_id: &str,
+        tool_call_id: &str,
+        kind: &str,
+        title: &str,
+        status: &str,
+        detail: &str,
+    ) {
+        let ev = bound_tool_call_event(turn_id, tool_call_id, kind, title, status, detail);
+        self.push(ev);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_available_commands(&self, commands: Vec<SlashCommand>) {
+        self.push_available_commands_for_gen(None, commands);
+    }
+
+    fn push_available_commands_for_gen(
+        &self,
+        origin_gen: Option<u64>,
+        commands: Vec<SlashCommand>,
+    ) {
+        let bounded = bound_available_commands_event(u64::MAX, commands);
+        let stored_cmds = match &bounded {
+            AcpAttachEvent::AvailableCommands { commands, .. } => commands.clone(),
+            _ => Vec::new(),
+        };
+        let mut inner = lock(&self.inner);
+        if let Some(g) = origin_gen
+            && inner.published_gen != 0
+            && inner.published_gen != g
+        {
+            return;
+        }
+        inner.available_commands = stored_cmds;
+        Self::push_locked(&mut inner, &self.tx, bounded);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn push_model_info(
+        &self,
+        current_model: String,
+        available_models: Vec<ModelOption>,
+        replace_models: bool,
+    ) {
+        self.push_model_info_for_gen(None, current_model, available_models, replace_models);
+    }
+
+    fn push_model_info_for_gen(
+        &self,
+        origin_gen: Option<u64>,
+        current_model: String,
+        available_models: Vec<ModelOption>,
+        replace_models: bool,
+    ) {
+        let mut inner = lock(&self.inner);
+        if let Some(g) = origin_gen
+            && inner.published_gen != 0
+            && inner.published_gen != g
+        {
+            return;
+        }
+        let cur = if current_model.is_empty() && !replace_models {
+            inner.current_model.clone()
+        } else if current_model.is_empty() {
+            String::new()
+        } else {
+            validate_raw_model_id(&current_model).unwrap_or_default()
+        };
+        let models = if replace_models || !available_models.is_empty() {
+            available_models
+        } else {
+            inner.available_models.clone()
+        };
+        let bounded = bound_model_info_event(u64::MAX, cur, models);
+        if let AcpAttachEvent::ModelInfo {
+            current_model: cm,
+            available_models: am,
+            ..
+        } = &bounded
+        {
+            inner.current_model.clone_from(cm);
+            inner.available_models.clone_from(am);
+        }
+        Self::push_locked(&mut inner, &self.tx, bounded);
+    }
+
+    /// Replaces stale prior-generation capabilities on confirmed generation
+    /// promotion and records `published_gen = generation` atomically under ONE
+    /// `AcpTranscript::inner` lock before draining the new generation's staged
+    /// events, retaining reset events in the ring so re-attaching clients never
+    /// resurrect prior generation commands/models (`DIR-259`).
+    pub(crate) fn reset_capabilities_for_promoted_generation(&self, generation: u64) {
+        let mut inner = lock(&self.inner);
+        inner.published_gen = generation;
+        let had_cmds = !inner.available_commands.is_empty();
+        let had_models = !inner.current_model.is_empty() || !inner.available_models.is_empty();
+        inner.available_commands.clear();
+        inner.current_model.clear();
+        inner.available_models.clear();
+        inner.current_turn_usage = None;
+        if had_cmds {
+            Self::push_locked(
+                &mut inner,
+                &self.tx,
+                AcpAttachEvent::AvailableCommands {
+                    seq: 0,
+                    commands: Vec::new(),
+                },
+            );
+        }
+        if had_models {
+            Self::push_locked(
+                &mut inner,
+                &self.tx,
+                AcpAttachEvent::ModelInfo {
+                    seq: 0,
+                    current_model: String::new(),
+                    available_models: Vec::new(),
+                },
+            );
+        }
+    }
+
+    /// Atomically clears `current_model` ONLY if `published_gen == origin_gen`
+    /// under the single `AcpTranscript::inner` lock, preventing an old
+    /// generation's fatal model-switch completion from ever clearing a freshly
+    /// promoted replacement generation's model (`DIR-259`).
+    pub(crate) fn invalidate_current_model_for_gen(&self, origin_gen: u64) -> bool {
+        let mut inner = lock(&self.inner);
+        if inner.published_gen != 0 && inner.published_gen != origin_gen {
+            return false;
+        }
+        let models = inner.available_models.clone();
+        let bounded = bound_model_info_event(u64::MAX, String::new(), models);
+        inner.current_model.clear();
+        Self::push_locked(&mut inner, &self.tx, bounded);
+        true
+    }
+
+    /// Atomically clears `current_model` for `origin_gen` when a model mutation
+    /// returns an invalid or contradictory authoritative identifier (`DIR-259`).
+    fn invalidate_model_info_for_gen(
+        &self,
+        origin_gen: Option<u64>,
+        available_models: Vec<ModelOption>,
+    ) {
+        let mut inner = lock(&self.inner);
+        if let Some(g) = origin_gen
+            && inner.published_gen != 0
+            && inner.published_gen != g
+        {
+            return;
+        }
+        let models = if !available_models.is_empty() {
+            available_models
+        } else {
+            inner.available_models.clone()
+        };
+        let bounded = bound_model_info_event(u64::MAX, String::new(), models);
+        if let AcpAttachEvent::ModelInfo {
+            available_models: am,
+            ..
+        } = &bounded
+        {
+            inner.current_model.clear();
+            inner.available_models.clone_from(am);
+        }
+        Self::push_locked(&mut inner, &self.tx, bounded);
+    }
+
+    /// Records latest streaming usage reported during an active correlated turn
+    /// keyed by exact `turn_id` (`t-{gen}-{rpc_id}`) without mutating cumulative
+    /// `session_usage` yet, merging per-field presence across updates (`DIR-259`).
+    #[cfg(test)]
+    pub(crate) fn record_turn_usage_stream(&self, turn_id: &str, usage: TurnUsagePatch) {
+        self.record_turn_usage_stream_for_gen(None, turn_id, usage);
+    }
+
+    fn record_turn_usage_stream_for_gen(
+        &self,
+        origin_gen: Option<u64>,
+        turn_id: &str,
+        usage: TurnUsagePatch,
+    ) {
+        if turn_id.is_empty() || turn_id == "bg" {
+            return;
+        }
+        let mut inner = lock(&self.inner);
+        if let Some(g) = origin_gen
+            && inner.published_gen != 0
+            && inner.published_gen != g
+        {
+            return;
+        }
+        match inner.current_turn_usage.as_mut() {
+            Some((tid, existing)) if tid == turn_id => {
+                existing.merge_from(usage);
+            }
+            _ => {
+                inner.current_turn_usage = Some((turn_id.to_owned(), usage.bounded()));
+            }
+        }
+    }
+
+    /// Clears in-flight turn usage on cancelled, indeterminate, or retired turns.
+    pub(crate) fn clear_current_turn_usage(&self) {
+        lock(&self.inner).current_turn_usage = None;
+    }
+
+    /// Reconciles correlated streaming usage for `turn_id` with authoritative
+    /// `Completed.usage` per-field presence and commits session totals ONCE
+    /// strictly after durable settlement (`DIR-259`).
+    pub(crate) fn commit_completed_turn_usage(
+        &self,
+        turn_id: &str,
+        final_usage: Option<TurnUsagePatch>,
+    ) {
+        let mut inner = lock(&self.inner);
+        let mut merged = inner
+            .current_turn_usage
+            .take()
+            .filter(|(tid, _)| tid == turn_id)
+            .map(|(_, u)| u)
+            .unwrap_or_default();
+        // Overlay ONLY explicitly supplied final counters (including explicit `0`
+        // on refusal turns), preserving streamed token counts when final metadata
+        // supplies only quota fields (`DIR-259`).
+        if let Some(final_patch) = final_usage {
+            merged.merge_from(final_patch);
+        }
+        let resolved = merged.into_turn_usage(1);
+
+        inner.session_usage.turns = inner.session_usage.turns.saturating_add(1);
+        inner.session_usage.input_tokens = inner
+            .session_usage
+            .input_tokens
+            .saturating_add(resolved.input_tokens);
+        inner.session_usage.cached_tokens = inner
+            .session_usage
+            .cached_tokens
+            .saturating_add(resolved.cached_tokens);
+        inner.session_usage.output_tokens = inner
+            .session_usage
+            .output_tokens
+            .saturating_add(resolved.output_tokens);
+        if resolved.quota_remaining_pct.is_some() {
+            inner.session_usage.quota_remaining_pct = resolved.quota_remaining_pct;
+        }
+        if !resolved.quota_reset_at.is_empty() {
+            inner
+                .session_usage
+                .quota_reset_at
+                .clone_from(&resolved.quota_reset_at);
+        }
+        inner.last_turn_usage = resolved.clone();
+
+        let next_seq = inner.next_seq.saturating_add(1);
+        let ev = AcpAttachEvent::UsageUpdate {
+            seq: next_seq,
+            model: truncate_utf8_bytes(&inner.current_model, MAX_ACP_MODEL_ID_BYTES).to_owned(),
+            turn: resolved,
+            session: inner.session_usage.clone(),
+        };
+        if encode_acp_attach_frame(&ev).is_ok() {
+            inner.next_seq = next_seq;
+            let sz = serde_json::to_vec(&ev).map_or(256, |v| v.len());
+            while inner.events.len() >= ACP_MAX_TRANSCRIPT_EVENTS
+                || (inner.bytes.saturating_add(sz) > ACP_MAX_TRANSCRIPT_BYTES
+                    && !inner.events.is_empty())
+            {
+                if let Some((_, old_sz)) = inner.events.pop_front() {
+                    inner.bytes = inner.bytes.saturating_sub(old_sz);
+                }
+            }
+            inner.bytes = inner.bytes.saturating_add(sz);
+            inner.events.push_back((ev.clone(), sz));
+            let _ = self.tx.send(ev);
+        }
     }
 
     pub(crate) fn push_turn_end(&self, turn_id: &str, stop_reason: &str, error: &str) {
@@ -309,29 +713,66 @@ impl AcpTranscript {
         acp_session_id: &str,
         detail: &str,
     ) {
-        self.push(AcpAttachEvent::Status {
-            seq: 0,
-            input_state,
-            queued,
-            acp_session_id: truncate_utf8_bytes(acp_session_id, 256).to_owned(),
-            detail: truncate_utf8_bytes(detail, 512).to_owned(),
-        });
+        // Capture `current_model` and append `Status` under ONE transcript lock
+        // so a concurrent `ModelInfo` publication can never interleave out of order (`DIR-259`).
+        let mut inner = lock(&self.inner);
+        let model = truncate_utf8_bytes(&inner.current_model, MAX_ACP_MODEL_ID_BYTES).to_owned();
+        Self::push_locked(
+            &mut inner,
+            &self.tx,
+            AcpAttachEvent::Status {
+                seq: 0,
+                input_state,
+                queued,
+                acp_session_id: truncate_utf8_bytes(acp_session_id, 256).to_owned(),
+                detail: truncate_utf8_bytes(detail, 512).to_owned(),
+                model,
+            },
+        );
     }
 
     /// Consumes normalized [`StructuredEvent`]s from ANY [`StructuredBackend`]
     /// driver (`acp`, `mock`, future `stream_json` / `codex_app_server`).
     pub(crate) fn ingest_structured_event(&self, event: StructuredEvent) {
+        self.ingest_structured_event_for_gen(None, event);
+    }
+
+    pub(crate) fn ingest_structured_event_for_gen(
+        &self,
+        origin_gen: Option<u64>,
+        event: StructuredEvent,
+    ) {
         match event {
+            StructuredEvent::ThoughtDelta { turn_id, text } => {
+                self.push_thought_chunk(&turn_id, &text);
+            }
             StructuredEvent::TextDelta { turn_id, text } => {
                 self.push_assistant_chunk(&turn_id, &text);
             }
             StructuredEvent::ToolStatus {
                 turn_id,
                 tool_call_id,
+                kind,
                 title,
                 status,
+                detail,
             } => {
-                self.push_tool_call(&turn_id, &tool_call_id, &title, &status);
+                self.push_tool_call(&turn_id, &tool_call_id, &kind, &title, &status, &detail);
+            }
+            StructuredEvent::AvailableCommands { commands } => {
+                self.push_available_commands_for_gen(origin_gen, commands);
+            }
+            StructuredEvent::ModelChanged {
+                current_model,
+                available_models,
+            } => {
+                self.push_model_info_for_gen(origin_gen, current_model, available_models, false);
+            }
+            StructuredEvent::ModelInvalidated { available_models } => {
+                self.invalidate_model_info_for_gen(origin_gen, available_models);
+            }
+            StructuredEvent::UsageUpdate { turn_id, usage } => {
+                self.record_turn_usage_stream_for_gen(origin_gen, &turn_id, usage);
             }
             StructuredEvent::SystemNotice { level, text } => {
                 self.push_system_notice(level, &text);
@@ -491,7 +932,12 @@ impl AcpTranscript {
                 }
                 AcpAttachEvent::ReplayEnd { .. }
                 | AcpAttachEvent::Status { .. }
-                | AcpAttachEvent::PromptAck { .. } => {}
+                | AcpAttachEvent::PromptAck { .. }
+                | AcpAttachEvent::ThoughtChunk { .. }
+                | AcpAttachEvent::AvailableCommands { .. }
+                | AcpAttachEvent::ModelInfo { .. }
+                | AcpAttachEvent::UsageUpdate { .. }
+                | AcpAttachEvent::SetModelAck { .. } => {}
             }
         }
         if let Some(tid) = active_turn_start_line.as_deref()
@@ -579,9 +1025,210 @@ fn format_source_badge(source: &str) -> String {
     }
 }
 
+fn bound_turn_usage(mut usage: TurnUsage) -> TurnUsage {
+    usage.quota_remaining_pct = usage.quota_remaining_pct.map(|p| p.min(100));
+    usage.quota_reset_at = truncate_utf8_bytes(&usage.quota_reset_at, 64).to_owned();
+    usage
+}
+
+fn bound_tool_call_event(
+    turn_id: &str,
+    tool_call_id: &str,
+    kind: &str,
+    title: &str,
+    status: &str,
+    detail: &str,
+) -> AcpAttachEvent {
+    let turn_id = truncate_utf8_bytes(turn_id, 128).to_owned();
+    let tool_call_id = truncate_utf8_bytes(tool_call_id, 128).to_owned();
+    let kind = truncate_utf8_bytes(kind, 32).to_owned();
+    let status = truncate_utf8_bytes(status, 64).to_owned();
+    let mut max_detail = detail.len().min(512);
+    let mut max_title = title.len().min(512);
+    loop {
+        let candidate = AcpAttachEvent::ToolCall {
+            seq: u64::MAX,
+            turn_id: turn_id.clone(),
+            tool_call_id: tool_call_id.clone(),
+            title: truncate_utf8_bytes(title, max_title).to_owned(),
+            status: status.clone(),
+            kind: kind.clone(),
+            detail: truncate_utf8_bytes(detail, max_detail).to_owned(),
+        };
+        if encode_acp_attach_frame(&candidate).is_ok() || (max_detail == 0 && max_title == 0) {
+            let mut out = candidate;
+            out.set_seq(0);
+            return out;
+        }
+        if max_detail > 0 {
+            max_detail /= 2;
+        } else {
+            max_title /= 2;
+        }
+    }
+}
+
+fn bound_available_commands_event(seq: u64, commands: Vec<SlashCommand>) -> AcpAttachEvent {
+    let mut list: Vec<SlashCommand> = commands
+        .into_iter()
+        .filter(|c| !c.name.trim().is_empty())
+        .take(ACP_MAX_AVAILABLE_COMMANDS)
+        .map(|c| SlashCommand {
+            name: truncate_utf8_bytes(c.name.trim(), 64).to_owned(),
+            description: truncate_utf8_bytes(&c.description, 256).to_owned(),
+            input_hint: truncate_utf8_bytes(&c.input_hint, 128).to_owned(),
+        })
+        .collect();
+    loop {
+        let probe = AcpAttachEvent::AvailableCommands {
+            seq: u64::MAX,
+            commands: list.clone(),
+        };
+        if encode_acp_attach_frame(&probe).is_ok() || list.is_empty() {
+            return AcpAttachEvent::AvailableCommands {
+                seq,
+                commands: list,
+            };
+        }
+        list.pop();
+    }
+}
+
+fn bound_model_info_event(
+    seq: u64,
+    current_model: String,
+    available_models: Vec<ModelOption>,
+) -> AcpAttachEvent {
+    let cur = if current_model.is_empty() {
+        String::new()
+    } else {
+        validate_raw_model_id(&current_model).unwrap_or_default()
+    };
+    let mut list: Vec<ModelOption> = available_models
+        .into_iter()
+        .filter_map(|m| {
+            let valid_id = validate_raw_model_id(&m.id)?;
+            Some(ModelOption {
+                id: valid_id,
+                name: truncate_utf8_bytes(&m.name, 128).to_owned(),
+                description: truncate_utf8_bytes(&m.description, 256).to_owned(),
+            })
+        })
+        .take(ACP_MAX_AVAILABLE_MODELS)
+        .collect();
+    loop {
+        let probe = AcpAttachEvent::ModelInfo {
+            seq: u64::MAX,
+            current_model: cur.clone(),
+            available_models: list.clone(),
+        };
+        if encode_acp_attach_frame(&probe).is_ok() || list.is_empty() {
+            return AcpAttachEvent::ModelInfo {
+                seq,
+                current_model: cur,
+                available_models: list,
+            };
+        }
+        list.pop();
+    }
+}
+
+/// Candidate-scoped event sink preventing unpromoted handshake or late
+/// failed-load capability updates from leaking into the live `AcpTranscript` (`DIR-259`).
+pub(crate) struct StagedCandidateSink {
+    state: Mutex<CandidateSinkState>,
+}
+
+enum CandidateSinkState {
+    Staging(Vec<(Option<String>, StructuredEvent)>),
+    Published {
+        transcript: Arc<AcpTranscript>,
+        generation: u64,
+    },
+}
+
+impl StagedCandidateSink {
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(CandidateSinkState::Staging(Vec::new())),
+        })
+    }
+
+    /// Publishes all staged events into `transcript` atomically after confirmed
+    /// generation promotion, recording `generation` and replacing stale
+    /// prior-generation capabilities first.
+    pub(crate) fn publish(&self, transcript: Arc<AcpTranscript>, generation: u64) {
+        let mut guard = lock(&self.state);
+        if let CandidateSinkState::Staging(staged) = std::mem::replace(
+            &mut *guard,
+            CandidateSinkState::Published {
+                transcript: Arc::clone(&transcript),
+                generation,
+            },
+        ) {
+            transcript.reset_capabilities_for_promoted_generation(generation);
+            for (_, ev) in staged {
+                transcript.ingest_structured_event_for_gen(Some(generation), ev);
+            }
+        }
+    }
+}
+
+impl StructuredEventSink for StagedCandidateSink {
+    fn emit(&self, event: StructuredEvent) {
+        self.emit_for_session(None, event);
+    }
+
+    fn emit_for_gen(&self, _generation: u64, event: StructuredEvent) {
+        self.emit_for_session(None, event);
+    }
+
+    fn emit_for_session(&self, session_id: Option<&str>, event: StructuredEvent) {
+        let mut guard = lock(&self.state);
+        match &mut *guard {
+            CandidateSinkState::Staging(buf) => {
+                if buf.len() < ACP_MAX_STAGED_EVENTS {
+                    buf.push((session_id.map(str::to_owned), event));
+                }
+            }
+            CandidateSinkState::Published {
+                transcript,
+                generation,
+            } => transcript.ingest_structured_event_for_gen(Some(*generation), event),
+        }
+    }
+
+    fn retain_session_staged(&self, session_id: &str) {
+        let mut guard = lock(&self.state);
+        if let CandidateSinkState::Staging(buf) = &mut *guard {
+            // Session-scoped capability/model/turn updates MUST carry an explicit
+            // matching `session_id`; only genuinely session-independent notices
+            // (`SystemNotice` / `PermissionDeclined`) may be untagged (`DIR-259`).
+            buf.retain(|(sid, ev)| match sid.as_deref() {
+                Some(s) => s == session_id,
+                None => matches!(
+                    ev,
+                    StructuredEvent::SystemNotice { .. } | StructuredEvent::PermissionDeclined { .. }
+                ),
+            });
+        }
+    }
+
+    fn clear_staged(&self) {
+        let mut guard = lock(&self.state);
+        if let CandidateSinkState::Staging(buf) = &mut *guard {
+            buf.clear();
+        }
+    }
+}
+
 impl StructuredEventSink for AcpTranscript {
     fn emit(&self, event: StructuredEvent) {
         self.ingest_structured_event(event);
+    }
+
+    fn emit_for_gen(&self, generation: u64, event: StructuredEvent) {
+        self.ingest_structured_event_for_gen(Some(generation), event);
     }
 }
 
@@ -821,6 +1468,10 @@ enum AcpCmd {
         turn_id: String,
         prompt: String,
         reply_tx: oneshot::Sender<PromptOutcome>,
+    },
+    SetModel {
+        model_id: String,
+        reply_tx: oneshot::Sender<Result<String, TransportError>>,
     },
     Shutdown,
     ForceKill,
@@ -1174,7 +1825,7 @@ pub(crate) struct AcpSession {
     acp_gen: u64,
     pid: i64,
     session_id: String,
-    next_rpc_id: AtomicU64,
+    next_rpc_id: Arc<AtomicU64>,
     cmd_tx: mpsc::Sender<AcpCmd>,
     turn_gate: Arc<Mutex<StructuredTurnGate>>,
     cancel_notify: Arc<Notify>,
@@ -1184,6 +1835,21 @@ pub(crate) struct AcpSession {
     alive: Arc<AtomicBool>,
     custody: Arc<AcpCandidateCustody>,
     io_task: tokio::sync::Mutex<Option<JoinHandle<()>>>,
+}
+
+fn allocate_checked_rpc_id(counter: &AtomicU64) -> u64 {
+    loop {
+        let cur = counter.load(Ordering::Acquire);
+        if cur == 0 || cur == u64::MAX {
+            return 0;
+        }
+        if counter
+            .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            return cur;
+        }
+    }
 }
 
 impl AcpSession {
@@ -1208,7 +1874,7 @@ impl AcpSession {
     }
 
     pub(crate) fn allocate_rpc_id(&self) -> u64 {
-        self.next_rpc_id.fetch_add(1, Ordering::AcqRel)
+        allocate_checked_rpc_id(&self.next_rpc_id)
     }
 
     /// Registers `rpc_id` as the sole cancellable turn on this `AcpSession`
@@ -1312,7 +1978,7 @@ impl AcpSession {
         )
         .await;
 
-        let (session_id, next_rpc_id) = match handshake_res {
+        let (session_id, next_rpc_id_start, model_config_id) = match handshake_res {
             Ok(ok) => ok,
             Err(err) => {
                 drop(stdin_tx);
@@ -1343,11 +2009,13 @@ impl AcpSession {
         let (exited_tx, exited_rx) = watch::channel(false);
         let (cleanup_done_tx, cleanup_done_rx) = watch::channel::<Option<CleanupStatus>>(None);
         let alive = Arc::new(AtomicBool::new(true));
+        let next_rpc_id = Arc::new(AtomicU64::new(next_rpc_id_start));
         let alive_bg = alive.clone();
         let custody_bg = custody.clone();
         let session_id_bg = session_id.clone();
         let turn_gate_bg = turn_gate.clone();
         let cancel_notify_bg = cancel_notify.clone();
+        let next_rpc_id_bg = next_rpc_id.clone();
         let acp_gen = spec.acp_gen;
         let cancel_grace = spec.cancel_grace;
         let sink = spec.sink.clone();
@@ -1360,6 +2028,8 @@ impl AcpSession {
                 acp_gen,
                 execution,
                 session_id_bg,
+                model_config_id,
+                next_rpc_id_bg,
                 child,
                 pgid,
                 custody_bg,
@@ -1387,7 +2057,7 @@ impl AcpSession {
             acp_gen,
             pid,
             session_id,
-            next_rpc_id: AtomicU64::new(next_rpc_id),
+            next_rpc_id,
             cmd_tx,
             turn_gate,
             cancel_notify,
@@ -1408,7 +2078,7 @@ impl AcpSession {
         deadline: tokio::time::Instant,
         host_shutdown: &mut watch::Receiver<bool>,
         candidate_abort_rx: &mut watch::Receiver<bool>,
-    ) -> Result<(String, u64), TransportError> {
+    ) -> Result<(String, u64, Option<String>), TransportError> {
         let mut rpc_id: u64 = 1;
         let init_req = json!({
             "jsonrpc": "2.0",
@@ -1424,9 +2094,12 @@ impl AcpSession {
             }
         });
         try_send_json(stdin_tx, &init_req).map_err(coded)?;
+        let mut staged_config_ids: Vec<(String, String)> = Vec::new();
         let init_resp = Self::await_handshake_response(
             rpc_id,
             &spec.execution,
+            None,
+            &mut staged_config_ids,
             stdin_tx,
             stdin_fault_rx,
             reader,
@@ -1475,6 +2148,8 @@ impl AcpSession {
                 .as_deref()
                 .filter(|s| validate_acp_session_id(s).is_ok())
         {
+            spec.sink.clear_staged();
+            staged_config_ids.clear();
             rpc_id += 1;
             let load_req = json!({
                 "jsonrpc": "2.0",
@@ -1490,6 +2165,8 @@ impl AcpSession {
             match Self::await_handshake_response(
                 rpc_id,
                 &spec.execution,
+                Some(prev_sid),
+                &mut staged_config_ids,
                 stdin_tx,
                 stdin_fault_rx,
                 reader,
@@ -1520,9 +2197,31 @@ impl AcpSession {
                         }
                     };
                     validate_acp_session_id(loaded).map_err(coded)?;
-                    return Ok((loaded.to_owned(), rpc_id + 1));
+                    spec.sink.retain_session_staged(loaded);
+                    let mut model_config_id = staged_config_ids
+                        .iter()
+                        .rev()
+                        .find(|(s, _)| s == loaded)
+                        .map(|(_, cid)| cid.clone());
+                    if let Some((cur, avail, cfg_id)) = extract_session_model_metadata(&res, None) {
+                        if let Some(cid) = cfg_id {
+                            model_config_id = Some(cid);
+                        }
+                        spec.sink.emit_for_session(
+                            Some(loaded),
+                            StructuredEvent::ModelChanged {
+                                current_model: cur,
+                                available_models: avail,
+                            },
+                        );
+                    }
+                    return Ok((loaded.to_owned(), rpc_id + 1, model_config_id));
                 }
                 RpcReply::Error { code, message } => {
+                    // Discard any capability updates staged during failed `session/load`
+                    // before falling back to `session/new` (`DIR-259`).
+                    spec.sink.clear_staged();
+                    staged_config_ids.clear();
                     if code == -32000 {
                         return Err(TransportError::coded("acp_auth_required", message));
                     }
@@ -1541,6 +2240,8 @@ impl AcpSession {
         }
 
         // Fresh session or whitelisted fallback -> `session/new`.
+        spec.sink.clear_staged();
+        staged_config_ids.clear();
         rpc_id += 1;
         let new_req = json!({
             "jsonrpc": "2.0",
@@ -1555,6 +2256,8 @@ impl AcpSession {
         let new_resp = Self::await_handshake_response(
             rpc_id,
             &spec.execution,
+            None,
+            &mut staged_config_ids,
             stdin_tx,
             stdin_fault_rx,
             reader,
@@ -1585,13 +2288,35 @@ impl AcpSession {
                 TransportError::coded("acp_protocol_error", "session/new missing sessionId")
             })?;
         validate_acp_session_id(sid).map_err(coded)?;
-        Ok((sid.to_owned(), rpc_id + 1))
+        // Drop any late notifications from a failed prior `session/load` whose
+        // `sessionId` does not match the newly created `sid` (`DIR-259`).
+        spec.sink.retain_session_staged(sid);
+        let mut model_config_id = staged_config_ids
+            .iter()
+            .rev()
+            .find(|(s, _)| s == sid)
+            .map(|(_, cid)| cid.clone());
+        if let Some((cur, avail, cfg_id)) = extract_session_model_metadata(&new_result, None) {
+            if let Some(cid) = cfg_id {
+                model_config_id = Some(cid);
+            }
+            spec.sink.emit_for_session(
+                Some(sid),
+                StructuredEvent::ModelChanged {
+                    current_model: cur,
+                    available_models: avail,
+                },
+            );
+        }
+        Ok((sid.to_owned(), rpc_id + 1, model_config_id))
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn await_handshake_response(
         expected_id: u64,
         execution: &str,
+        expected_session_id: Option<&str>,
+        staged_config_ids: &mut Vec<(String, String)>,
         stdin_tx: &mpsc::Sender<String>,
         stdin_fault_rx: &mut watch::Receiver<Option<&'static str>>,
         reader: &mut StdoutLineReader,
@@ -1644,6 +2369,14 @@ impl AcpSession {
                             continue;
                         }
                         InboundEnvelope::Notification => {
+                            if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+                                ingest_handshake_capability_update(
+                                    &msg,
+                                    expected_session_id,
+                                    staged_config_ids,
+                                    sink,
+                                );
+                            }
                             continue;
                         }
                         InboundEnvelope::Response(reply) => {
@@ -1659,6 +2392,25 @@ impl AcpSession {
                     }
                 }
             }
+        }
+    }
+
+    /// Executes one correlated `session/set_model` (with `-32601` fallback to
+    /// `session/set_config_option`) strictly inside the actor loop (`DIR-259`).
+    pub(crate) async fn set_model(&self, model_id: String) -> Result<String, TransportError> {
+        validate_acp_model_id(&model_id).map_err(coded)?;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if self
+            .cmd_tx
+            .send(AcpCmd::SetModel { model_id, reply_tx })
+            .await
+            .is_err()
+        {
+            return Err(coded("acp_unavailable"));
+        }
+        match reply_rx.await {
+            Ok(res) => res,
+            Err(_) => Err(coded("acp_unavailable")),
         }
     }
 
@@ -1864,6 +2616,13 @@ impl StructuredBackend for AcpSession {
         self.cancel_turn(expected_gen, target_rpc_id)
     }
 
+    fn set_model(
+        &self,
+        model_id: String,
+    ) -> Pin<Box<dyn Future<Output = Result<String, TransportError>> + Send + '_>> {
+        Box::pin(async move { AcpSession::set_model(self, model_id).await })
+    }
+
     fn pause_group(&self) -> Result<bool, TransportError> {
         self.signal_group_stop()
     }
@@ -1929,11 +2688,65 @@ impl ActiveTurn {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SetModelPhase {
+    Primary,
+    FallbackConfigOption,
+}
+
+struct PendingSetModel {
+    active_rpc_id: u64,
+    phase: SetModelPhase,
+    fallback_config_id: Option<String>,
+    model_id: String,
+    reply_tx: oneshot::Sender<Result<String, TransportError>>,
+    deadline_remaining: Duration,
+    deadline_resumed_at: Option<Instant>,
+}
+
+impl PendingSetModel {
+    fn new(
+        rpc_id: u64,
+        model_id: String,
+        reply_tx: oneshot::Sender<Result<String, TransportError>>,
+        timeout: Duration,
+        frozen: bool,
+    ) -> Self {
+        Self {
+            active_rpc_id: rpc_id,
+            phase: SetModelPhase::Primary,
+            fallback_config_id: None,
+            model_id,
+            reply_tx,
+            deadline_remaining: timeout,
+            deadline_resumed_at: (!frozen).then(Instant::now),
+        }
+    }
+
+    fn on_freeze_change(&mut self, frozen: bool) {
+        if frozen {
+            if let Some(started) = self.deadline_resumed_at.take() {
+                self.deadline_remaining = self.deadline_remaining.saturating_sub(started.elapsed());
+            }
+        } else if self.deadline_resumed_at.is_none() {
+            self.deadline_resumed_at = Some(Instant::now());
+        }
+    }
+
+    fn deadline(&self) -> Option<tokio::time::Instant> {
+        let started = self.deadline_resumed_at?;
+        let left = self.deadline_remaining.saturating_sub(started.elapsed());
+        Some(tokio::time::Instant::now() + left)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_acp_io_actor(
     _acp_gen: u64,
     execution: String,
     session_id: String,
+    mut model_config_id: Option<String>,
+    next_rpc_id: Arc<AtomicU64>,
     mut child: Child,
     pgid: i32,
     custody: Arc<AcpCandidateCustody>,
@@ -1955,12 +2768,19 @@ async fn run_acp_io_actor(
     cleanup_done_tx: watch::Sender<Option<CleanupStatus>>,
 ) {
     let mut active: Option<ActiveTurn> = None;
+    let mut pending_set_model: Option<PendingSetModel> = None;
     let mut graceful_shutdown = false;
     let fatal_reason: Option<(&'static str, String)>;
 
     loop {
         let cancel_sleep = async {
             match active.as_ref().and_then(ActiveTurn::cancel_deadline) {
+                Some(dl) => tokio::time::sleep_until(dl).await,
+                None => std::future::pending::<()>().await,
+            }
+        };
+        let set_model_sleep = async {
+            match pending_set_model.as_ref().and_then(PendingSetModel::deadline) {
                 Some(dl) => tokio::time::sleep_until(dl).await,
                 None => std::future::pending::<()>().await,
             }
@@ -2008,8 +2828,43 @@ async fn run_acp_io_actor(
                         fatal_reason = Some(("acp_shutdown", "forced fail-closed termination".to_owned()));
                         break;
                     }
+                    Some(AcpCmd::SetModel { model_id, reply_tx }) => {
+                        if active.is_some() || pending_set_model.is_some() {
+                            let _ = reply_tx.send(Err(coded("turn_in_progress")));
+                            continue;
+                        }
+                        let rpc_id = allocate_checked_rpc_id(&next_rpc_id);
+                        if rpc_id == 0 {
+                            let _ = reply_tx.send(Err(coded("sequence_exhausted")));
+                            continue;
+                        }
+                        let req = json!({
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "method": "session/set_model",
+                            "params": {
+                                "sessionId": session_id,
+                                "modelId": model_id
+                            }
+                        });
+                        if let Err(code) = try_send_json(&stdin_tx, &req) {
+                            // Transition custody & clear `alive` BEFORE resolving fatal reply (`DIR-259`).
+                            custody.enter_terminating();
+                            alive.store(false, Ordering::Release);
+                            let _ = reply_tx.send(Err(coded(code)));
+                            fatal_reason = Some((code, format!("set_model stdin enqueue failed: {code}")));
+                            break;
+                        }
+                        pending_set_model = Some(PendingSetModel::new(
+                            rpc_id,
+                            model_id,
+                            reply_tx,
+                            ACP_SET_MODEL_TIMEOUT,
+                            *frozen_rx.borrow(),
+                        ));
+                    }
                     Some(AcpCmd::Prompt { rpc_id, turn_id, prompt, reply_tx }) => {
-                        if active.is_some() {
+                        if active.is_some() || pending_set_model.is_some() {
                             let _ = reply_tx.send(PromptOutcome::Indeterminate {
                                 code: "acp_protocol_error",
                                 detail: "overlapping prompt rejected by actor".to_owned(),
@@ -2079,11 +2934,31 @@ async fn run_acp_io_actor(
                     break;
                 }
             }
+            () = set_model_sleep => {
+                if pending_set_model.is_some() && !*frozen_rx.borrow() {
+                    // Unresponsive model mutation leaves child model state uncertain:
+                    // enter `Terminating` and clear `alive` BEFORE resolving the reply
+                    // so `flush_acp` cannot claim a prompt against the retiring generation (`DIR-259`).
+                    custody.enter_terminating();
+                    alive.store(false, Ordering::Release);
+                    if let Some(pending) = pending_set_model.take() {
+                        let _ = pending.reply_tx.send(Err(coded("acp_rpc_timeout")));
+                    }
+                    fatal_reason = Some((
+                        "acp_rpc_timeout",
+                        format!("ACP child ignored set_model past {}ms", ACP_SET_MODEL_TIMEOUT.as_millis()),
+                    ));
+                    break;
+                }
+            }
             changed = frozen_rx.changed() => {
                 if changed.is_ok() {
                     let frozen = *frozen_rx.borrow();
                     if let Some(turn) = active.as_mut() {
                         turn.on_freeze_change(frozen);
+                    }
+                    if let Some(pending) = pending_set_model.as_mut() {
+                        pending.on_freeze_change(frozen);
                     }
                 }
             }
@@ -2134,26 +3009,176 @@ async fn run_acp_io_actor(
                             }
                             InboundEnvelope::Notification => {
                                 if msg.get("method").and_then(Value::as_str) == Some("session/update") {
-                                    ingest_session_update(&msg, &session_id, active.as_ref(), sink.as_ref());
+                                    ingest_session_update(
+                                        &msg,
+                                        &session_id,
+                                        active.as_ref(),
+                                        &mut model_config_id,
+                                        sink.as_ref(),
+                                    );
                                 }
                             }
                             InboundEnvelope::Response(reply) => {
-                                // Correlated response check (`HS-ACP-005`).
                                 let resp_id = msg.get("id").and_then(Value::as_u64);
-                                let matches_active = active
-                                    .as_ref()
-                                    .is_some_and(|t| resp_id == Some(t.rpc_id));
-                                if !matches_active {
-                                    on_log(&format!(
-                                        "acp event=uncorrelated_response execution={execution} id={resp_id:?}"
-                                    ));
+                                if active.as_ref().is_some_and(|t| resp_id == Some(t.rpc_id)) {
+                                    if let Some(turn) = active.take() {
+                                        lock(&turn_gate).unregister(turn.rpc_id);
+                                        let outcome = classify_prompt_reply(reply);
+                                        let _ = turn.reply_tx.send(outcome);
+                                    }
                                     continue;
                                 }
-                                if let Some(turn) = active.take() {
-                                    lock(&turn_gate).unregister(turn.rpc_id);
-                                    let outcome = classify_prompt_reply(reply);
-                                    let _ = turn.reply_tx.send(outcome);
+                                if pending_set_model
+                                    .as_ref()
+                                    .is_some_and(|p| resp_id == Some(p.active_rpc_id))
+                                    && let Some(mut pending) = pending_set_model.take()
+                                {
+                                    match reply {
+                                        RpcReply::Result(res) => {
+                                            let target_cfg_id =
+                                                pending.fallback_config_id.as_deref();
+                                            let meta =
+                                                extract_raw_models_metadata(&res, target_cfg_id);
+                                            if let Some(cid) = meta.config_id {
+                                                model_config_id = Some(cid);
+                                            }
+                                            let top_model = res
+                                                .get("modelId")
+                                                .or_else(|| res.get("currentModelId"))
+                                                .and_then(Value::as_str)
+                                                .map(str::to_owned);
+                                            let top_cfg_val = (pending.phase
+                                                == SetModelPhase::FallbackConfigOption)
+                                                .then(|| {
+                                                    res.get("currentValue")
+                                                        .or_else(|| res.get("current_value"))
+                                                        .and_then(Value::as_str)
+                                                        .map(str::to_owned)
+                                                })
+                                                .flatten();
+                                            let candidates: Vec<String> = [
+                                                meta.models_current,
+                                                meta.config_current,
+                                                top_model,
+                                                top_cfg_val,
+                                            ]
+                                            .into_iter()
+                                            .flatten()
+                                            .collect();
+                                            let all_valid = candidates
+                                                .iter()
+                                                .all(|c| validate_raw_model_id(c).is_some());
+                                            let first_cand = candidates.first().map(String::as_str);
+                                            let all_agree = first_cand.is_none_or(|first| {
+                                                candidates.iter().all(|c| c == first)
+                                            });
+                                            if candidates.is_empty()
+                                                || (all_valid
+                                                    && all_agree
+                                                    && first_cand
+                                                        == Some(pending.model_id.as_str()))
+                                            {
+                                                sink.emit(StructuredEvent::ModelChanged {
+                                                    current_model: pending.model_id.clone(),
+                                                    available_models: meta.available_models,
+                                                });
+                                                let _ = pending.reply_tx.send(Ok(pending.model_id));
+                                            } else if all_valid
+                                                && all_agree
+                                                && let Some(actual) = first_cand
+                                            {
+                                                sink.emit(StructuredEvent::ModelChanged {
+                                                    current_model: actual.to_owned(),
+                                                    available_models: meta.available_models,
+                                                });
+                                                let _ = pending.reply_tx.send(Err(
+                                                    TransportError::coded(
+                                                        "acp_rpc_error",
+                                                        format!(
+                                                            "backend kept model {actual:?} instead of requested {:?}",
+                                                            pending.model_id
+                                                        ),
+                                                    ),
+                                                ));
+                                            } else {
+                                                // Invalid raw identifier (e.g. whitespace-padded /
+                                                // overlong) or contradictory authoritative values
+                                                // leave the active model unresolved (`DIR-259`).
+                                                sink.emit(StructuredEvent::ModelInvalidated {
+                                                    available_models: meta.available_models,
+                                                });
+                                                let _ = pending.reply_tx.send(Err(
+                                                    TransportError::coded(
+                                                        "acp_rpc_error",
+                                                        format!(
+                                                            "unresolved model switch result for {:?}: {candidates:?}",
+                                                            pending.model_id
+                                                        ),
+                                                    ),
+                                                ));
+                                            }
+                                        }
+                                        RpcReply::Error { code: -32601, .. }
+                                            if pending.phase == SetModelPhase::Primary =>
+                                        {
+                                            let fallback_id = allocate_checked_rpc_id(&next_rpc_id);
+                                            if fallback_id == 0 {
+                                                let _ = pending
+                                                    .reply_tx
+                                                    .send(Err(coded("sequence_exhausted")));
+                                                continue;
+                                            }
+                                            let cfg_key = model_config_id
+                                                .as_deref()
+                                                .unwrap_or("model")
+                                                .to_owned();
+                                            let fb_req = json!({
+                                                "jsonrpc": "2.0",
+                                                "id": fallback_id,
+                                                "method": "session/set_config_option",
+                                                "params": {
+                                                    "sessionId": session_id,
+                                                    "configId": cfg_key,
+                                                    "value": pending.model_id
+                                                }
+                                            });
+                                            if let Err(code) = try_send_json(&stdin_tx, &fb_req) {
+                                                custody.enter_terminating();
+                                                alive.store(false, Ordering::Release);
+                                                let _ = pending.reply_tx.send(Err(coded(code)));
+                                                fatal_reason = Some((
+                                                    code,
+                                                    format!("set_config_option stdin enqueue failed: {code}"),
+                                                ));
+                                                break;
+                                            }
+                                            pending.active_rpc_id = fallback_id;
+                                            pending.phase = SetModelPhase::FallbackConfigOption;
+                                            pending.fallback_config_id = Some(cfg_key);
+                                            pending.deadline_remaining = ACP_SET_MODEL_TIMEOUT;
+                                            pending.deadline_resumed_at =
+                                                (!*frozen_rx.borrow()).then(Instant::now);
+                                            pending_set_model = Some(pending);
+                                        }
+                                        RpcReply::Error { code, message } => {
+                                            let mapped = if code == -32000 {
+                                                "acp_auth_required"
+                                            } else {
+                                                "acp_rpc_error"
+                                            };
+                                            let _ = pending.reply_tx.send(Err(
+                                                TransportError::coded(
+                                                    mapped,
+                                                    format!("model switch failed ({code}): {message}"),
+                                                ),
+                                            ));
+                                        }
+                                    }
+                                    continue;
                                 }
+                                on_log(&format!(
+                                    "acp event=uncorrelated_response execution={execution} id={resp_id:?}"
+                                ));
                             }
                         }
                     }
@@ -2174,6 +3199,10 @@ async fn run_acp_io_actor(
             .unwrap_or(("acp_unavailable", "ACP actor terminated".to_owned()));
         let _ = turn.reply_tx.send(PromptOutcome::Indeterminate { code, detail });
     }
+    if let Some(pending) = pending_set_model.take() {
+        let code = fatal_reason.as_ref().map_or("acp_unavailable", |(c, _)| *c);
+        let _ = pending.reply_tx.send(Err(coded(code)));
+    }
 
     drop(stdin_tx);
     let cleaned = kill_and_reap_process_group(&mut child, &custody, graceful_shutdown).await;
@@ -2191,19 +3220,359 @@ async fn run_acp_io_actor(
     let _ = cleanup_done_tx.send_replace(Some(cleanup_status));
 }
 
+fn parse_acp_usage_value(val: &Value) -> Option<TurnUsagePatch> {
+    let obj = val.as_object()?;
+    let input_tokens = obj
+        .get("inputTokens")
+        .or_else(|| obj.get("input_tokens"))
+        .and_then(Value::as_u64);
+    let cached_tokens = obj
+        .get("cachedReadTokens")
+        .or_else(|| obj.get("cachedTokens"))
+        .or_else(|| obj.get("cached_read_tokens"))
+        .or_else(|| obj.get("cached_tokens"))
+        .and_then(Value::as_u64);
+    let output_tokens = obj
+        .get("outputTokens")
+        .or_else(|| obj.get("output_tokens"))
+        .and_then(Value::as_u64);
+    let quota_remaining_pct = obj
+        .get("quotaRemainingPct")
+        .or_else(|| obj.get("quota_remaining_pct"))
+        .and_then(Value::as_u64)
+        .map(|n| u8::try_from(n.min(100)).unwrap_or(100));
+    let quota_reset_at = obj
+        .get("quotaResetAt")
+        .or_else(|| obj.get("quota_reset_at"))
+        .and_then(Value::as_str)
+        .map(|s| truncate_utf8_bytes(s, 64).to_owned())
+        .filter(|s| !s.is_empty());
+    if input_tokens.is_none()
+        && cached_tokens.is_none()
+        && output_tokens.is_none()
+        && quota_remaining_pct.is_none()
+        && quota_reset_at.is_none()
+    {
+        return None;
+    }
+    Some(TurnUsagePatch {
+        input_tokens,
+        cached_tokens,
+        output_tokens,
+        quota_remaining_pct,
+        quota_reset_at,
+    })
+}
+
+fn extract_config_option_models(
+    options: &[Value],
+    target_cfg_id: Option<&str>,
+) -> Option<(Option<String>, Vec<ModelOption>, String)> {
+    // Prefer an exact `target_cfg_id` match first (so a fallback `set_config_option`
+    // response that omits `category: "model"` still resolves cleanly, `DIR-259`).
+    let picked = target_cfg_id
+        .and_then(|target| {
+            options
+                .iter()
+                .find(|opt| opt.get("id").and_then(Value::as_str) == Some(target))
+        })
+        .or_else(|| {
+            options.iter().find(|opt| {
+                let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+                let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
+                cat == "model" || id == "model"
+            })
+        })?;
+    let id = picked.get("id").and_then(Value::as_str).unwrap_or("");
+    // Preserve raw identifier bytes without trimming so whitespace-padded or
+    // overlong identifiers are rejected cleanly by `validate_raw_model_id` (`DIR-259`).
+    let current = picked
+        .get("currentValue")
+        .or_else(|| picked.get("current_value"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
+    let mut models = Vec::new();
+    if let Some(arr) = picked.get("options").and_then(Value::as_array) {
+        for item in arr.iter().take(ACP_MAX_AVAILABLE_MODELS) {
+            if let Some(mid) = item
+                .get("value")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .and_then(validate_raw_model_id)
+            {
+                models.push(ModelOption {
+                    id: mid,
+                    name: item
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .map(|s| truncate_utf8_bytes(s, 128).to_owned())
+                        .unwrap_or_default(),
+                    description: item
+                        .get("description")
+                        .and_then(Value::as_str)
+                        .map(|s| truncate_utf8_bytes(s, 256).to_owned())
+                        .unwrap_or_default(),
+                });
+            }
+        }
+    }
+    let cfg_id = if id.is_empty() {
+        target_cfg_id.unwrap_or("model").to_owned()
+    } else {
+        id.to_owned()
+    };
+    Some((current, models, cfg_id))
+}
+
+struct ExtractedModelMetadata {
+    models_current: Option<String>,
+    config_current: Option<String>,
+    available_models: Vec<ModelOption>,
+    config_id: Option<String>,
+}
+
+/// Extracts `models` and `configOptions` metadata independently without trimming
+/// raw model identifiers so mixed payloads never discard a fallback config's
+/// authoritative `currentValue` (`DIR-259`).
+fn extract_raw_models_metadata(
+    result: &Value,
+    target_cfg_id: Option<&str>,
+) -> ExtractedModelMetadata {
+    let mut models_current = None;
+    let mut models_avail = Vec::new();
+    if let Some(models_obj) = result.get("models").and_then(Value::as_object) {
+        models_current = models_obj
+            .get("currentModelId")
+            .or_else(|| models_obj.get("current_model_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if let Some(arr) = models_obj
+            .get("availableModels")
+            .or_else(|| models_obj.get("available_models"))
+            .and_then(Value::as_array)
+        {
+            for item in arr.iter().take(ACP_MAX_AVAILABLE_MODELS) {
+                if let Some(mid) = item
+                    .get("modelId")
+                    .or_else(|| item.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(validate_raw_model_id)
+                {
+                    models_avail.push(ModelOption {
+                        id: mid,
+                        name: item
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map(|s| truncate_utf8_bytes(s, 128).to_owned())
+                            .unwrap_or_default(),
+                        description: item
+                            .get("description")
+                            .and_then(Value::as_str)
+                            .map(|s| truncate_utf8_bytes(s, 256).to_owned())
+                            .unwrap_or_default(),
+                    });
+                }
+            }
+        }
+    }
+    let (config_current, cfg_avail, config_id) = result
+        .get("configOptions")
+        .or_else(|| result.get("config_options"))
+        .and_then(Value::as_array)
+        .and_then(|arr| extract_config_option_models(arr, target_cfg_id))
+        .map_or((None, Vec::new(), None), |(cur, avail, cid)| {
+            (cur, avail, Some(cid))
+        });
+    let available_models = if !models_avail.is_empty() {
+        models_avail
+    } else {
+        cfg_avail
+    };
+    ExtractedModelMetadata {
+        models_current,
+        config_current,
+        available_models,
+        config_id,
+    }
+}
+
+fn extract_session_model_metadata(
+    result: &Value,
+    target_cfg_id: Option<&str>,
+) -> Option<(String, Vec<ModelOption>, Option<String>)> {
+    let meta = extract_raw_models_metadata(result, target_cfg_id);
+    let current = match (meta.models_current, meta.config_current) {
+        (Some(m), Some(c)) if m != c => String::new(),
+        (Some(m), _) => validate_raw_model_id(&m).unwrap_or_default(),
+        (None, Some(c)) => validate_raw_model_id(&c).unwrap_or_default(),
+        (None, None) => String::new(),
+    };
+    if current.is_empty() && meta.available_models.is_empty() && meta.config_id.is_none() {
+        return None;
+    }
+    Some((current, meta.available_models, meta.config_id))
+}
+
+fn parse_available_commands(update: &Value) -> Vec<SlashCommand> {
+    let Some(arr) = update
+        .get("availableCommands")
+        .or_else(|| update.get("available_commands"))
+        .and_then(Value::as_array)
+    else {
+        return Vec::new();
+    };
+    let mut out = Vec::with_capacity(arr.len().min(ACP_MAX_AVAILABLE_COMMANDS));
+    for item in arr.iter().take(ACP_MAX_AVAILABLE_COMMANDS) {
+        let Some(name) = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let description = item
+            .get("description")
+            .and_then(Value::as_str)
+            .map(|s| truncate_utf8_bytes(s, 256).to_owned())
+            .unwrap_or_default();
+        let input_hint = item
+            .pointer("/input/hint")
+            .or_else(|| item.get("inputHint"))
+            .and_then(Value::as_str)
+            .map(|s| truncate_utf8_bytes(s, 128).to_owned())
+            .unwrap_or_default();
+        out.push(SlashCommand {
+            name: truncate_utf8_bytes(name, 64).to_owned(),
+            description,
+            input_hint,
+        });
+    }
+    out
+}
+
+fn extract_tool_detail(update: &Value) -> String {
+    if let Some(raw) = update.get("rawInput").or_else(|| update.get("raw_input")) {
+        for key in ["command", "cmd", "path", "file_path", "filePath", "pattern", "query", "url"] {
+            if let Some(s) = raw.get(key).and_then(Value::as_str)
+                && !s.trim().is_empty()
+            {
+                return truncate_utf8_bytes(s.trim(), 512).to_owned();
+            }
+        }
+    }
+    if let Some(loc_path) = update
+        .get("locations")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|l| l.get("path"))
+        .and_then(Value::as_str)
+        && !loc_path.trim().is_empty()
+    {
+        return truncate_utf8_bytes(loc_path.trim(), 512).to_owned();
+    }
+    String::new()
+}
+
+fn ingest_handshake_capability_update(
+    msg: &Value,
+    expected_session_id: Option<&str>,
+    staged_config_ids: &mut Vec<(String, String)>,
+    sink: &dyn StructuredEventSink,
+) {
+    let Some(params) = msg.get("params") else {
+        return;
+    };
+    // Session-scoped capability updates MUST carry an explicit valid `sessionId`
+    // so untagged late notifications from a failed `session/load` can never leak (`DIR-259`).
+    let Some(notif_sid) = params
+        .get("sessionId")
+        .and_then(Value::as_str)
+        .filter(|s| validate_acp_session_id(s).is_ok())
+    else {
+        return;
+    };
+    if let Some(exp) = expected_session_id
+        && notif_sid != exp
+    {
+        return;
+    }
+    let Some(update) = params.get("update") else {
+        return;
+    };
+    let kind = update
+        .get("sessionUpdate")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match kind {
+        "available_commands_update" => {
+            sink.emit_for_session(
+                Some(notif_sid),
+                StructuredEvent::AvailableCommands {
+                    commands: parse_available_commands(update),
+                },
+            );
+        }
+        "config_option_update" => {
+            if let Some(arr) = update
+                .get("configOptions")
+                .or_else(|| update.get("config_options"))
+                .and_then(Value::as_array)
+                && let Some((cur_opt, avail, cid)) = extract_config_option_models(arr, None)
+            {
+                if staged_config_ids.len() < ACP_MAX_STAGED_EVENTS {
+                    staged_config_ids.push((notif_sid.to_owned(), cid));
+                }
+                let ev = match cur_opt {
+                    None => StructuredEvent::ModelChanged {
+                        current_model: String::new(),
+                        available_models: avail,
+                    },
+                    Some(raw) => match validate_raw_model_id(&raw) {
+                        Some(valid) => StructuredEvent::ModelChanged {
+                            current_model: valid,
+                            available_models: avail,
+                        },
+                        None => StructuredEvent::ModelInvalidated {
+                            available_models: avail,
+                        },
+                    },
+                };
+                sink.emit_for_session(Some(notif_sid), ev);
+            }
+        }
+        "current_model_update" => {
+            if let Some(mid) = update
+                .get("modelId")
+                .or_else(|| update.get("currentModelId"))
+                .and_then(Value::as_str)
+                .and_then(validate_raw_model_id)
+            {
+                sink.emit_for_session(
+                    Some(notif_sid),
+                    StructuredEvent::ModelChanged {
+                        current_model: mid,
+                        available_models: Vec::new(),
+                    },
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 fn ingest_session_update(
     msg: &Value,
     expected_session_id: &str,
     active: Option<&ActiveTurn>,
+    model_config_id: &mut Option<String>,
     sink: &dyn StructuredEventSink,
 ) {
     let params = match msg.get("params") {
         Some(p) => p,
         None => return,
     };
-    if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-        && sid != expected_session_id
-    {
+    if params.get("sessionId").and_then(Value::as_str) != Some(expected_session_id) {
         return;
     }
     let Some(update) = params.get("update") else {
@@ -2215,6 +3584,17 @@ fn ingest_session_update(
         .and_then(Value::as_str)
         .unwrap_or("");
     match kind {
+        "agent_thought_chunk" => {
+            if let Some(content) = update.get("content")
+                && content.get("type").and_then(Value::as_str).unwrap_or("text") == "text"
+                && let Some(text) = content.get("text").and_then(Value::as_str)
+            {
+                sink.emit(StructuredEvent::ThoughtDelta {
+                    turn_id,
+                    text: text.to_owned(),
+                });
+            }
+        }
         "agent_message_chunk" => {
             if let Some(content) = update.get("content")
                 && content.get("type").and_then(Value::as_str).unwrap_or("text") == "text"
@@ -2232,6 +3612,11 @@ fn ingest_session_update(
                 .and_then(Value::as_str)
                 .unwrap_or("tool")
                 .to_owned();
+            let tool_kind = update
+                .get("kind")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
             let title = update
                 .get("title")
                 .or_else(|| update.get("name"))
@@ -2243,12 +3628,75 @@ fn ingest_session_update(
                 .and_then(Value::as_str)
                 .unwrap_or("running")
                 .to_owned();
+            let detail = extract_tool_detail(update);
             sink.emit(StructuredEvent::ToolStatus {
                 turn_id,
                 tool_call_id: call_id,
+                kind: tool_kind,
                 title,
                 status,
+                detail,
             });
+        }
+        "available_commands_update" => {
+            sink.emit(StructuredEvent::AvailableCommands {
+                commands: parse_available_commands(update),
+            });
+        }
+        "config_option_update" => {
+            if let Some(arr) = update
+                .get("configOptions")
+                .or_else(|| update.get("config_options"))
+                .and_then(Value::as_array)
+                && let Some((cur_opt, avail, cid)) =
+                    extract_config_option_models(arr, model_config_id.as_deref())
+            {
+                *model_config_id = Some(cid);
+                let ev = match cur_opt {
+                    None => StructuredEvent::ModelChanged {
+                        current_model: String::new(),
+                        available_models: avail,
+                    },
+                    Some(raw) => match validate_raw_model_id(&raw) {
+                        Some(valid) => StructuredEvent::ModelChanged {
+                            current_model: valid,
+                            available_models: avail,
+                        },
+                        None => StructuredEvent::ModelInvalidated {
+                            available_models: avail,
+                        },
+                    },
+                };
+                sink.emit(ev);
+            }
+        }
+        "current_model_update" => {
+            if let Some(mid) = update
+                .get("modelId")
+                .or_else(|| update.get("currentModelId"))
+                .and_then(Value::as_str)
+                .and_then(validate_raw_model_id)
+            {
+                sink.emit(StructuredEvent::ModelChanged {
+                    current_model: mid,
+                    available_models: Vec::new(),
+                });
+            }
+        }
+        "usage_update" => {
+            // Require an active correlated turn so idle/post-settlement usage
+            // notifications can never bleed into a subsequent turn (`DIR-259`).
+            if let Some(cur) = active
+                && let Some(usage) = update
+                    .get("usage")
+                    .and_then(parse_acp_usage_value)
+                    .or_else(|| parse_acp_usage_value(update))
+            {
+                sink.emit(StructuredEvent::UsageUpdate {
+                    turn_id: cur.turn_id.clone(),
+                    usage,
+                });
+            }
         }
         _ => {}
     }
@@ -2457,10 +3905,20 @@ fn classify_prompt_reply(reply: RpcReply) -> PromptOutcome {
                 .get("stopReason")
                 .and_then(Value::as_str)
                 .unwrap_or("");
+            let usage = result
+                .get("usage")
+                .and_then(parse_acp_usage_value)
+                .or_else(|| {
+                    result
+                        .get("_meta")
+                        .and_then(|m| m.get("usage"))
+                        .and_then(parse_acp_usage_value)
+                });
             match stop_reason {
                 "end_turn" | "max_tokens" | "max_turn_requests" | "refusal" => {
                     PromptOutcome::Completed {
                         stop_reason: stop_reason.to_owned(),
+                        usage,
                     }
                 }
                 "cancelled" => PromptOutcome::Cancelled,
@@ -2708,7 +4166,7 @@ mod tests {
     fn observe_sanitizer_persists_across_interleaved_tool_and_system_events() {
         let tr = AcpTranscript::new();
         tr.push_assistant_chunk("t-1", "before \x1b]52;c;");
-        tr.push_tool_call("t-1", "tc-1", "Check", "running");
+        tr.push_tool_call("t-1", "tc-1", "execute", "Check", "running", "");
         tr.push_system_notice("info", "note");
         tr.push_assistant_chunk("t-1", "ZXZpbA==\x07 after");
         tr.push_turn_end("t-1", "end_turn", "");
@@ -2786,7 +4244,7 @@ mod tests {
         let tr = AcpTranscript::new();
         tr.push_turn_start("t1", "enqueue", "hello \x1b[31mworld\x1b[0m");
         tr.push_assistant_chunk("t1", "reply \x1b]52;c;abc\x07ok");
-        tr.push_tool_call("t1", "c1", "read\x1b[2Jfile", "completed");
+        tr.push_tool_call("t1", "c1", "read", "read\x1b[2Jfile", "completed", "");
         tr.push_turn_end("t1", "end_turn", "");
         let (snap, last_seq, mut rx) = tr.snapshot_and_subscribe();
         assert_eq!(snap.len(), 4);
@@ -2940,7 +4398,8 @@ while True:
         assert_eq!(
             out1,
             TurnOutcome::Completed {
-                stop_reason: "end_turn".to_owned()
+                stop_reason: "end_turn".to_owned(),
+                usage: None,
             }
         );
         assert_eq!(gen1.stop_graceful(Duration::from_secs(2)).await, CleanupStatus::Confirmed);
@@ -2973,7 +4432,8 @@ while True:
         assert_eq!(
             out2,
             TurnOutcome::Completed {
-                stop_reason: "end_turn".to_owned()
+                stop_reason: "end_turn".to_owned(),
+                usage: None,
             },
             "gen2 turn on reused rpc_id == 3 must NOT be cancelled by delayed gen-1 cancel"
         );
@@ -3037,6 +4497,596 @@ while True:
             .ok_or("child must observe ordered session/cancel for id=5")?;
         assert!(p5 < c5, "prompt:5 must precede cancel:5: {lines:?}");
         assert_eq!(gen2.stop_graceful(Duration::from_secs(2)).await, CleanupStatus::Confirmed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn capabilities_staged_candidate_metering_and_set_model_fallback_end_to_end()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Exact serialized wire bounds: 16,384 control chars (`\x01` -> `\u0001`, 6x!)
+        //    in `ThoughtChunk`, oversized `AvailableCommands`, `ModelInfo`, and `ToolCall`.
+        let tr = AcpTranscript::new();
+        let ctrl_flood = "\x01".repeat(16_384);
+        tr.push_thought_chunk("t-ctrl", &ctrl_flood);
+        let huge_cmds: Vec<SlashCommand> = (0..100)
+            .map(|i| SlashCommand {
+                name: format!("cmd_{i}"),
+                description: "\"".repeat(400),
+                input_hint: "\"".repeat(200),
+            })
+            .collect();
+        tr.push_available_commands(huge_cmds);
+        let huge_models: Vec<ModelOption> = (0..64)
+            .map(|i| ModelOption {
+                id: format!("m-{i}"),
+                name: "\"".repeat(200),
+                description: "\"".repeat(300),
+            })
+            .collect();
+        tr.push_model_info("m-0".to_owned(), huge_models, true);
+        tr.push_tool_call(
+            "t-ctrl",
+            "tc-big",
+            "execute",
+            &"\"".repeat(800),
+            "running",
+            &"\"".repeat(800),
+        );
+        let (ev_snap, cap_snap, last_seq, _rx) = tr.snapshot_and_subscribe_with_caps();
+        assert!(!ev_snap.is_empty());
+        for ev in &ev_snap {
+            assert!(
+                encode_acp_attach_frame(ev).is_ok(),
+                "every retained event must pass encode_acp_attach_frame"
+            );
+        }
+        for pev in cap_snap.into_private_events(last_seq) {
+            assert!(
+                encode_acp_attach_frame(&pev).is_ok(),
+                "every private capability snapshot must fit encode_acp_attach_frame"
+            );
+        }
+
+        // 2. Authoritative turn metering reconciliation: streaming reports 10 tokens,
+        //    final `Completed.usage` reports 12 -> session accumulates 12 (not 22!) and turns == 1;
+        //    quota-only final usage preserves streamed token counts while explicit `0` overrides;
+        //    and stale/uncorrelated turn_id usage NEVER bleeds into turn B!
+        tr.record_turn_usage_stream(
+            "t-1-1",
+            TurnUsagePatch {
+                input_tokens: Some(10),
+                cached_tokens: Some(2),
+                output_tokens: Some(4),
+                quota_remaining_pct: Some(80),
+                quota_reset_at: Some("2026-12-27T18:00:00Z".to_owned()),
+            },
+        );
+        tr.commit_completed_turn_usage(
+            "t-1-1",
+            Some(TurnUsagePatch {
+                input_tokens: Some(12),
+                cached_tokens: Some(3),
+                output_tokens: Some(6),
+                quota_remaining_pct: None,
+                quota_reset_at: None,
+            }),
+        );
+        // Idle / mismatched turn usage MUST NOT bleed into `t-1-2`!
+        tr.record_turn_usage_stream(
+            "bg",
+            TurnUsagePatch {
+                input_tokens: Some(999),
+                ..TurnUsagePatch::default()
+            },
+        );
+        tr.record_turn_usage_stream(
+            "t-1-stale",
+            TurnUsagePatch {
+                input_tokens: Some(888),
+                ..TurnUsagePatch::default()
+            },
+        );
+        tr.commit_completed_turn_usage("t-1-2", None);
+        // Quota-only final usage MUST preserve streamed token counts (`DIR-259` P2-3)!
+        tr.record_turn_usage_stream(
+            "t-1-3",
+            TurnUsagePatch {
+                input_tokens: Some(10),
+                output_tokens: Some(4),
+                ..TurnUsagePatch::default()
+            },
+        );
+        tr.commit_completed_turn_usage(
+            "t-1-3",
+            Some(TurnUsagePatch {
+                quota_remaining_pct: Some(75),
+                ..TurnUsagePatch::default()
+            }),
+        );
+        let (_, cap_after, _, _) = tr.snapshot_and_subscribe_with_caps();
+        assert_eq!(cap_after.session_usage.turns, 3);
+        assert_eq!(cap_after.session_usage.input_tokens, 22);
+        assert_eq!(cap_after.session_usage.cached_tokens, 3);
+        assert_eq!(cap_after.session_usage.output_tokens, 10);
+        assert_eq!(cap_after.session_usage.quota_remaining_pct, Some(75));
+        assert_eq!(cap_after.session_usage.quota_reset_at, "2026-12-27T18:00:00Z");
+
+        // 3. StagedCandidateSink isolation: late failed-load notifications tagged with
+        //    stale session ID dropped by `retain_session_staged`; empty-capability
+        //    replacement retains reset events & emits authoritative empty snapshots!
+        let live_tr = Arc::new(AcpTranscript::new());
+        live_tr.push_model_info("stale-old-model".to_owned(), vec![], true);
+        live_tr.push_available_commands(vec![SlashCommand {
+            name: "old_cmd".to_owned(),
+            description: String::new(),
+            input_hint: String::new(),
+        }]);
+        let staged = StagedCandidateSink::new();
+        staged.emit_for_session(
+            Some("failed-load-sid"),
+            StructuredEvent::ModelChanged {
+                current_model: "failed-load-model".to_owned(),
+                available_models: vec![],
+            },
+        );
+        staged.emit_for_session(
+            Some("fresh-sid"),
+            StructuredEvent::ModelChanged {
+                current_model: "fresh-new-model".to_owned(),
+                available_models: vec![ModelOption {
+                    id: "fresh-new-model".to_owned(),
+                    name: "Fresh".to_owned(),
+                    description: String::new(),
+                }],
+            },
+        );
+        staged.retain_session_staged("fresh-sid");
+        assert_eq!(live_tr.current_model(), "stale-old-model");
+        staged.publish(Arc::clone(&live_tr), 1);
+        assert_eq!(live_tr.current_model(), "fresh-new-model");
+        // Empty-capability replacement resets both ring & private snapshots cleanly!
+        let empty_staged = StagedCandidateSink::new();
+        empty_staged.publish(Arc::clone(&live_tr), 2);
+        // Generation-1 late invalidation MUST NOT wipe generation-2 published model!
+        live_tr.push_model_info("gen2-model".to_owned(), vec![], true);
+        assert!(
+            !live_tr.invalidate_current_model_for_gen(1),
+            "gen-1 invalidation must be rejected after gen-2 promotion"
+        );
+        assert_eq!(live_tr.current_model(), "gen2-model");
+        let empty_staged2 = StagedCandidateSink::new();
+        empty_staged2.publish(Arc::clone(&live_tr), 3);
+        let (rep_evs, rep_caps, rep_seq, _) = live_tr.snapshot_and_subscribe_with_caps();
+        assert!(rep_caps.current_model.is_empty());
+        assert!(rep_caps.available_commands.is_empty());
+        assert!(rep_evs.iter().rev().take(2).any(|e| matches!(
+            e,
+            AcpAttachEvent::ModelInfo { current_model, available_models, .. }
+                if current_model.is_empty() && available_models.is_empty()
+        )));
+        let priv_evs = rep_caps.into_private_events(rep_seq);
+        assert!(priv_evs.iter().any(|e| matches!(
+            e,
+            AcpAttachEvent::AvailableCommands { commands, .. } if commands.is_empty()
+        )));
+        assert!(priv_evs.iter().any(|e| matches!(
+            e,
+            AcpAttachEvent::ModelInfo { current_model, available_models, .. }
+                if current_model.is_empty() && available_models.is_empty()
+        )));
+
+        // 3b. Untagged & foreign-session capability updates during `session/new` WITHOUT
+        //     any valid overwrite MUST be discarded (zero leakage)!
+        let dir = tempfile::Builder::new().prefix("acp-caps-").tempdir_in("/tmp")?;
+        let leak_script = dir.path().join("mock_leak_filter.py");
+        std::fs::write(
+            &leak_script,
+            r#"import json, sys
+sid = "clean-sid-2"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/load":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32004,"message":"session not found"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        # Send BOTH a foreign-SID command update AND an untagged config_option_update
+        # with NO valid replacement update: BOTH must be dropped!
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"old-missing-sid","update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"late_foreign_cmd"}]}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"rogue_cfg","category":"model","currentValue":"rogue-model","options":[{"value":"rogue-model"}]}]}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid}}) + "\n")
+        sys.stdout.flush()
+"#,
+        )?;
+        let leak_staged = StagedCandidateSink::new();
+        let (_s1_tx, s1_rx) = watch::channel(false);
+        let leak_drv = start_acp_driver(StructuredSpawnSpec {
+            generation: 1,
+            raw_cmd: format!("python3 -u {}", leak_script.display()),
+            workdir: dir.path().to_path_buf(),
+            execution: "leak-filter".to_owned(),
+            home_dir: None,
+            self_token: None,
+            resume_session_id: Some("old-missing-sid".to_owned()),
+            fresh_session: false,
+            sink: leak_staged.clone(),
+            on_log: Arc::new(|_| {}),
+            on_permission_declined: Arc::new(|_| {}),
+            register_candidate: Arc::new(|_| {}),
+            host_shutdown: s1_rx,
+            handshake_timeout: Duration::from_secs(5),
+            cancel_grace: Duration::from_secs(2),
+        })
+        .await?;
+        let leak_live = Arc::new(AcpTranscript::new());
+        leak_staged.publish(Arc::clone(&leak_live), 1);
+        let (_, leak_caps, _, _) = leak_live.snapshot_and_subscribe_with_caps();
+        assert!(
+            leak_caps.available_commands.is_empty(),
+            "foreign-SID command update must be dropped with no valid overwrite: {:?}",
+            leak_caps.available_commands
+        );
+        assert!(
+            leak_caps.current_model.is_empty(),
+            "untagged config_option_update must be dropped with no valid overwrite: {:?}",
+            leak_caps.current_model
+        );
+        assert_eq!(leak_drv.stop_graceful(Duration::from_secs(2)).await, CleanupStatus::Confirmed);
+
+        // 4. Real subprocess ACP driver test: handshake `configOptions` (custom id `"llm_model"`
+        //    plus an overlong 129-byte model ID that MUST be dropped, NOT prefix-truncated!),
+        //    `available_commands_update`, `agent_thought_chunk`, `usage` extraction on prompt reply
+        //    (including explicit all-zero final usage overriding streamed usage!),
+        //    `session/set_model` -> `-32601` fallback to `session/set_config_option` (`configId: "llm_model"`),
+        //    category-less configOptions mismatch, top-level `currentValue` mismatch, and non-fatal `-32602`!
+        let script = dir.path().join("mock_caps.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys
+sid = "caps-sid-1"
+overlong = "m" * 129
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    p = msg.get("params") or {}
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/load":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":p.get("sessionId"),"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"stale_cmd","description":"must be discarded"}]}}}) + "\n")
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32004,"message":"session not found"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"available_commands_update","availableCommands":[{"name":"compact","description":"Compact context"}]}}}) + "\n")
+        sys.stdout.write(json.dumps({
+            "jsonrpc":"2.0","id":rid,"result":{
+                "sessionId": sid,
+                "configOptions":[{
+                    "id":"llm_model","category":"model","currentValue":"model-a",
+                    "options":[
+                        {"value":"model-a","name":"Model A"},
+                        {"value":"model-b","name":"Model B"},
+                        {"value":overlong,"name":"Too Long"}
+                    ]
+                }]
+            }
+        }) + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_model":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32601,"message":"Method not found"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_config_option":
+        if p.get("configId") == "llm_model" and p.get("value") == "model-b":
+            # Omit `category: "model"` to prove target_cfg_id matching works!
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[{"id":"llm_model","currentValue":"model-b","options":[{"value":"model-a","name":"Model A"},{"value":"model-b","name":"Model B"}]}]}}) + "\n")
+        elif p.get("configId") == "llm_model" and p.get("value") == "model-mismatch-nocat":
+            # Category-less mismatch MUST be caught via `pending.fallback_config_id`!
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[{"id":"llm_model","currentValue":"model-b"}]}}) + "\n")
+        elif p.get("configId") == "llm_model" and p.get("value") == "model-mismatch-top":
+            # Top-level `currentValue` mismatch MUST also be caught!
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"currentValue":"model-b"}}) + "\n")
+        elif p.get("configId") == "llm_model" and p.get("value") == "model-mixed-avail":
+            # P1-1: populated `models.availableModels` MUST NOT discard `configOptions.currentValue`!
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"models":{"availableModels":[{"modelId":"model-mixed-avail"}]},"configOptions":[{"id":"llm_model","currentValue":"model-a"}]}}) + "\n")
+        elif p.get("configId") == "llm_model" and p.get("value") == "model-contradict":
+            # P1-1: contradictory authoritative values MUST be rejected and clear active model!
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"models":{"currentModelId":"model-contradict"},"configOptions":[{"id":"llm_model","currentValue":"model-a"}]}}) + "\n")
+        elif p.get("configId") == "llm_model" and p.get("value") == "model-pad":
+            # P2-4: trailing whitespace MUST NOT be trimmed into a matching ID!
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"configOptions":[{"id":"llm_model","currentValue":"model-pad "}]}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"error":{"code":-32602,"message":"unknown model"}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        txt = "".join(b.get("text","") for b in (p.get("prompt") or []) if isinstance(b, dict))
+        if txt == "zero-refusal":
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"usage_update","usage":{"inputTokens":10,"outputTokens":2}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"refusal","usage":{"inputTokens":0,"outputTokens":0}}}) + "\n")
+        elif txt == "quota-only":
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"usage_update","usage":{"inputTokens":10,"outputTokens":4}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"quotaRemainingPct":80}}}) + "\n")
+        else:
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"thinking step"}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"usage_update","usage":{"inputTokens":10,"outputTokens":2}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}) + "\n")
+            sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"stopReason":"end_turn","usage":{"inputTokens":15,"cachedReadTokens":5,"outputTokens":7}}}) + "\n")
+        sys.stdout.flush()
+"#,
+        )?;
+        let staged_sub = StagedCandidateSink::new();
+        let (_shut_tx, shut_rx) = watch::channel(false);
+        let drv = start_acp_driver(StructuredSpawnSpec {
+            generation: 1,
+            raw_cmd: format!("python3 -u {}", script.display()),
+            workdir: dir.path().to_path_buf(),
+            execution: "caps-test".to_owned(),
+            home_dir: None,
+            self_token: None,
+            resume_session_id: Some("old-missing-sid".to_owned()),
+            fresh_session: false,
+            sink: staged_sub.clone(),
+            on_log: Arc::new(|_| {}),
+            on_permission_declined: Arc::new(|_| {}),
+            register_candidate: Arc::new(|_| {}),
+            host_shutdown: shut_rx,
+            handshake_timeout: Duration::from_secs(5),
+            cancel_grace: Duration::from_secs(2),
+        })
+        .await?;
+        let live_sub = Arc::new(AcpTranscript::new());
+        staged_sub.publish(Arc::clone(&live_sub), 1);
+        let (_, caps1, _, _) = live_sub.snapshot_and_subscribe_with_caps();
+        assert_eq!(caps1.current_model, "model-a");
+        assert_eq!(
+            caps1.available_models.len(),
+            2,
+            "129-byte overlong model ID MUST be dropped, never prefix-truncated: {:?}",
+            caps1.available_models
+        );
+        assert_eq!(caps1.available_commands.len(), 1);
+        assert_eq!(
+            caps1.available_commands[0].name, "compact",
+            "stale failed-load command MUST be discarded before fallback"
+        );
+
+        let switched = drv.set_model("model-b".to_owned()).await?;
+        assert_eq!(switched, "model-b");
+        assert_eq!(live_sub.current_model(), "model-b");
+
+        let bad_err = drv
+            .set_model("does-not-exist".to_owned())
+            .await
+            .err()
+            .ok_or("unknown model must fail")?;
+        assert_eq!(bad_err.code(), "acp_rpc_error");
+        assert!(drv.is_alive(), "non-fatal RPC error must keep ACP session alive");
+
+        // Category-less configOptions mismatch AND top-level `currentValue` mismatch MUST BOTH fail!
+        let mm_nocat = drv
+            .set_model("model-mismatch-nocat".to_owned())
+            .await
+            .err()
+            .ok_or("category-less mismatched currentValue must fail reconciliation")?;
+        assert_eq!(mm_nocat.code(), "acp_rpc_error");
+        assert_eq!(live_sub.current_model(), "model-b");
+        let mm_top = drv
+            .set_model("model-mismatch-top".to_owned())
+            .await
+            .err()
+            .ok_or("top-level mismatched currentValue must fail reconciliation")?;
+        assert_eq!(mm_top.code(), "acp_rpc_error");
+        assert_eq!(live_sub.current_model(), "model-b");
+
+        // P1-1: populated `models.availableModels` alongside mismatched `configOptions.currentValue`
+        // MUST reject the requested model and reconcile to `model-a`!
+        let mm_mixed = drv
+            .set_model("model-mixed-avail".to_owned())
+            .await
+            .err()
+            .ok_or("mixed availableModels + mismatched configOptions.currentValue must fail")?;
+        assert_eq!(mm_mixed.code(), "acp_rpc_error");
+        assert_eq!(live_sub.current_model(), "model-a");
+
+        // P1-1: contradictory authoritative values MUST fail and clear active model to unresolved!
+        let mm_contra = drv
+            .set_model("model-contradict".to_owned())
+            .await
+            .err()
+            .ok_or("contradictory models.currentModelId vs configOptions.currentValue must fail")?;
+        assert_eq!(mm_contra.code(), "acp_rpc_error");
+        assert_eq!(live_sub.current_model(), "");
+
+        // Re-select `model-b` cleanly, then prove P2-4: whitespace-padded `"model-pad "`
+        // MUST NOT trim to `"model-pad"` and MUST fail as unresolved!
+        assert_eq!(drv.set_model("model-b".to_owned()).await?, "model-b");
+        let mm_pad = drv
+            .set_model("model-pad".to_owned())
+            .await
+            .err()
+            .ok_or("whitespace-padded currentValue must fail without trimming")?;
+        assert_eq!(mm_pad.code(), "acp_rpc_error");
+        assert_eq!(live_sub.current_model(), "");
+        assert_eq!(drv.set_model("model-b".to_owned()).await?, "model-b");
+
+        let rpc = drv.allocate_turn_seq();
+        drv.register_turn(rpc);
+        let out = drv
+            .submit_turn(SubmitTurn {
+                turn_id: "t-1-caps".to_owned(),
+                rpc_id: rpc,
+                origin: crate::structured::TurnOrigin::Human,
+                source: "human".to_owned(),
+                text: "hi".to_owned(),
+            })
+            .await;
+        match out {
+            TurnOutcome::Completed { stop_reason, usage } => {
+                assert_eq!(stop_reason, "end_turn");
+                let u = usage.ok_or("expected authoritative usage in Completed")?;
+                assert_eq!(
+                    (u.input_tokens, u.cached_tokens, u.output_tokens),
+                    (Some(15), Some(5), Some(7))
+                );
+                live_sub.commit_completed_turn_usage("t-1-caps", Some(u));
+            }
+            other => return Err(format!("unexpected turn outcome: {other:?}").into()),
+        }
+        // Explicit all-zero final usage on `refusal` MUST override earlier streamed 10 tokens!
+        let rpc_zero = drv.allocate_turn_seq();
+        drv.register_turn(rpc_zero);
+        let out_zero = drv
+            .submit_turn(SubmitTurn {
+                turn_id: "t-1-zero".to_owned(),
+                rpc_id: rpc_zero,
+                origin: crate::structured::TurnOrigin::Human,
+                source: "human".to_owned(),
+                text: "zero-refusal".to_owned(),
+            })
+            .await;
+        match out_zero {
+            TurnOutcome::Completed { stop_reason, usage } => {
+                assert_eq!(stop_reason, "refusal");
+                let u = usage.ok_or("explicit zero usage must be preserved as Some(0,0)")?;
+                assert_eq!(
+                    (u.input_tokens, u.cached_tokens, u.output_tokens),
+                    (Some(0), None, Some(0))
+                );
+                live_sub.commit_completed_turn_usage("t-1-zero", Some(u));
+            }
+            other => return Err(format!("unexpected zero-refusal outcome: {other:?}").into()),
+        }
+        // P2-3: quota-only final usage MUST preserve earlier streamed (10, 4) tokens!
+        let rpc_quota = drv.allocate_turn_seq();
+        drv.register_turn(rpc_quota);
+        let out_quota = drv
+            .submit_turn(SubmitTurn {
+                turn_id: "t-1-quota".to_owned(),
+                rpc_id: rpc_quota,
+                origin: crate::structured::TurnOrigin::Human,
+                source: "human".to_owned(),
+                text: "quota-only".to_owned(),
+            })
+            .await;
+        match out_quota {
+            TurnOutcome::Completed { stop_reason, usage } => {
+                assert_eq!(stop_reason, "end_turn");
+                let u = usage.ok_or("quota-only usage must be preserved")?;
+                assert_eq!(
+                    (u.input_tokens, u.output_tokens, u.quota_remaining_pct),
+                    (None, None, Some(80))
+                );
+                live_sub.commit_completed_turn_usage("t-1-quota", Some(u));
+            }
+            other => return Err(format!("unexpected quota-only outcome: {other:?}").into()),
+        }
+        let (evs, caps2, _, _) = live_sub.snapshot_and_subscribe_with_caps();
+        assert!(
+            evs.iter()
+                .any(|e| matches!(e, AcpAttachEvent::ThoughtChunk { text, .. } if text == "thinking step"))
+        );
+        assert_eq!(caps2.session_usage.turns, 3);
+        assert_eq!(
+            caps2.session_usage.input_tokens, 25,
+            "15 + 0 (refusal) + 10 (preserved streamed on quota-only) = 25"
+        );
+        assert_eq!(caps2.session_usage.cached_tokens, 5);
+        assert_eq!(
+            caps2.session_usage.output_tokens, 11,
+            "7 + 0 (refusal) + 4 (preserved streamed on quota-only) = 11"
+        );
+        assert_eq!(caps2.session_usage.quota_remaining_pct, Some(80));
+
+        assert_eq!(drv.stop_graceful(Duration::from_secs(2)).await, CleanupStatus::Confirmed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn set_model_timeout_pauses_while_frozen_and_marks_dead_before_reply()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::Builder::new().prefix("acp-sm-freeze-").tempdir_in("/tmp")?;
+        let script = dir.path().join("mock_hang_set_model.py");
+        std::fs::write(
+            &script,
+            r#"import json, sys, time
+sid = "sm-freeze-sid"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":False}}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/set_model":
+        # Deliberately never reply so freeze-aware timeout governs resolution.
+        time.sleep(60)
+"#,
+        )?;
+        let staged = StagedCandidateSink::new();
+        let (_shut_tx, shut_rx) = watch::channel(false);
+        let drv = start_acp_driver(StructuredSpawnSpec {
+            generation: 1,
+            raw_cmd: format!("python3 -u {}", script.display()),
+            workdir: dir.path().to_path_buf(),
+            execution: "sm-freeze-test".to_owned(),
+            home_dir: None,
+            self_token: None,
+            resume_session_id: None,
+            fresh_session: true,
+            sink: staged,
+            on_log: Arc::new(|_| {}),
+            on_permission_declined: Arc::new(|_| {}),
+            register_candidate: Arc::new(|_| {}),
+            host_shutdown: shut_rx,
+            handshake_timeout: Duration::from_secs(5),
+            cancel_grace: Duration::from_secs(2),
+        })
+        .await?;
+
+        let drv_call = Arc::clone(&drv);
+        let mut handle = tokio::spawn(async move { drv_call.set_model("hang-model".to_owned()).await });
+        // Give the actor a short moment to dispatch `session/set_model` and arm the deadline.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(drv.pause_group()?, "pause_group must succeed while live");
+
+        // Remain frozen past the full `ACP_SET_MODEL_TIMEOUT` (5s): timeout MUST NOT fire!
+        tokio::time::sleep(ACP_SET_MODEL_TIMEOUT + Duration::from_millis(400)).await;
+        assert!(
+            !handle.is_finished(),
+            "set_model timeout must stay paused while session group is frozen"
+        );
+        assert!(drv.is_alive(), "frozen session must remain alive while deadline is paused");
+
+        // Unfreeze and verify timeout fires cleanly with `is_alive() == false` BEFORE resolution.
+        assert!(drv.resume_group()?, "resume_group must succeed while live");
+        let res = tokio::time::timeout(
+            ACP_SET_MODEL_TIMEOUT + Duration::from_secs(3),
+            &mut handle,
+        )
+        .await??;
+        let err = res.err().ok_or("hanging set_model must fail with acp_rpc_timeout")?;
+        assert_eq!(err.code(), "acp_rpc_timeout");
+        assert!(
+            !drv.is_alive(),
+            "is_alive() must already be false before set_model timeout resolves"
+        );
+        assert_eq!(drv.stop_graceful(Duration::from_secs(2)).await, CleanupStatus::Confirmed);
         Ok(())
     }
 }

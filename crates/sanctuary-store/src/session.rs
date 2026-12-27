@@ -576,6 +576,159 @@ pub fn resolve_home_dir(dir: &Path, create: bool) -> Result<Option<PathBuf>, Sto
 /// until operator clearance.
 const CUSTODY_UNRESOLVED_FILE: &str = "custody.unresolved";
 
+/// Read-only cross-root ownership and custody status for an alternate
+/// default-home session directory (`HS-ACP-010`, `DIR-259`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AlternateDirStatus {
+    /// Directory is absent, cleanly inactive `0700` (no held lock, no custody),
+    /// or a verified legacy `0770` socket-only directory (only `host.sock` /
+    /// `runner.sock` Unix sockets owned by euid, ZERO lock/state/custody files).
+    Clear,
+    /// An exclusive `host.lock` or `.host.lock.init` flock is actively held.
+    LockHeld,
+    /// `custody.unresolved` is present or unreadable/tampered.
+    CustodyUnresolved,
+}
+
+fn probe_lock_file_in_dir(dir: &PrivateDirHandle, name: &str) -> Result<bool, StoreError> {
+    let file = match dir.open(name, OFlags::RDONLY) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(StoreError::StateLockUnavailable(error)),
+    };
+    let nlink = private_leaf_meta(&file)
+        .map_err(|_| StoreError::InvalidStateLock)?
+        .ok_or(StoreError::InvalidStateLock)?;
+    if nlink == 2 {
+        let peer_name = if name == "host.lock" {
+            LOCK_INIT_NAME
+        } else {
+            "host.lock"
+        };
+        let peer = dir
+            .open(peer_name, OFlags::RDONLY)
+            .map_err(|_| StoreError::InvalidStateLock)?;
+        if !same_private_inode(&file, &peer).map_err(|_| StoreError::InvalidStateLock)? {
+            return Err(StoreError::InvalidStateLock);
+        }
+    } else if nlink != 1 {
+        return Err(StoreError::InvalidStateLock);
+    }
+    match Flock::lock(file, FlockArg::LockSharedNonblock) {
+        Ok(_probe) => Ok(false),
+        Err((_, Errno::EWOULDBLOCK)) => Ok(true),
+        Err((_, error)) => Err(StoreError::StateLockUnavailable(error.into())),
+    }
+}
+
+/// Probes an alternate default-home session directory through one verified
+/// `O_DIRECTORY | O_NOFOLLOW` descriptor (`HS-ACP-010`, `DIR-259`).
+///
+/// - Keeps `SessionStore::open` strictly `0700`.
+/// - On `0700` directories: checks both `host.lock`/`.host.lock.init` flock
+///   ownership and `custody.unresolved` fail-closed.
+/// - On legacy `0770` shared-socket directories: verifies through the directory
+///   descriptor that `custody.unresolved`, `host.lock`, `.host.lock.init`, and
+///   ALL state/journal files are absent (only `host.sock`/`runner.sock` Unix
+///   sockets owned by current euid are permitted); any held lock returns
+///   `LockHeld`, any custody file returns `CustodyUnresolved`, and any other
+///   file/mode/symlink fails closed with `StateDirectoryNotPrivate`.
+pub fn probe_alternate_session_dir(state_dir: &Path) -> Result<AlternateDirStatus, StoreError> {
+    use rustix::fs::{AtFlags, Mode as RMode, OFlags as ROFlags};
+
+    if !state_dir.is_absolute() {
+        return Err(StoreError::InvalidStateDirectory);
+    }
+    let trimmed = trim_trailing_slashes(state_dir);
+    match fs::symlink_metadata(&trimmed) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(AlternateDirStatus::Clear),
+        Err(_) => return Err(StoreError::StateDirectoryNotPrivate),
+        Ok(m) if m.file_type().is_symlink() => return Err(StoreError::StateDirectoryNotPrivate),
+        Ok(_) => {}
+    }
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&trimmed)
+        .map_err(|_| StoreError::StateDirectoryNotPrivate)?;
+    let dir_fd: OwnedFd = opened.into();
+    let euid = geteuid().as_raw();
+    let meta = fstat(dir_fd.as_raw_fd()).map_err(|_| StoreError::StateDirectoryNotPrivate)?;
+    if meta.st_mode & libc::S_IFMT != libc::S_IFDIR || meta.st_uid != euid {
+        return Err(StoreError::StateDirectoryNotPrivate);
+    }
+    let mode = meta.st_mode & 0o7777;
+    if mode == 0o700 {
+        let dir = PrivateDirHandle(dir_fd);
+        if probe_lock_file_in_dir(&dir, "host.lock")?
+            || probe_lock_file_in_dir(&dir, LOCK_INIT_NAME)?
+        {
+            return Ok(AlternateDirStatus::LockHeld);
+        }
+        return match dir.check_destination(CUSTODY_UNRESOLVED_FILE, None) {
+            Ok(false) => Ok(AlternateDirStatus::Clear),
+            Ok(true) | Err(_) => Ok(AlternateDirStatus::CustodyUnresolved),
+        };
+    }
+    if mode != 0o770 {
+        return Err(StoreError::StateDirectoryNotPrivate);
+    }
+
+    // Legacy `0770` shared-socket-only directory verification via verified `dir_fd`.
+    match rustix::fs::openat(
+        &dir_fd,
+        CUSTODY_UNRESOLVED_FILE,
+        ROFlags::RDONLY | ROFlags::NOFOLLOW | ROFlags::NONBLOCK | ROFlags::CLOEXEC,
+        RMode::empty(),
+    ) {
+        Err(rustix::io::Errno::NOENT) => {}
+        Ok(_) | Err(_) => return Ok(AlternateDirStatus::CustodyUnresolved),
+    }
+
+    for lock_name in ["host.lock", LOCK_INIT_NAME] {
+        match rustix::fs::openat(
+            &dir_fd,
+            lock_name,
+            ROFlags::RDONLY | ROFlags::NOFOLLOW | ROFlags::NONBLOCK | ROFlags::CLOEXEC,
+            RMode::empty(),
+        ) {
+            Err(rustix::io::Errno::NOENT) => {}
+            Ok(fd) => {
+                let file = File::from(fd);
+                return match Flock::lock(file, FlockArg::LockSharedNonblock) {
+                    Err((_, Errno::EWOULDBLOCK)) => Ok(AlternateDirStatus::LockHeld),
+                    _ => Err(StoreError::StateDirectoryNotPrivate),
+                };
+            }
+            Err(_) => return Err(StoreError::StateDirectoryNotPrivate),
+        }
+    }
+
+    // Enumerate directly through the verified `O_DIRECTORY | O_NOFOLLOW`
+    // descriptor (zero pathname reopen, zero TOCTOU, `HS-ACP-010`).
+    let iter_fd = dir_fd
+        .try_clone()
+        .map_err(|_| StoreError::StateDirectoryNotPrivate)?;
+    let mut dir_iter =
+        nix::dir::Dir::from(iter_fd).map_err(|_| StoreError::StateDirectoryNotPrivate)?;
+    for entry in dir_iter.iter() {
+        let entry = entry.map_err(|_| StoreError::StateDirectoryNotPrivate)?;
+        let name = entry.file_name().to_bytes();
+        if name == b"." || name == b".." {
+            continue;
+        }
+        if name != b"host.sock" && name != b"runner.sock" {
+            return Err(StoreError::StateDirectoryNotPrivate);
+        }
+        let st = rustix::fs::statat(&dir_fd, entry.file_name(), AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|_| StoreError::StateDirectoryNotPrivate)?;
+        if (st.st_mode as libc::mode_t) & libc::S_IFMT != libc::S_IFSOCK || st.st_uid != euid {
+            return Err(StoreError::StateDirectoryNotPrivate);
+        }
+    }
+    Ok(AlternateDirStatus::Clear)
+}
+
 /// Checks whether `state_dir` carries an unresolved custody interlock without
 /// acquiring `host.lock` (used by cross-root admission checks under the
 /// cross-root admission lock, `HS-ACP-010`). Fails closed if `state_dir`
@@ -1394,6 +1547,84 @@ mod tests {
             .err()
             .ok_or("uncleaned pre-spawn custody must block SessionStore::open")?;
         assert_eq!(err.as_code(), "acp_cleanup_failed");
+        Ok(())
+    }
+
+    #[test]
+    fn probe_alternate_session_dir_handles_legacy_0770_socket_only_and_fails_closed()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::os::unix::net::UnixListener;
+
+        let tmp = tempfile::Builder::new().prefix("alt-probe-").tempdir_in("/tmp")?;
+
+        // 1. Missing dir -> Clear.
+        assert_eq!(
+            probe_alternate_session_dir(&tmp.path().join("absent"))?,
+            AlternateDirStatus::Clear
+        );
+
+        // 2. Clean legacy `0770` socket-only dir (empty or with stale `host.sock`) -> Clear!
+        let sock_dir = tmp.path().join("legacy-0770");
+        fs::create_dir(&sock_dir)?;
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o770))?;
+        assert_eq!(probe_alternate_session_dir(&sock_dir)?, AlternateDirStatus::Clear);
+        let sock_path = sock_dir.join("host.sock");
+        let listener = UnixListener::bind(&sock_path)?;
+        drop(listener);
+        assert_eq!(probe_alternate_session_dir(&sock_dir)?, AlternateDirStatus::Clear);
+
+        // 3. `0770` dir with `custody.unresolved` -> CustodyUnresolved!
+        fs::write(sock_dir.join(CUSTODY_UNRESOLVED_FILE), b"gen=1\n")?;
+        assert_eq!(
+            probe_alternate_session_dir(&sock_dir)?,
+            AlternateDirStatus::CustodyUnresolved
+        );
+        fs::remove_file(sock_dir.join(CUSTODY_UNRESOLVED_FILE))?;
+
+        // 4. `0770` dir with locked `.host.lock.init` -> LockHeld!
+        let init_file = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(sock_dir.join(LOCK_INIT_NAME))?;
+        let held = Flock::lock(init_file, FlockArg::LockExclusiveNonblock)
+            .map_err(|(_, e)| io::Error::from(e))?;
+        assert_eq!(
+            probe_alternate_session_dir(&sock_dir)?,
+            AlternateDirStatus::LockHeld
+        );
+        drop(held);
+        // Unlocked `.host.lock.init` in `0770` -> fail-closed StateDirectoryNotPrivate!
+        assert!(matches!(
+            probe_alternate_session_dir(&sock_dir),
+            Err(StoreError::StateDirectoryNotPrivate)
+        ));
+        fs::remove_file(sock_dir.join(LOCK_INIT_NAME))?;
+
+        // 5. `0770` dir with `state.pending` or `state.json` -> fail-closed!
+        fs::write(sock_dir.join("state.pending"), b"{}\n")?;
+        assert!(matches!(
+            probe_alternate_session_dir(&sock_dir),
+            Err(StoreError::StateDirectoryNotPrivate)
+        ));
+        fs::remove_file(sock_dir.join("state.pending"))?;
+
+        // 6. Regular file masquerading as `host.sock` in `0770` -> fail-closed!
+        fs::remove_file(&sock_path)?;
+        fs::write(&sock_path, b"not-a-socket")?;
+        assert!(matches!(
+            probe_alternate_session_dir(&sock_dir),
+            Err(StoreError::StateDirectoryNotPrivate)
+        ));
+        fs::remove_file(&sock_path)?;
+
+        // 7. World-accessible `0755` dir -> fail-closed!
+        fs::set_permissions(&sock_dir, fs::Permissions::from_mode(0o755))?;
+        assert!(matches!(
+            probe_alternate_session_dir(&sock_dir),
+            Err(StoreError::StateDirectoryNotPrivate)
+        ));
         Ok(())
     }
 }

@@ -36,6 +36,7 @@ pub struct TerminalSanitizer {
     single_line: bool,
     state: ScanState,
     seq_bytes: usize,
+    pending_cr: bool,
 }
 
 impl TerminalSanitizer {
@@ -44,22 +45,51 @@ impl TerminalSanitizer {
             single_line,
             state: ScanState::Ground,
             seq_bytes: 0,
+            pending_cr: false,
         }
     }
 
     pub fn push(&mut self, chunk: &str) -> String {
+        self.push_with_taint(chunk).0
+    }
+
+    /// Sanitizes `chunk` and returns `(sanitized, tainted)` where `tainted` is
+    /// `true` if ANY escape sequence, C0 control (other than `\n`, `\t`, or `\r`
+    /// immediately preceding `\n`), bare `\r`, `DEL`, C1 control, or Unicode bidi
+    /// control was stripped, OR if the sanitizer entered or exited in a non-Ground
+    /// escape state (`DIR-259` strict OSC 8 anti-manufacturing guard).
+    pub fn push_with_taint(&mut self, chunk: &str) -> (String, bool) {
         let mut out = String::with_capacity(chunk.len());
+        let mut tainted = self.state != ScanState::Ground;
         for ch in chunk.chars() {
-            self.feed_char(ch, &mut out);
+            if self.feed_char(ch, &mut out) {
+                tainted = true;
+            }
         }
-        out
+        if self.state != ScanState::Ground {
+            tainted = true;
+        }
+        (out, tainted)
     }
 
     /// Discards any incomplete trailing escape sequence cleanly and resets to `Ground`.
     pub fn finish(&mut self) -> String {
+        self.finish_with_taint().0
+    }
+
+    /// Finishes the stream and reports whether an incomplete escape sequence or
+    /// trailing bare `\r` was discarded.
+    pub fn finish_with_taint(&mut self) -> (String, bool) {
+        let tainted = self.state != ScanState::Ground || self.pending_cr;
         self.state = ScanState::Ground;
         self.seq_bytes = 0;
-        String::new()
+        self.pending_cr = false;
+        (String::new(), tainted)
+    }
+
+    /// Returns `true` when currently mid-escape (outside `Ground`).
+    pub fn in_escape_state(&self) -> bool {
+        self.state != ScanState::Ground
     }
 
     fn enter(&mut self, next: ScanState) {
@@ -78,14 +108,34 @@ impl TerminalSanitizer {
         }
     }
 
-    fn feed_char(&mut self, ch: char, out: &mut String) {
+    fn feed_char(&mut self, ch: char, out: &mut String) -> bool {
         let code = ch as u32;
+        let mut tainted = false;
+        if self.pending_cr {
+            self.pending_cr = false;
+            if !(self.state == ScanState::Ground && ch == '\n') {
+                // Bare `\r` not immediately followed by `\n` (e.g. `https://exa\rmple.org`).
+                tainted = true;
+            }
+        }
         match self.state {
             ScanState::Ground => match ch {
-                '\x1b' => self.enter(ScanState::Esc),
-                '\u{009B}' => self.enter(ScanState::Csi),
-                '\u{009D}' => self.enter(ScanState::Osc),
-                '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => self.enter(ScanState::Str),
+                '\x1b' => {
+                    tainted = true;
+                    self.enter(ScanState::Esc);
+                }
+                '\u{009B}' => {
+                    tainted = true;
+                    self.enter(ScanState::Csi);
+                }
+                '\u{009D}' => {
+                    tainted = true;
+                    self.enter(ScanState::Osc);
+                }
+                '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                    tainted = true;
+                    self.enter(ScanState::Str);
+                }
                 '\n' => {
                     if self.single_line {
                         out.push(' ');
@@ -94,38 +144,42 @@ impl TerminalSanitizer {
                     }
                 }
                 '\t' => {
-                    if self.single_line {
-                        out.push(' ');
-                    } else {
-                        out.push_str("    ");
-                    }
+                    out.push_str("    ");
                 }
-                '\r' => {}
-                _ if is_stripped_control_or_bidi(code) => {}
+                '\r' => {
+                    self.pending_cr = true;
+                }
+                _ if is_stripped_control_or_bidi(code) => {
+                    tainted = true;
+                }
                 _ => out.push(ch),
             },
-            ScanState::Esc => match ch {
-                '[' => self.enter(ScanState::Csi),
-                ']' => self.enter(ScanState::Osc),
-                'P' | 'X' | '^' | '_' => self.enter(ScanState::Str),
-                '\x1b' => self.enter(ScanState::Esc),
-                '\x20'..='\x2f' => {
-                    self.state = ScanState::EscInter;
-                    let _ = self.advance_escape(ch);
+            ScanState::Esc => {
+                tainted = true;
+                match ch {
+                    '[' => self.enter(ScanState::Csi),
+                    ']' => self.enter(ScanState::Osc),
+                    'P' | 'X' | '^' | '_' => self.enter(ScanState::Str),
+                    '\x1b' => self.enter(ScanState::Esc),
+                    '\x20'..='\x2f' => {
+                        self.state = ScanState::EscInter;
+                        let _ = self.advance_escape(ch);
+                    }
+                    '\x30'..='\x7e' => {
+                        // Complete 2-byte ESC sequence (e.g. `ESC c`, `ESC 7`, `ESC M`).
+                        self.state = ScanState::Ground;
+                        self.seq_bytes = 0;
+                    }
+                    _ => {
+                        // Bare ESC followed by control/non-ASCII: drop ESC and re-process `ch`.
+                        self.state = ScanState::Ground;
+                        self.seq_bytes = 0;
+                        let _ = self.feed_char(ch, out);
+                    }
                 }
-                '\x30'..='\x7e' => {
-                    // Complete 2-byte ESC sequence (e.g. `ESC c`, `ESC 7`, `ESC M`).
-                    self.state = ScanState::Ground;
-                    self.seq_bytes = 0;
-                }
-                _ => {
-                    // Bare ESC followed by control/non-ASCII: drop ESC and re-process `ch`.
-                    self.state = ScanState::Ground;
-                    self.seq_bytes = 0;
-                    self.feed_char(ch, out);
-                }
-            },
+            }
             ScanState::EscInter => {
+                tainted = true;
                 if ('\x20'..='\x2f').contains(&ch) {
                     let _ = self.advance_escape(ch);
                 } else if ('\x30'..='\x7e').contains(&ch) {
@@ -134,10 +188,11 @@ impl TerminalSanitizer {
                 } else {
                     self.state = ScanState::Ground;
                     self.seq_bytes = 0;
-                    self.feed_char(ch, out);
+                    let _ = self.feed_char(ch, out);
                 }
             }
             ScanState::Csi => {
+                tainted = true;
                 if ch == '\x1b' {
                     self.enter(ScanState::Esc);
                 } else if matches!(ch, '\x18' | '\x1a') || ('\x40'..='\x7e').contains(&ch) {
@@ -148,6 +203,7 @@ impl TerminalSanitizer {
                 }
             }
             ScanState::Osc => {
+                tainted = true;
                 if ch == '\x07' || ch == '\u{009C}' || matches!(ch, '\x18' | '\x1a') {
                     self.state = ScanState::Ground;
                     self.seq_bytes = 0;
@@ -159,6 +215,7 @@ impl TerminalSanitizer {
                 }
             }
             ScanState::Str => {
+                tainted = true;
                 if ch == '\u{009C}' || matches!(ch, '\x18' | '\x1a') {
                     self.state = ScanState::Ground;
                     self.seq_bytes = 0;
@@ -170,6 +227,7 @@ impl TerminalSanitizer {
                 }
             }
             ScanState::StrEsc { osc } => {
+                tainted = true;
                 if ch == '\\' {
                     self.state = ScanState::Ground;
                     self.seq_bytes = 0;
@@ -186,6 +244,7 @@ impl TerminalSanitizer {
                 }
             }
         }
+        tainted
     }
 }
 
@@ -205,8 +264,9 @@ fn is_stripped_control_or_bidi(code: u32) -> bool {
 }
 
 /// Sanitizes an untrusted string for safe terminal rendering (`single_line = false`
-/// preserves `\n` for transcript bodies; `single_line = true` flattens `\n`/`\t`
-/// to single spaces for status bars, badges, and tool titles).
+/// preserves `\n` for transcript bodies; `single_line = true` flattens `\n`
+/// to a single space for status bars, badges, and tool titles; `\t` expands
+/// to 4 spaces in both modes per `HS-ACP-009`).
 pub fn sanitize_terminal_text(input: &str, single_line: bool) -> String {
     let mut san = TerminalSanitizer::new(single_line);
     let mut out = san.push(input);
@@ -252,7 +312,7 @@ mod tests {
             "D\tE\r\nF"
         );
         assert_eq!(sanitize_terminal_text(hostile, false), "ABCD    E\nF");
-        assert_eq!(sanitize_terminal_text(hostile, true), "ABCD E F");
+        assert_eq!(sanitize_terminal_text(hostile, true), "ABCD    E F");
     }
 
     #[test]
