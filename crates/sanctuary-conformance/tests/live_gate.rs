@@ -51,8 +51,19 @@ fn resolve_rust_binary(tmp_dir: &std::path::Path) -> Result<PathBuf, Box<dyn std
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("cargo"));
-    // Build inside an invocation-private target directory under `tmp_dir` so
-    // no concurrent Cargo writer can ever swap or overwrite the verified binary.
+    // Prefer the sibling `curator-host` freshly prebuilt in the same profile
+    // directory (guaranteed by `proof-tree` `prebuild_bins_crates` and
+    // workspace `nextest`), snapshotting it to an invocation-private copy under
+    // `tmp_dir` so no concurrent writer can swap it and without invoking a
+    // nested `cargo build` (avoiding `.cargo-lock` contention and cold >60s
+    // libtest rebuilds). Fall back to an isolated `tmp_dir/rust-target` build
+    // only when invoked standalone without a prebuilt sibling.
+    let sibling = dir.join("curator-host");
+    if sibling.is_file() {
+        let isolated_bin = tmp_dir.join("curator-host-live");
+        std::fs::copy(&sibling, &isolated_bin)?;
+        return Ok(isolated_bin);
+    }
     let isolated_target = tmp_dir.join("rust-target");
     let mut cmd = Command::new(cargo);
     cmd.args([
@@ -107,7 +118,9 @@ fn resolve_rust_binary(tmp_dir: &std::path::Path) -> Result<PathBuf, Box<dyn std
     }
     let path = built.ok_or("cargo did not report a built curator-host executable artifact")?;
     if path.is_file() {
-        return Ok(path);
+        let isolated_bin = tmp_dir.join("curator-host-live");
+        std::fs::copy(&path, &isolated_bin)?;
+        return Ok(isolated_bin);
     }
     Err(format!(
         "cargo reported curator-host executable missing on disk: {}",

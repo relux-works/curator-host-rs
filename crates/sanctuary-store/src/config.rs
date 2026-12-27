@@ -217,9 +217,23 @@ pub fn save_global_config(
     config: &GlobalConfig,
 ) -> Result<(), StoreError> {
     let config = normalize_config(config.clone())?;
-    let mut raw = to_go_json_pretty(&config).map_err(|_| StoreError::StateCorrupt)?;
-    raw.push('\n');
     let dir = home_dir.as_ref();
+    let existing_ui = read_home_file(dir, "config.json")?
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|mut val| val.as_object_mut().and_then(|m| m.remove("ui")));
+    let mut raw = if let Some(ui) = existing_ui {
+        let mut obj = serde_json::to_value(&config).map_err(|_| StoreError::StateCorrupt)?;
+        if let Some(map) = obj.as_object_mut() {
+            map.insert("ui".to_owned(), ui);
+        }
+        to_go_json_pretty(&obj).map_err(|_| StoreError::StateCorrupt)?
+    } else {
+        to_go_json_pretty(&config).map_err(|_| StoreError::StateCorrupt)?
+    };
+    raw.push('\n');
+    if raw.len() > MAX_FRAME_BYTES {
+        return Err(StoreError::StateCapacityExceeded);
+    }
     write_home(dir, "config.json", raw.as_bytes())
 }
 
@@ -283,5 +297,37 @@ pub fn remove_frozen_tmux(home_dir: impl AsRef<Path>) -> Result<(), StoreError> 
         Ok(()) => sync_directory(&resolved),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(StoreError::StateWriteFailed(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn save_global_config_preserves_existing_ui_object() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let home = dir.path().join("home");
+        fs::create_dir_all(&home)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&home, fs::Permissions::from_mode(0o700))?;
+        }
+        let cfg_path = home.join("config.json");
+        fs::write(
+            &cfg_path,
+            r#"{"default_access":"local","max_access":"remote","ui":{"preset":"light","max_input_rows":7}}"#,
+        )?;
+        let mut cfg = load_global_config(&home)?;
+        cfg.features.interactive_detach_key = "ctrl-a d".to_owned();
+        save_global_config(&home, &cfg)?;
+
+        let saved: serde_json::Value = serde_json::from_slice(&fs::read(&cfg_path)?)?;
+        assert_eq!(saved["ui"]["preset"], "light");
+        assert_eq!(saved["ui"]["max_input_rows"], 7);
+        let reloaded = load_global_config(&home)?;
+        assert_eq!(reloaded.features.interactive_detach_key, "ctrl-a d");
+        Ok(())
     }
 }

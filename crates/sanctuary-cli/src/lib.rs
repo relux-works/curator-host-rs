@@ -11,6 +11,7 @@ pub mod duration;
 mod help;
 mod host;
 pub mod terminal;
+pub mod ui_theme;
 pub use commands::{run, up_utf8_error};
 
 #[derive(Debug)]

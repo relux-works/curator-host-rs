@@ -104,7 +104,7 @@ fn top_level_value_flags(command: &str) -> Option<&'static str> {
         "observe" => Some("home execution session socket timeout remote identity server-key known-hosts offset"),
         "enqueue" | "send" => Some("home execution session socket timeout remote identity server-key known-hosts id ref prompt coalesce-key"),
         "switch-mode" => Some("home execution session socket timeout mode interactive-backend"),
-        "attach" => Some("home execution session socket timeout detach-key"),
+        "attach" => Some("home execution session socket timeout detach-key ui-theme ui-config"),
         "freeze" | "unfreeze" => Some("home execution session socket timeout except reason"),
         "tls-fingerprint" => Some("home"),
         "version" => Some(""),
@@ -265,7 +265,7 @@ pub(crate) fn render_subcommand_help(
             "Usage: curator-host switch-mode --execution {execution} --mode headless|interactive [--interactive-backend native|tmux]\n"
         ),
         ("attach", None) => format!(
-            "Usage: curator-host attach --execution {execution} [--detach-key 'ctrl-] d']\n"
+            "Usage: curator-host attach --execution {execution} [--detach-key 'ctrl-] d'] [--ui-theme antigravity-dark|high-contrast|light|mono] [--ui-config FILE]\n"
         ),
         ("freeze" | "unfreeze", None) => format!(
             "Usage: curator-host {command} (--execution {execution} | --all [--except SEAT,...]) [--reason TEXT] [--include-tmux]\n"

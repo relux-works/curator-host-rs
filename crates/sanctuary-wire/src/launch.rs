@@ -123,6 +123,7 @@ impl LaunchSpec {
             extra_args: self.extra_args.clone(),
             attachments: self.attachments.clone(),
             interactive_delivery: self.interactive_delivery.trim().to_ascii_lowercase(),
+            ui: self.ui.clone(),
         }
     }
 

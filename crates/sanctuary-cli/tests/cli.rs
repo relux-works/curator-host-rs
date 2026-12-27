@@ -339,6 +339,180 @@ fn cli_attach_osc7501_modes_emission_and_clear() -> Result<(), Box<dyn std::erro
         String::from_utf8_lossy(&bad.stderr)
     );
 
+    // 1b. Invalid --ui-theme value fails closed with exit code 2 (`DIR-264`).
+    let bad_theme = base_cmd()
+        .args([
+            "attach",
+            "--execution",
+            "osc-cli",
+            "--home",
+            home_str,
+            "--ui-theme",
+            "not-a-preset",
+        ])
+        .output()?;
+    assert_eq!(bad_theme.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&bad_theme.stderr).contains("invalid_ui_theme"),
+        "expected invalid_ui_theme, got {}",
+        String::from_utf8_lossy(&bad_theme.stderr)
+    );
+
+    // 1c. Gate-2 P1 #8 CLI integration check: with an ACP daemon already running,
+    //     duplicate keys inside `<home>/config.json`'s `"ui"` object MUST NOT
+    //     abort `attach --ui-theme light` before `resolve_ui_theme` runs!
+    {
+        let acp_home = tempfile::Builder::new()
+            .prefix("scli-ui-")
+            .tempdir_in("/tmp")?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(acp_home.path(), std::fs::Permissions::from_mode(0o700))?;
+        }
+        let acp_home_str = acp_home.path().to_str().ok_or("utf8 acp home")?;
+        let mock_py = acp_home.path().join("mock.py");
+        std::fs::write(
+            &mock_py,
+            r#"import json, sys
+for line in sys.stdin:
+    if not line.strip(): continue
+    m = json.loads(line)
+    if m.get("method") == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"protocolVersion":1}}) + "\n")
+        sys.stdout.flush()
+    elif m.get("method") == "session/new":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":m["id"],"result":{"sessionId":"sid-ui-cli"}}) + "\n")
+        sys.stdout.flush()
+"#,
+        )?;
+        let start_out = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin:/usr/local/bin")
+            .env("HOME", acp_home.path())
+            .env("TMPDIR", "/tmp")
+            .args([
+                "start",
+                "--detach",
+                "--execution",
+                "uicheck",
+                "--home",
+                acp_home_str,
+                "--mode",
+                "interactive",
+                "--interactive-backend",
+                "acp",
+                "--cmd",
+                &format!("python3 -u {}", mock_py.display()),
+            ])
+            .output()?;
+        assert!(
+            start_out.status.success(),
+            "acp start failed: {} {}",
+            String::from_utf8_lossy(&start_out.stdout),
+            String::from_utf8_lossy(&start_out.stderr)
+        );
+        // Now write malformed duplicate keys inside `<home>/config.json`'s `"ui"` object!
+        std::fs::write(
+            acp_home.path().join("config.json"),
+            r#"{"default_access":"local","ui":{"preset":"mono","preset":"dark"}}"#,
+        )?;
+        // Run `attach --ui-theme light` with piped stdin & truecolor env: MUST
+        // connect cleanly (exit 0 on stdin EOF), warn on malformed global config,
+        // and render the `--ui-theme light` palette (`DIR-264` Gate-2 P1 #8 / P2 #7)!
+        let att_out = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", acp_home.path())
+            .env("TMPDIR", "/tmp")
+            .env("TERM", "xterm-256color")
+            .env("COLORTERM", "truecolor")
+            .stdin(Stdio::null())
+            .args([
+                "attach",
+                "--execution",
+                "uicheck",
+                "--home",
+                acp_home_str,
+                "--ui-theme",
+                "light",
+            ])
+            .output()?;
+        let att_stdout = String::from_utf8_lossy(&att_out.stdout);
+        let att_err = String::from_utf8_lossy(&att_out.stderr);
+        assert!(
+            att_out.status.success(),
+            "attach on running ACP daemon with malformed config.json ui + --ui-theme light must succeed: stderr={att_err}"
+        );
+        // Light-preset hairline `#D0D7DE` (`38;2;208;215;222`) NEVER appears in antigravity-dark!
+        assert!(
+            att_stdout.contains("uicheck")
+                && att_stdout.contains("config.json")
+                && att_stdout.contains("\x1b[38;2;208;215;222"),
+            "attach must render seat with Light-specific truecolor RGB (208;215;222) and malformed-tier warning: stdout={att_stdout:?}"
+        );
+        let _ = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", acp_home.path())
+            .env("TMPDIR", "/tmp")
+            .args(["stop", "--execution", "uicheck", "--home", acp_home_str])
+            .output();
+
+        // Preserve strict 65,536 B global config rejection on non-ACP (`native`) seats (`DIR-264` Gate-2 P2 #5)!
+        let nat_home = tempfile::Builder::new().prefix("natcfg-").tempdir_in("/tmp")?;
+        let nat_home_str = nat_home.path().to_str().ok_or("utf8 path")?;
+        let nat_start = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", nat_home.path())
+            .env("TMPDIR", "/tmp")
+            .args([
+                "start",
+                "--detach",
+                "--fresh",
+                "--execution",
+                "natcheck",
+                "--home",
+                nat_home_str,
+                "--mode",
+                "interactive",
+                "--interactive-backend",
+                "native",
+                "--auto-supervisor-hook=false",
+                "--cmd",
+                "/bin/sleep 30",
+            ])
+            .output()?;
+        assert!(
+            nat_start.status.success(),
+            "native start failed: {}",
+            String::from_utf8_lossy(&nat_start.stderr)
+        );
+        let oversize = format!("{{\"default_access\":\"local\"{}}}", " ".repeat(65_540));
+        std::fs::write(nat_home.path().join("config.json"), oversize)?;
+        let nat_att = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", nat_home.path())
+            .env("TMPDIR", "/tmp")
+            .stdin(Stdio::null())
+            .args(["attach", "--execution", "natcheck", "--home", nat_home_str])
+            .output()?;
+        let nat_err = String::from_utf8_lossy(&nat_att.stderr);
+        assert!(
+            !nat_att.status.success() && nat_err.contains("state_capacity_exceeded"),
+            "native attach MUST still reject 65,537 B global config with state_capacity_exceeded: {nat_err}"
+        );
+        let _ = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", nat_home.path())
+            .env("TMPDIR", "/tmp")
+            .args(["stop", "--execution", "natcheck", "--home", nat_home_str])
+            .output();
+    }
+
     struct StopGuard<'a> {
         bin: &'a str,
         home: &'a std::path::Path,

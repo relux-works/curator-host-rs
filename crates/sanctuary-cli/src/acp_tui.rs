@@ -1,29 +1,36 @@
 //! Host-owned split-input terminal UI for `interactive_backend = "acp"`
-//! (`SPEC-013` `HS-ACP-008`, `HS-ACP-009`, `DIR-259`).
+//! (`SPEC-013` `HS-ACP-008`, `HS-ACP-009`, `DIR-259`, `DIR-264`).
 //!
 //! Renders a copy-safe DECSTBM scrollable transcript (native terminal auto-wrap
 //! `\x1b[?7h`, zero synthetic `\r\n` inside logical lines, zero off-by-1 margin
-//! drops) above a pinned bottom input dock with multi-line & bracketed-paste
-//! editing, thought streaming + `Ctrl+O` expand/collapse, colored tool-call
+//! drops) above a pinned dynamic bottom dock with soft-wrapping multi-line
+//! composer, collapsible active-tasks tray, live 8-dot Braille turn spinner,
+//! queued-messages strip with `Alt+M` promote/interrupt, 2-level `"ui"` theme
+//! resolution, thought streaming + `Ctrl+O` expand/collapse, colored tool-call
 //! status dots, safe Markdown + strictly validated OSC 8 hyperlinks, and
-//! runtime-agnostic `/` slash-command autocomplete, `/model`, and `/usage`.
+//! runtime-agnostic `/` slash-command autocomplete, `/tasks`, `/model`, `/usage`.
 
+pub use crate::ui_theme::ColorProfile;
 use crate::{
     CliError, Result,
     terminal::{
         AttachExitReason, DetachFilter, InputReader, Osc7501Emitter, Osc7501Mode, RawTerminal,
         format_attach_disconnect, is_apple_terminal_or_dumb, output, size,
     },
+    ui_theme::{
+        GlyphSet, ShowThoughts, ShowToolDetails, StyleSpec, UiTheme, UiThemeResolution, sgr_reset,
+    },
 };
 use sanctuary_transport::ControlClient;
 use sanctuary_wire::{
-    AcpAttachEvent, AcpPromptSubmit, AcpSetModelSubmit, AttachFrame, ModelOption, SlashCommand,
-    TerminalSanitizer, TurnUsage, WireInputState, encode_acp_prompt_frame,
-    encode_acp_set_model_frame, sanitize_terminal_text, validate_acp_model_id,
+    AcpAttachEvent, AcpPromoteQueuedSubmit, AcpPromptSubmit, AcpSetModelSubmit, AttachFrame,
+    ModelOption, QueuedPromptPreview, SlashCommand, TerminalSanitizer, TurnUsage, WireInputState,
+    encode_acp_promote_frame, encode_acp_prompt_frame, encode_acp_set_model_frame,
+    sanitize_terminal_text, validate_acp_model_id,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -31,42 +38,20 @@ const MAX_DISPLAY_ENTRIES: usize = 2048;
 const MAX_DISPLAY_BYTES: usize = 512 * 1024;
 const MAX_ASSISTANT_LINES: usize = 8192;
 const MAX_VIEWPORT_EMIT_BYTES: usize = 64 * 1024;
+const MAX_DOCK_EMIT_BYTES: usize = 16 * 1024;
+const MAX_DOCK_LINE_BYTES: usize = 1024;
 const MAX_INTERACTIVE_QUEUE_BYTES: usize = 32 * 1024;
 const HUMAN_SOURCE_LEN: usize = "human".len();
 const MAX_KEY_CSI_BYTES: usize = 64;
 const MAX_PASTE_BUFFER_BYTES: usize = 64 * 1024;
 const MAX_TURN_CONTEXT_TRACKED: usize = 512;
 const MAX_OSC8_URL_BYTES: usize = 2048;
+const MAX_ACTIVE_TASKS: usize = 64;
+const MAX_TASK_SUMMARY_BYTES: usize = 160;
 const PASTE_START_SEQ: &[u8] = b"\x1b[200~";
 const PASTE_END_SEQ: &[u8] = b"\x1b[201~";
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum ColorProfile {
-    /// `TERM=dumb` or `NO_COLOR`: ZERO SGR codes (incl. `\x1b[0m`) and ZERO OSC 8.
-    None,
-    /// Curated 256-color palette (universally safe across Apple Terminal, iTerm2,
-    /// Ghostty, WezTerm, Alacritty, Kitty, tmux).
-    #[default]
-    Ansi256,
-}
-
-impl ColorProfile {
-    pub fn detect() -> Self {
-        let no_color = std::env::var_os("NO_COLOR").is_some_and(|v| !v.is_empty());
-        let dumb = std::env::var("TERM")
-            .ok()
-            .is_some_and(|t| t.eq_ignore_ascii_case("dumb"));
-        if no_color || dumb {
-            Self::None
-        } else {
-            Self::Ansi256
-        }
-    }
-
-    pub fn emits_styling(self) -> bool {
-        self != Self::None
-    }
-}
+const SPINNER_UNICODE: [&str; 8] = ["⣾", "⣽", "⣻", "⢿", "⡿", "⣟", "⣯", "⣷"];
+const SPINNER_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TuiAction {
@@ -134,6 +119,29 @@ struct ModelSelectorPopup {
     selected: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ActiveTask {
+    turn_id: String,
+    tool_call_id: String,
+    summary: String,
+    started_hms: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum TurnPhase {
+    Loading,
+    Thinking,
+    RunningTool(String),
+    Responding,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TurnActivity {
+    turn_id: Option<String>,
+    phase: TurnPhase,
+    started_at: Instant,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct LayoutGeometry {
     rows: usize,
@@ -141,11 +149,22 @@ struct LayoutGeometry {
     use_decstbm: bool,
     transcript_rows: usize,
     popup_rows: usize,
+    has_spinner_row: bool,
     has_warning_row: bool,
+    queued_rows: usize,
     has_rules: bool,
     input_rows: usize,
+    has_middle_rule: bool,
+    tasks_shown: usize,
+    has_tasks_overflow: bool,
     has_status_row: bool,
     dock_rows: usize,
+}
+
+impl LayoutGeometry {
+    fn tasks_rows(self) -> usize {
+        self.tasks_shown + usize::from(self.has_tasks_overflow)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -200,12 +219,14 @@ impl FenceLineState {
     }
 }
 
-/// split-input TUI (`HS-ACP-008`, `HS-ACP-009`, `DIR-259`).
+/// split-input TUI (`HS-ACP-008`, `HS-ACP-009`, `DIR-259`, `DIR-264`).
 pub struct AcpTuiState {
     execution: String,
     detach_hint: String,
     color_profile: ColorProfile,
+    ui_theme: UiTheme,
     acp_v2: bool,
+    daemon_supports_promote_queued: bool,
     acp_session_id: String,
     current_model: String,
     available_models: Vec<ModelOption>,
@@ -218,11 +239,23 @@ pub struct AcpTuiState {
     status: String,
     replay_done: bool,
     active_turn_id: Option<String>,
-    details_expanded: bool,
+    turn_activity: Option<TurnActivity>,
+    spinner_frame: usize,
+    dock_anim_rev: u64,
+    active_tasks: Vec<ActiveTask>,
+    tasks_tray_collapsed: bool,
+    queue_snapshot_version: u64,
+    queued_total: usize,
+    queued_previews: Vec<QueuedPromptPreview>,
+    promotable_human_id: String,
+    promotable_human_rev: u64,
+    thoughts_expanded: bool,
+    tool_details_expanded: bool,
     entries: VecDeque<TranscriptEntry>,
     display_bytes: usize,
     transcript_rev: u64,
     last_rendered: Option<(u16, u16, usize, u64)>,
+    last_render_cols: u16,
     decstbm_active: bool,
     /// Persistent stateful sanitizers across chunked frames (`HS-ACP-009`).
     turn_start_sanitizer: TerminalSanitizer,
@@ -240,11 +273,14 @@ pub struct AcpTuiState {
     scroll_offset: usize,
     draft: String,
     cursor: usize,
+    preferred_cursor_col: Option<usize>,
+    input_scroll_row: usize,
     draft_rev: u64,
     req_seq: u64,
     model_info_rev: u64,
     pending_submit: Option<(String, u64)>,
     pending_model_req: Option<(String, u64)>,
+    pending_promote_req: Option<String>,
     local_warning: Option<String>,
     slash_selected: usize,
     slash_popup_dismissed: bool,
@@ -263,11 +299,14 @@ pub struct AcpTuiState {
 
 impl AcpTuiState {
     pub fn new(execution: impl Into<String>, detach_hint: impl Into<String>) -> Self {
+        let ui_theme = UiTheme::default();
         Self {
             execution: sanitize_terminal_text(&execution.into(), true),
             detach_hint: sanitize_terminal_text(&detach_hint.into(), true),
             color_profile: ColorProfile::Ansi256,
+            ui_theme,
             acp_v2: true,
+            daemon_supports_promote_queued: false,
             acp_session_id: String::new(),
             current_model: String::new(),
             available_models: Vec::new(),
@@ -280,11 +319,23 @@ impl AcpTuiState {
             status: "connecting".to_owned(),
             replay_done: false,
             active_turn_id: None,
-            details_expanded: false,
+            turn_activity: None,
+            spinner_frame: 0,
+            dock_anim_rev: 0,
+            active_tasks: Vec::new(),
+            tasks_tray_collapsed: false,
+            queue_snapshot_version: 0,
+            queued_total: 0,
+            queued_previews: Vec::new(),
+            promotable_human_id: String::new(),
+            promotable_human_rev: 0,
+            thoughts_expanded: matches!(ui_theme.show_thoughts, ShowThoughts::Expanded),
+            tool_details_expanded: matches!(ui_theme.show_tool_details, ShowToolDetails::Expanded),
             entries: VecDeque::new(),
             display_bytes: 0,
             transcript_rev: 1,
             last_rendered: None,
+            last_render_cols: 80,
             decstbm_active: false,
             turn_start_sanitizer: TerminalSanitizer::new(false),
             turn_start_sanitizer_turn: String::new(),
@@ -300,11 +351,14 @@ impl AcpTuiState {
             scroll_offset: 0,
             draft: String::new(),
             cursor: 0,
+            preferred_cursor_col: None,
+            input_scroll_row: 0,
             draft_rev: 0,
             req_seq: 0,
             model_info_rev: 0,
             pending_submit: None,
             pending_model_req: None,
+            pending_promote_req: None,
             local_warning: None,
             slash_selected: 0,
             slash_popup_dismissed: false,
@@ -324,9 +378,27 @@ impl AcpTuiState {
         self
     }
 
+    pub fn with_ui_theme(mut self, theme: UiTheme) -> Self {
+        self.ui_theme = theme;
+        self.thoughts_expanded = matches!(theme.show_thoughts, ShowThoughts::Expanded);
+        self.tool_details_expanded = matches!(theme.show_tool_details, ShowToolDetails::Expanded);
+        self
+    }
+
+    pub fn with_initial_warning(mut self, warning: Option<String>) -> Self {
+        self.local_warning = warning.map(|w| sanitize_terminal_text(&w, true));
+        self
+    }
+
     pub fn with_acp_v2(mut self, acp_v2: bool) -> Self {
         self.acp_v2 = acp_v2;
         self
+    }
+
+    pub fn set_terminal_size(&mut self, rows: u16, cols: u16) {
+        self.last_render_cols = cols.max(1);
+        let layout = self.compute_layout(rows, cols);
+        self.clamp_input_scroll_for_layout(&layout);
     }
 
     pub fn draft(&self) -> &str {
@@ -346,7 +418,7 @@ impl AcpTuiState {
     }
 
     pub fn details_expanded(&self) -> bool {
-        self.details_expanded
+        self.thoughts_expanded || self.tool_details_expanded
     }
 
     pub fn local_warning(&self) -> Option<&str> {
@@ -359,6 +431,33 @@ impl AcpTuiState {
 
     pub fn pending_submit_req_id(&self) -> Option<&str> {
         self.pending_submit.as_ref().map(|(id, _)| id.as_str())
+    }
+
+    pub fn has_active_turn(&self) -> bool {
+        self.turn_activity.is_some()
+    }
+
+    pub fn tick_spinner(&mut self) {
+        if self.has_active_turn() {
+            self.spinner_frame = self.spinner_frame.wrapping_add(1);
+            self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+        }
+    }
+
+    pub fn has_pending_esc(&self) -> bool {
+        self.input_mode == InputMode::Esc || self.paste_start_buf.as_slice() == [PASTE_START_SEQ[0]]
+    }
+
+    pub fn active_task_count(&self) -> usize {
+        self.active_tasks.len()
+    }
+
+    pub fn queued_total(&self) -> usize {
+        self.queued_total
+    }
+
+    pub fn daemon_supports_promote_queued(&self) -> bool {
+        self.daemon_supports_promote_queued
     }
 
     pub fn has_active_thought(&self) -> bool {
@@ -377,6 +476,29 @@ impl AcpTuiState {
 
     pub fn invalidate_render_cache(&mut self) {
         self.last_rendered = None;
+    }
+
+    fn style(&self, spec: StyleSpec) -> String {
+        spec.sgr(self.color_profile)
+    }
+
+    fn reset(&self) -> &'static str {
+        sgr_reset(self.color_profile)
+    }
+
+    fn glyph_ascii(&self) -> bool {
+        matches!(self.ui_theme.glyph_set, GlyphSet::Ascii)
+    }
+
+    fn current_input_avail_cols(&self) -> usize {
+        input_avail_cols(usize::from(self.last_render_cols.max(1)))
+    }
+
+    fn clamp_input_scroll_for_layout(&mut self, layout: &LayoutGeometry) {
+        let avail = input_avail_cols(layout.cols.max(1));
+        let dlayout = build_draft_visual_layout(&self.draft, self.cursor, avail);
+        self.input_scroll_row =
+            clamp_input_scroll(self.input_scroll_row, dlayout.rows.len(), dlayout.cursor_row, layout.input_rows.max(1));
     }
 
     fn has_open_popup(&self) -> bool {
@@ -523,6 +645,8 @@ impl AcpTuiState {
 
     fn mark_stream_discontinuity(&mut self, now: Instant) {
         self.finish_all_active_thoughts(now);
+        self.turn_activity = None;
+        self.active_tasks.clear();
         if let Some(active) = self.active_turn_id.clone() {
             self.track_turn_context_key(&active);
             self.turn_unknown_context.insert(active.clone());
@@ -687,6 +811,28 @@ impl AcpTuiState {
         self.transcript_rev = self.transcript_rev.wrapping_add(1);
     }
 
+    fn should_track_turn_phase(&self, turn_id: &str) -> bool {
+        !turn_id.is_empty()
+            && turn_id != "bg"
+            && self.turn_activity.is_some()
+            && (self.active_turn_id.is_none() || self.active_turn_id.as_deref() == Some(turn_id))
+    }
+
+    fn set_turn_phase(&mut self, turn_id: &str, phase: TurnPhase, now: Instant) {
+        match self.turn_activity.as_mut() {
+            Some(act) if act.turn_id.as_deref() == Some(turn_id) => {
+                act.phase = phase;
+            }
+            _ => {
+                self.turn_activity = Some(TurnActivity {
+                    turn_id: Some(turn_id.to_owned()),
+                    phase,
+                    started_at: now,
+                });
+            }
+        }
+    }
+
     pub fn apply_event(&mut self, event: AcpAttachEvent) {
         self.apply_event_at(event, Instant::now());
     }
@@ -695,6 +841,13 @@ impl AcpTuiState {
     /// timestamp `now`. NEVER touches `self.draft` unless a matching
     /// `PromptAck { accepted: true, req_id }` matches `(req_id, draft_rev)`.
     pub fn apply_event_at(&mut self, event: AcpAttachEvent, now: Instant) {
+        let unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        self.apply_event_with_clock(event, now, unix_secs);
+    }
+
+    pub fn apply_event_with_clock(&mut self, event: AcpAttachEvent, now: Instant, unix_secs: u64) {
         match event {
             AcpAttachEvent::ReplayEnd {
                 input_state,
@@ -708,8 +861,25 @@ impl AcpTuiState {
                 if !acp_session_id.is_empty() {
                     self.acp_session_id = sanitize_terminal_text(&acp_session_id, true);
                 }
-                if input_state != WireInputState::Busy {
+                if input_state == WireInputState::Busy {
+                    if self.turn_activity.is_none()
+                        && !self.frozen
+                        && self.fence != "unknown"
+                        && !matches!(
+                            self.status.as_str(),
+                            "unavailable" | "restarting" | "frozen" | "stopped"
+                        )
+                    {
+                        self.turn_activity = Some(TurnActivity {
+                            turn_id: self.active_turn_id.clone(),
+                            phase: TurnPhase::Loading,
+                            started_at: now,
+                        });
+                    }
+                } else {
                     self.finish_all_active_thoughts(now);
+                    self.turn_activity = None;
+                    self.active_tasks.clear();
                 }
                 self.transcript_rev = self.transcript_rev.wrapping_add(1);
             }
@@ -748,13 +918,27 @@ impl AcpTuiState {
                 } else {
                     input_state.as_str().to_owned()
                 };
-                if input_state == WireInputState::Idle
+                // Distinguish a `Held` delivery fence (which pauses new dispatches
+                // while an active Busy turn continues running!) from true turn
+                // termination or indeterminate `Unknown` state (`DIR-264` Gate-2 P2).
+                let inactive = input_state == WireInputState::Idle
                     || input_state == WireInputState::Unknown
                     || self.frozen
-                    || self.fence != "open"
-                    || matches!(self.status.as_str(), "unavailable" | "restarting" | "frozen")
-                {
+                    || self.fence == "unknown"
+                    || matches!(
+                        self.status.as_str(),
+                        "unavailable" | "restarting" | "frozen" | "stopped"
+                    );
+                if inactive {
                     self.finish_all_active_thoughts(now);
+                    self.turn_activity = None;
+                    self.active_tasks.clear();
+                } else if input_state == WireInputState::Busy && self.turn_activity.is_none() {
+                    self.turn_activity = Some(TurnActivity {
+                        turn_id: self.active_turn_id.clone(),
+                        phase: TurnPhase::Loading,
+                        started_at: now,
+                    });
                 }
                 self.transcript_rev = self.transcript_rev.wrapping_add(1);
             }
@@ -774,6 +958,8 @@ impl AcpTuiState {
                     self.turn_start_sanitizer_turn.clone_from(&turn_id);
                     if !continuation {
                         self.record_turn_start_context(&turn_id);
+                        self.active_tasks.retain(|t| t.turn_id == turn_id);
+                        self.set_turn_phase(&turn_id, TurnPhase::Loading, now);
                     }
                 }
                 let clean = self.turn_start_sanitizer.push(&text);
@@ -800,6 +986,9 @@ impl AcpTuiState {
             }
             AcpAttachEvent::ThoughtChunk { turn_id, text, .. } => {
                 self.flush_turn_start_sanitizer(Some(&turn_id));
+                if self.should_track_turn_phase(&turn_id) {
+                    self.set_turn_phase(&turn_id, TurnPhase::Thinking, now);
+                }
                 if self.thought_sanitizer_turn != turn_id {
                     self.thought_sanitizer = TerminalSanitizer::new(false);
                     self.thought_sanitizer_turn.clone_from(&turn_id);
@@ -834,6 +1023,9 @@ impl AcpTuiState {
             AcpAttachEvent::AssistantChunk { turn_id, text, .. } => {
                 self.flush_turn_start_sanitizer(Some(&turn_id));
                 self.finish_thoughts_for_turn(&turn_id, now);
+                if self.should_track_turn_phase(&turn_id) {
+                    self.set_turn_phase(&turn_id, TurnPhase::Responding, now);
+                }
                 if text.is_empty() {
                     return;
                 }
@@ -855,6 +1047,66 @@ impl AcpTuiState {
                 let clean_title = sanitize_terminal_text(&title, true);
                 let clean_status = sanitize_terminal_text(&status, true);
                 let clean_detail = sanitize_terminal_text(&detail, true);
+                let raw_summary = if clean_title.is_empty() || clean_title.eq_ignore_ascii_case("tool") {
+                    if clean_detail.is_empty() {
+                        "tool"
+                    } else {
+                        clean_detail.as_str()
+                    }
+                } else {
+                    clean_title.as_str()
+                };
+                let task_summary =
+                    truncate_utf8_bytes(&compact_tool_summary(raw_summary), MAX_TASK_SUMMARY_BYTES);
+                if is_tool_terminal_status(&clean_status) {
+                    if !clean_id.is_empty() {
+                        self.active_tasks
+                            .retain(|t| !(t.turn_id == turn_id && t.tool_call_id == clean_id));
+                    } else {
+                        self.active_tasks.retain(|t| t.turn_id != turn_id);
+                    }
+                    if self.should_track_turn_phase(&turn_id)
+                        && self
+                            .turn_activity
+                            .as_ref()
+                            .is_some_and(|a| a.turn_id.as_deref() == Some(turn_id.as_str()))
+                    {
+                        if let Some(remaining) =
+                            self.active_tasks.iter().rev().find(|t| t.turn_id == turn_id)
+                        {
+                            let next_title = remaining.summary.clone();
+                            self.set_turn_phase(&turn_id, TurnPhase::RunningTool(next_title), now);
+                        } else {
+                            self.set_turn_phase(&turn_id, TurnPhase::Loading, now);
+                        }
+                    }
+                } else if self.should_track_turn_phase(&turn_id) {
+                    let task_key = if clean_id.is_empty() {
+                        format!("anon-{}", self.active_tasks.len())
+                    } else {
+                        clean_id.clone()
+                    };
+                    if let Some(existing) = self
+                        .active_tasks
+                        .iter_mut()
+                        .find(|t| t.turn_id == turn_id && t.tool_call_id == task_key)
+                    {
+                        if !task_summary.is_empty() {
+                            existing.summary.clone_from(&task_summary);
+                        }
+                    } else {
+                        if self.active_tasks.len() >= MAX_ACTIVE_TASKS {
+                            self.active_tasks.remove(0);
+                        }
+                        self.active_tasks.push(ActiveTask {
+                            turn_id: turn_id.clone(),
+                            tool_call_id: task_key,
+                            summary: task_summary.clone(),
+                            started_hms: format_hms_from_unix_secs(unix_secs),
+                        });
+                    }
+                    self.set_turn_phase(&turn_id, TurnPhase::RunningTool(task_summary), now);
+                }
                 if let Some(entry) = self.entries.iter_mut().rev().take(32).find(|e| {
                     matches!(
                         e,
@@ -913,6 +1165,12 @@ impl AcpTuiState {
             } => {
                 self.flush_turn_start_sanitizer(Some(&turn_id));
                 self.finish_thoughts_for_turn(&turn_id, now);
+                self.active_tasks.retain(|t| t.turn_id != turn_id);
+                if self.turn_activity.as_ref().is_some_and(|a| {
+                    a.turn_id.is_none() || a.turn_id.as_deref() == Some(turn_id.as_str())
+                }) {
+                    self.turn_activity = None;
+                }
                 if self.thought_sanitizer_turn == turn_id {
                     let _ = self.thought_sanitizer.finish();
                     self.thought_sanitizer_turn.clear();
@@ -945,6 +1203,8 @@ impl AcpTuiState {
                         stop_reason: clean_reason,
                         error: clean_err,
                     });
+                } else {
+                    self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
                 }
             }
             AcpAttachEvent::SystemNotice { level, text, .. } => {
@@ -958,11 +1218,75 @@ impl AcpTuiState {
                     || clean_text.contains("exited unexpectedly")
                 {
                     self.finish_all_active_thoughts(now);
+                    self.turn_activity = None;
+                    self.active_tasks.clear();
                 }
                 self.push_entry(TranscriptEntry::SystemNotice {
                     level: clean_level,
                     text: clean_text,
                 });
+            }
+            AcpAttachEvent::Capabilities {
+                supports_promote_queued,
+                ..
+            } => {
+                self.daemon_supports_promote_queued = supports_promote_queued;
+                self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+            }
+            AcpAttachEvent::QueueSnapshot {
+                version,
+                total_queued,
+                items,
+                promotable_human_id,
+                promotable_human_rev,
+                ..
+            } => {
+                if self.queue_snapshot_version > 0 && version <= self.queue_snapshot_version {
+                    return;
+                }
+                self.queue_snapshot_version = version;
+                self.queued_total = total_queued;
+                if !self.has_active_turn() {
+                    self.pending_count = total_queued;
+                }
+                self.queued_previews = items
+                    .into_iter()
+                    .take(3)
+                    .map(|mut item| {
+                        item.id = sanitize_terminal_text(&item.id, true);
+                        item.source = sanitize_terminal_text(&item.source, true);
+                        item.preview = sanitize_terminal_text(&item.preview, true);
+                        item
+                    })
+                    .collect();
+                self.promotable_human_id = sanitize_terminal_text(&promotable_human_id, true);
+                self.promotable_human_rev = promotable_human_rev;
+                self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+            }
+            AcpAttachEvent::PromoteAck {
+                req_id,
+                accepted,
+                code,
+                detail,
+                ..
+            } => {
+                if self.pending_promote_req.as_deref() != Some(req_id.as_str()) {
+                    return;
+                }
+                self.pending_promote_req = None;
+                if accepted {
+                    self.local_warning = None;
+                } else {
+                    let clean_code = sanitize_terminal_text(&code, true);
+                    let clean_detail = sanitize_terminal_text(&detail, true);
+                    let msg = if clean_detail.is_empty() {
+                        format!("promote failed: {clean_code}")
+                    } else {
+                        format!("promote failed ({clean_code}): {clean_detail}")
+                    };
+                    self.local_warning = Some(msg);
+                }
+                self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
             }
             AcpAttachEvent::AvailableCommands { commands, .. } => {
                 self.available_commands = commands
@@ -1038,6 +1362,8 @@ impl AcpTuiState {
                         if self.draft_rev == submitted_rev {
                             self.draft.clear();
                             self.cursor = 0;
+                            self.preferred_cursor_col = None;
+                            self.input_scroll_row = 0;
                             self.slash_popup_dismissed = false;
                         }
                         self.local_warning = None;
@@ -1240,6 +1566,12 @@ impl AcpTuiState {
                 }
                 return false;
             }
+            // Alt+M (`ESC m` / `ESC M`): promote first queued human prompt immediately (`DIR-264`).
+            if matches!(b, b'm' | b'M') {
+                self.input_mode = InputMode::Ground;
+                self.handle_promote_queued_shortcut(actions);
+                return false;
+            }
             // Non-CSI / non-SS3 byte after Esc: dismiss any open popup, return
             // to Ground, and route `b` through DetachFilter -> editor so Esc
             // followed by a detach prefix never bypasses DetachFilter (`DIR-259`).
@@ -1248,7 +1580,7 @@ impl AcpTuiState {
             if let Some(d) = detach.as_deref_mut() {
                 let (filtered, detached) = d.filter(&[b]);
                 for fb in filtered {
-                    self.feed_byte(fb, None, actions);
+                    self.feed_post_paste_framer_byte(fb, None, actions);
                 }
                 return detached;
             }
@@ -1258,7 +1590,7 @@ impl AcpTuiState {
         if let Some(d) = detach {
             let (filtered, detached) = d.filter(&[b]);
             for fb in filtered {
-                self.feed_byte(fb, None, actions);
+                self.feed_post_paste_framer_byte(fb, None, actions);
             }
             return detached;
         }
@@ -1345,23 +1677,21 @@ impl AcpTuiState {
                     self.utf8_buf.clear();
                 }
                 match b {
-                    // Enter (`CR` or `LF`)
-                    b'\r' | b'\n' => {
+                    // Enter (`CR`): submit or accept popup selection
+                    b'\r' => {
                         if let Some(action) = self.handle_enter() {
                             actions.push(action);
                         }
                     }
+                    // Ctrl+J (`LF`, 0x0a): insert literal newline into multi-line composer (`DIR-264`)
+                    b'\n' => self.insert_char('\n'),
                     // Ctrl-C: close open popup -> clear draft -> cancel active turn
                     0x03 => {
                         if self.dismiss_popup() {
                             return;
                         }
                         if !self.draft.is_empty() {
-                            self.draft.clear();
-                            self.cursor = 0;
-                            self.draft_rev = self.draft_rev.wrapping_add(1);
-                            self.local_warning = None;
-                            self.slash_popup_dismissed = false;
+                            self.clear_draft_state();
                         } else {
                             actions.push(TuiAction::SendFrame(AttachFrame {
                                 kind: "cancel".to_owned(),
@@ -1373,22 +1703,31 @@ impl AcpTuiState {
                     0x07 => {
                         let _ = self.dismiss_popup();
                     }
-                    // Ctrl-O: toggle expand/collapse of thoughts & tool details (`DIR-259`)
+                    // Ctrl-O: toggle expand/collapse of thoughts & tool details (`DIR-259`, `DIR-264`)
                     0x0f => {
-                        self.details_expanded = !self.details_expanded;
+                        let next = !(self.thoughts_expanded || self.tool_details_expanded);
+                        self.thoughts_expanded = next;
+                        self.tool_details_expanded = next;
                         self.transcript_rev = self.transcript_rev.wrapping_add(1);
                     }
                     // Backspace (`DEL` or `BS`)
                     0x7f | 0x08 => self.backspace(),
                     // Ctrl-A: start of draft
-                    0x01 => self.cursor = 0,
+                    0x01 => {
+                        self.cursor = 0;
+                        self.preferred_cursor_col = None;
+                    }
                     // Ctrl-E: end of draft
-                    0x05 => self.cursor = self.draft.len(),
+                    0x05 => {
+                        self.cursor = self.draft.len();
+                        self.preferred_cursor_col = None;
+                    }
                     // Ctrl-K: kill to end of draft
                     0x0b => {
                         if self.cursor < self.draft.len() {
                             self.draft.truncate(self.cursor);
                             self.draft_rev = self.draft_rev.wrapping_add(1);
+                            self.preferred_cursor_col = None;
                             self.local_warning = None;
                             self.slash_popup_dismissed = false;
                         }
@@ -1396,11 +1735,7 @@ impl AcpTuiState {
                     // Ctrl-U: clear draft if non-empty, else scroll transcript up
                     0x15 => {
                         if !self.draft.is_empty() {
-                            self.draft.clear();
-                            self.cursor = 0;
-                            self.draft_rev = self.draft_rev.wrapping_add(1);
-                            self.local_warning = None;
-                            self.slash_popup_dismissed = false;
+                            self.clear_draft_state();
                         } else {
                             self.scroll_up(10);
                         }
@@ -1444,6 +1779,95 @@ impl AcpTuiState {
         }
     }
 
+    /// Invoked after the standalone-Esc disambiguation timeout (~40 ms with no
+    /// following CSI/Alt/paste byte). Dismisses any open popup, otherwise cancels
+    /// an active turn (`DIR-264`). Never interferes with `DetachFilter` chords
+    /// beginning with `0x1b` (`ctrl-[`).
+    pub fn flush_standalone_esc_timeout(
+        &mut self,
+        detach: Option<&mut DetachFilter>,
+    ) -> (Vec<TuiAction>, bool) {
+        let mut actions = Vec::new();
+        if self.popup_dismiss_tentative_esc
+            && self.paste_start_buf.as_slice() == [PASTE_START_SEQ[0]]
+        {
+            self.paste_start_buf.clear();
+            self.popup_dismiss_tentative_esc = false;
+            return (actions, false);
+        }
+        let had_buf_esc = self.paste_start_buf.as_slice() == [PASTE_START_SEQ[0]];
+        let had_mode_esc = self.input_mode == InputMode::Esc;
+        if !had_buf_esc && !had_mode_esc {
+            return (actions, false);
+        }
+        if had_buf_esc {
+            self.paste_start_buf.clear();
+            if let Some(d) = detach {
+                let (filtered, detached) = d.filter(&[PASTE_START_SEQ[0]]);
+                if detached {
+                    return (actions, true);
+                }
+                if filtered.is_empty() {
+                    // `0x1b` is actively held as a detach chord prefix (e.g. `ctrl-[ [`).
+                    return (actions, false);
+                }
+            }
+        }
+        self.input_mode = InputMode::Ground;
+        if !self.dismiss_popup() && self.has_active_turn() {
+            actions.push(TuiAction::SendFrame(AttachFrame {
+                kind: "cancel".to_owned(),
+                ..AttachFrame::default()
+            }));
+        }
+        (actions, false)
+    }
+
+    fn handle_promote_queued_shortcut(&mut self, actions: &mut Vec<TuiAction>) {
+        if !self.acp_v2 || !self.daemon_supports_promote_queued {
+            self.local_warning = Some(
+                "alt+m promote requires a daemon advertising supports_promote_queued".to_owned(),
+            );
+            return;
+        }
+        if self.pending_promote_req.is_some() {
+            self.local_warning = Some("waiting for previous promote ack...".to_owned());
+            return;
+        }
+        if self.promotable_human_id.is_empty() {
+            self.local_warning = Some("no queued human prompt to promote".to_owned());
+            return;
+        }
+        let next_seq = self.req_seq.wrapping_add(1);
+        let req_id = format!("prm-{next_seq}");
+        let submit = AcpPromoteQueuedSubmit {
+            req_id: req_id.clone(),
+            item_id: self.promotable_human_id.clone(),
+            item_rev: self.promotable_human_rev,
+        };
+        let frame = match encode_acp_promote_frame(&submit) {
+            Ok(frame) => frame,
+            Err(code) => {
+                self.local_warning = Some(format!("cannot encode promote request ({code})"));
+                return;
+            }
+        };
+        self.req_seq = next_seq;
+        self.pending_promote_req = Some(req_id);
+        self.local_warning = None;
+        actions.push(TuiAction::SendFrame(frame));
+    }
+
+    fn clear_draft_state(&mut self) {
+        self.draft.clear();
+        self.cursor = 0;
+        self.preferred_cursor_col = None;
+        self.input_scroll_row = 0;
+        self.draft_rev = self.draft_rev.wrapping_add(1);
+        self.local_warning = None;
+        self.slash_popup_dismissed = false;
+    }
+
     fn handle_csi(&mut self, seq: &[u8]) {
         match seq {
             b"200~" => {
@@ -1454,8 +1878,14 @@ impl AcpTuiState {
             b"13;2u" | b"27;2;13~" => self.insert_char('\n'),
             b"D" | b"OD" => self.move_left(),
             b"C" | b"OC" => self.move_right(),
-            b"H" | b"OH" | b"1~" => self.cursor = 0,
-            b"F" | b"OF" | b"4~" => self.cursor = self.draft.len(),
+            b"H" | b"OH" | b"1~" => {
+                self.cursor = 0;
+                self.preferred_cursor_col = None;
+            }
+            b"F" | b"OF" | b"4~" => {
+                self.cursor = self.draft.len();
+                self.preferred_cursor_col = None;
+            }
             b"3~" => self.delete_forward(),
             b"5~" => self.scroll_up(10),
             b"6~" => self.scroll_down(10),
@@ -1466,7 +1896,7 @@ impl AcpTuiState {
                     let cmds = self.filtered_slash_commands();
                     if !cmds.is_empty() {
                         self.slash_selected = self.slash_selected.saturating_sub(1);
-                    } else {
+                    } else if !self.move_cursor_vertical(-1) {
                         self.scroll_up(1);
                     }
                 }
@@ -1480,7 +1910,7 @@ impl AcpTuiState {
                     let cmds = self.filtered_slash_commands();
                     if !cmds.is_empty() {
                         self.slash_selected = (self.slash_selected + 1).min(cmds.len() - 1);
-                    } else {
+                    } else if !self.move_cursor_vertical(1) {
                         self.scroll_down(1);
                     }
                 }
@@ -1489,13 +1919,61 @@ impl AcpTuiState {
         }
     }
 
+    /// Moves cursor up (`delta = -1`) or down (`delta = 1`) one visual row inside
+    /// the soft-wrapped multi-line composer (`DIR-264`). Returns `false` when the
+    /// draft has only 1 visual row or cursor is already at the boundary so arrow
+    /// keys fall through cleanly to transcript scrolling.
+    fn move_cursor_vertical(&mut self, delta: isize) -> bool {
+        let avail = self.current_input_avail_cols();
+        let dlayout = build_draft_visual_layout(&self.draft, self.cursor, avail);
+        if dlayout.rows.len() <= 1 {
+            return false;
+        }
+        let target_row = if delta < 0 {
+            if dlayout.cursor_row == 0 {
+                return false;
+            }
+            dlayout.cursor_row - 1
+        } else {
+            if dlayout.cursor_row + 1 >= dlayout.rows.len() {
+                return false;
+            }
+            dlayout.cursor_row + 1
+        };
+        let target_col = self.preferred_cursor_col.unwrap_or(dlayout.cursor_col);
+        self.preferred_cursor_col = Some(target_col);
+        self.cursor = dlayout.cursor_byte_for_visual_pos(target_row, target_col);
+        true
+    }
+
+    /// Snaps `self.cursor` onto the canonical sanitized cluster boundary
+    /// (`>= self.cursor`) after any mutation that can fuse adjacent characters
+    /// into a single display cluster (e.g. deleting `\n` in `e\n\u{0301}x` -> `e\u{0301}x`,
+    /// `DIR-264` Gate-2 P1).
+    fn canonicalize_cursor_after_edit(&mut self) {
+        let bounds = draft_canonical_boundaries(&self.draft);
+        if !bounds.contains(&self.cursor) {
+            self.cursor = bounds
+                .iter()
+                .copied()
+                .find(|&b| b >= self.cursor)
+                .unwrap_or(self.draft.len());
+        }
+    }
+
     fn insert_char(&mut self, ch: char) {
         self.model_popup = None;
+        if self.draft.len().saturating_add(ch.len_utf8()) > MAX_INTERACTIVE_QUEUE_BYTES {
+            self.local_warning = Some("draft reached 32 KiB interactive cap".to_owned());
+            return;
+        }
         if self.cursor > self.draft.len() || !self.draft.is_char_boundary(self.cursor) {
             self.cursor = self.draft.len();
         }
         self.draft.insert(self.cursor, ch);
         self.cursor += ch.len_utf8();
+        self.canonicalize_cursor_after_edit();
+        self.preferred_cursor_col = None;
         self.draft_rev = self.draft_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
@@ -1509,45 +1987,86 @@ impl AcpTuiState {
         if normalized.is_empty() {
             return;
         }
+        let remaining = MAX_INTERACTIVE_QUEUE_BYTES.saturating_sub(self.draft.len());
+        let (to_insert, truncated) = if normalized.len() > remaining {
+            (truncate_utf8_bytes(&normalized, remaining), true)
+        } else {
+            (normalized, false)
+        };
         if self.cursor > self.draft.len() || !self.draft.is_char_boundary(self.cursor) {
             self.cursor = self.draft.len();
         }
-        self.draft.insert_str(self.cursor, &normalized);
-        self.cursor += normalized.len();
-        self.draft_rev = self.draft_rev.wrapping_add(1);
-        self.local_warning = None;
-        self.slash_popup_dismissed = false;
+        if !to_insert.is_empty() {
+            self.draft.insert_str(self.cursor, &to_insert);
+            self.cursor += to_insert.len();
+            self.canonicalize_cursor_after_edit();
+            self.preferred_cursor_col = None;
+            self.draft_rev = self.draft_rev.wrapping_add(1);
+            self.slash_popup_dismissed = false;
+        }
+        if truncated {
+            self.local_warning =
+                Some("paste truncated at 32 KiB interactive draft cap".to_owned());
+        } else {
+            self.local_warning = None;
+        }
+    }
+
+    fn effective_queued_count(&self) -> usize {
+        if self.queue_snapshot_version > 0 {
+            self.queued_total
+        } else {
+            self.pending_count
+        }
     }
 
     fn move_left(&mut self) {
+        self.preferred_cursor_col = None;
         if self.cursor == 0 {
             return;
         }
-        let mut next = self.cursor - 1;
-        while next > 0 && !self.draft.is_char_boundary(next) {
-            next -= 1;
-        }
-        self.cursor = next;
+        let bounds = draft_canonical_boundaries(&self.draft);
+        self.cursor = bounds
+            .iter()
+            .copied()
+            .rev()
+            .find(|&b| b < self.cursor)
+            .unwrap_or(0);
     }
 
     fn move_right(&mut self) {
+        self.preferred_cursor_col = None;
         if self.cursor >= self.draft.len() {
             return;
         }
-        let mut next = self.cursor + 1;
-        while next < self.draft.len() && !self.draft.is_char_boundary(next) {
-            next += 1;
-        }
-        self.cursor = next;
+        let bounds = draft_canonical_boundaries(&self.draft);
+        self.cursor = bounds
+            .iter()
+            .copied()
+            .find(|&b| b > self.cursor)
+            .unwrap_or(self.draft.len());
     }
 
     fn backspace(&mut self) {
         if self.cursor == 0 {
             return;
         }
-        let prev = self.cursor;
-        self.move_left();
-        self.draft.drain(self.cursor..prev);
+        let bounds = draft_canonical_boundaries(&self.draft);
+        let end = bounds
+            .iter()
+            .copied()
+            .find(|&b| b >= self.cursor)
+            .unwrap_or(self.draft.len());
+        let start = bounds
+            .iter()
+            .copied()
+            .rev()
+            .find(|&b| b < self.cursor)
+            .unwrap_or(0);
+        self.draft.drain(start..end);
+        self.cursor = start;
+        self.canonicalize_cursor_after_edit();
+        self.preferred_cursor_col = None;
         self.draft_rev = self.draft_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
@@ -1558,12 +2077,22 @@ impl AcpTuiState {
         if self.cursor >= self.draft.len() {
             return;
         }
-        let start = self.cursor;
-        let mut end = start + 1;
-        while end < self.draft.len() && !self.draft.is_char_boundary(end) {
-            end += 1;
-        }
+        let bounds = draft_canonical_boundaries(&self.draft);
+        let start = bounds
+            .iter()
+            .copied()
+            .rev()
+            .find(|&b| b <= self.cursor)
+            .unwrap_or(0);
+        let end = bounds
+            .iter()
+            .copied()
+            .find(|&b| b > start)
+            .unwrap_or(self.draft.len());
         self.draft.drain(start..end);
+        self.cursor = start;
+        self.canonicalize_cursor_after_edit();
+        self.preferred_cursor_col = None;
         self.draft_rev = self.draft_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
@@ -1573,34 +2102,34 @@ impl AcpTuiState {
         if self.cursor == 0 {
             return;
         }
-        let end = self.cursor;
-        let mut pos = end;
-        while pos > 0 {
-            let mut prev = pos - 1;
-            while prev > 0 && !self.draft.is_char_boundary(prev) {
-                prev -= 1;
-            }
-            let ch = self.draft[prev..pos].chars().next();
-            if ch.is_some_and(char::is_whitespace) {
-                pos = prev;
+        let bounds = draft_canonical_boundaries(&self.draft);
+        let end = bounds
+            .iter()
+            .copied()
+            .find(|&b| b >= self.cursor)
+            .unwrap_or(self.draft.len());
+        let mut idx = bounds.iter().position(|&b| b == end).unwrap_or(bounds.len().saturating_sub(1));
+        while idx > 0 {
+            let seg = &self.draft[bounds[idx - 1]..bounds[idx]];
+            if seg.chars().all(char::is_whitespace) {
+                idx -= 1;
             } else {
                 break;
             }
         }
-        while pos > 0 {
-            let mut prev = pos - 1;
-            while prev > 0 && !self.draft.is_char_boundary(prev) {
-                prev -= 1;
-            }
-            let ch = self.draft[prev..pos].chars().next();
-            if ch.is_some_and(|c| !c.is_whitespace()) {
-                pos = prev;
+        while idx > 0 {
+            let seg = &self.draft[bounds[idx - 1]..bounds[idx]];
+            if !seg.chars().all(char::is_whitespace) {
+                idx -= 1;
             } else {
                 break;
             }
         }
+        let pos = bounds[idx];
         self.draft.drain(pos..end);
         self.cursor = pos;
+        self.canonicalize_cursor_after_edit();
+        self.preferred_cursor_col = None;
         self.draft_rev = self.draft_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
@@ -1633,6 +2162,11 @@ impl AcpTuiState {
                 name: "model".to_owned(),
                 description: "Select or switch active model".to_owned(),
                 input_hint: "[model_id]".to_owned(),
+            },
+            SlashCommand {
+                name: "tasks".to_owned(),
+                description: "Inspect or toggle active tasks tray".to_owned(),
+                input_hint: "[toggle|show|hide]".to_owned(),
             },
             SlashCommand {
                 name: "clear".to_owned(),
@@ -1762,7 +2296,9 @@ impl AcpTuiState {
             };
             let panel = format!(
                 "Usage · seat={} · model={model_label}\n  turns: {} · queued: {}\n  tokens: {tokens_str}\n  quota: {quota_str}",
-                self.execution, self.session_usage.turns, self.pending_count
+                self.execution,
+                self.session_usage.turns,
+                self.effective_queued_count()
             );
             self.push_entry(TranscriptEntry::SystemNotice {
                 level: "info".to_owned(),
@@ -1784,11 +2320,78 @@ impl AcpTuiState {
             });
             return Some(None);
         }
+        if trimmed == "/tasks" || trimmed.starts_with("/tasks ") {
+            let arg = trimmed.strip_prefix("/tasks").unwrap_or("").trim();
+            self.clear_draft_state();
+            match arg {
+                "toggle" => {
+                    self.tasks_tray_collapsed = !self.tasks_tray_collapsed;
+                    let state_str = if self.tasks_tray_collapsed {
+                        "hidden"
+                    } else {
+                        "visible"
+                    };
+                    self.push_entry(TranscriptEntry::SystemNotice {
+                        level: "info".to_owned(),
+                        text: format!(
+                            "active tasks tray {state_str} ({} active)",
+                            self.active_tasks.len()
+                        ),
+                    });
+                }
+                "hide" => {
+                    self.tasks_tray_collapsed = true;
+                    self.push_entry(TranscriptEntry::SystemNotice {
+                        level: "info".to_owned(),
+                        text: format!(
+                            "active tasks tray hidden ({} active)",
+                            self.active_tasks.len()
+                        ),
+                    });
+                }
+                "show" => {
+                    self.tasks_tray_collapsed = false;
+                    self.push_entry(TranscriptEntry::SystemNotice {
+                        level: "info".to_owned(),
+                        text: format!(
+                            "active tasks tray visible ({} active)",
+                            self.active_tasks.len()
+                        ),
+                    });
+                }
+                "" => {
+                    if self.active_tasks.is_empty() {
+                        self.push_entry(TranscriptEntry::SystemNotice {
+                            level: "info".to_owned(),
+                            text: "Active tasks: none".to_owned(),
+                        });
+                    } else {
+                        let mut lines = vec![format!(
+                            "Active tasks ({}, tray={}):",
+                            self.active_tasks.len(),
+                            if self.tasks_tray_collapsed {
+                                "hidden"
+                            } else {
+                                "visible"
+                            }
+                        )];
+                        for task in &self.active_tasks {
+                            lines.push(format!("  [{}] {}", task.started_hms, task.summary));
+                        }
+                        self.push_entry(TranscriptEntry::SystemNotice {
+                            level: "info".to_owned(),
+                            text: lines.join("\n"),
+                        });
+                    }
+                }
+                _ => {
+                    self.local_warning = Some("usage: /tasks [toggle|show|hide]".to_owned());
+                }
+            }
+            return Some(None);
+        }
         if trimmed == "/help" {
-            self.draft.clear();
-            self.cursor = 0;
-            self.draft_rev = self.draft_rev.wrapping_add(1);
-            self.local_warning = None;
+            self.clear_draft_state();
             let extra_cmds = if self.available_commands.is_empty() {
                 String::new()
             } else {
@@ -1801,7 +2404,7 @@ impl AcpTuiState {
                 format!("\n  backend: {}", names.join(" "))
             };
             let panel = format!(
-                "Commands: /usage · /model [id] · /clear · /help{extra_cmds}\n  Keys: Enter send · Shift/Alt+Enter newline · Ctrl+O expand/collapse · PgUp/PgDn scroll · Ctrl+C clear/cancel · {} detach",
+                "Commands: /usage · /model [id] · /tasks [toggle|show|hide] · /clear · /help{extra_cmds}\n  Keys: Enter send · Ctrl+J/Shift+Enter/Alt+Enter newline · Alt+M promote queued · Esc cancel · Ctrl+O expand/collapse · PgUp/PgDn scroll · Ctrl+C clear/cancel · {} detach",
                 self.detach_hint
             );
             self.push_entry(TranscriptEntry::SystemNotice {
@@ -1989,9 +2592,14 @@ impl AcpTuiState {
                 use_decstbm: false,
                 transcript_rows: 0,
                 popup_rows: 0,
+                has_spinner_row: false,
                 has_warning_row: false,
+                queued_rows: 0,
                 has_rules: false,
                 input_rows: 0,
+                has_middle_rule: false,
+                tasks_shown: 0,
+                has_tasks_overflow: false,
                 has_status_row: false,
                 dock_rows: 0,
             };
@@ -2003,9 +2611,14 @@ impl AcpTuiState {
                 use_decstbm: false,
                 transcript_rows: 0,
                 popup_rows: 0,
+                has_spinner_row: false,
                 has_warning_row: false,
+                queued_rows: 0,
                 has_rules: false,
                 input_rows: 1,
+                has_middle_rule: false,
+                tasks_shown: 0,
+                has_tasks_overflow: false,
                 has_status_row: false,
                 dock_rows: 1,
             };
@@ -2017,32 +2630,91 @@ impl AcpTuiState {
                 use_decstbm: false,
                 transcript_rows: 0,
                 popup_rows: 0,
+                has_spinner_row: false,
                 has_warning_row: false,
+                queued_rows: 0,
                 has_rules: false,
                 input_rows: 1,
+                has_middle_rule: false,
+                tasks_shown: 0,
+                has_tasks_overflow: false,
                 has_status_row: true,
                 dock_rows: 2,
             };
         }
 
-        let mut transcript_rows = rows - 2; // reserve mandatory input(1) + status(1)
+        // Single-pass unified dock geometry with explicit collapse priority (`DIR-264`):
+        // 1. Mandatory input(1) + status(1)
+        let mut transcript_rows = rows - 2;
+        // 2. Top + bottom hairlines (2)
         let has_rules = transcript_rows >= 4;
         if has_rules {
             transcript_rows -= 2;
         }
+        // 3. Auto-growing soft-wrap multi-line composer (`1 ..= min(ui.max_input_rows, (rows/3).max(1))`)
+        let avail_input = input_avail_cols(cols);
+        let dlayout = build_draft_visual_layout(&self.draft, self.cursor, avail_input);
+        let max_input = self
+            .ui_theme
+            .max_input_rows
+            .min((rows / 3).max(1))
+            .max(1);
+        let extra_input = dlayout
+            .rows
+            .len()
+            .max(1)
+            .min(max_input)
+            .saturating_sub(1)
+            .min(transcript_rows.saturating_sub(2));
+        let input_rows = 1 + extra_input;
+        transcript_rows -= extra_input;
+        // 4. Live turn spinner row (1)
+        let has_spinner_row = self.has_active_turn() && transcript_rows >= 3;
+        if has_spinner_row {
+            transcript_rows -= 1;
+        }
+        // 5. Dedicated local warning row (1)
         let has_warning_row = self.local_warning.is_some() && transcript_rows >= 3;
         if has_warning_row {
             transcript_rows -= 1;
         }
-        let draft_lines = self.draft.split('\n').count().max(1);
-        let extra_input = draft_lines
-            .saturating_sub(1)
-            .min(4)
-            .min(rows / 3)
-            .min(transcript_rows.saturating_sub(2));
-        let input_rows = 1 + extra_input;
-        transcript_rows -= extra_input;
-
+        // 6. Live queued-messages strip (`1..=4`, 3 previews + optional `+K more`)
+        let want_queued = if self.queued_total == 0 {
+            0
+        } else {
+            let shown = self.queued_previews.len().min(3);
+            let overflow = usize::from(self.queued_total > shown || shown == 0);
+            (shown + overflow).min(4)
+        };
+        let queued_rows = want_queued.min(transcript_rows.saturating_sub(2));
+        transcript_rows -= queued_rows;
+        // 7. Collapsible active-tasks tray (middle hairline + `1..=min(N, max_task_rows)` + optional `+K more`)
+        let mut has_middle_rule = false;
+        let mut tasks_shown = 0usize;
+        let mut has_tasks_overflow = false;
+        if !self.active_tasks.is_empty()
+            && !self.tasks_tray_collapsed
+            && self.ui_theme.max_task_rows > 0
+        {
+            let middle_cost = usize::from(has_rules);
+            if transcript_rows.saturating_sub(2) > middle_cost {
+                has_middle_rule = has_rules;
+                let avail_task_rows = transcript_rows.saturating_sub(2 + middle_cost);
+                let cap = self.ui_theme.max_task_rows.min(avail_task_rows);
+                if self.active_tasks.len() <= cap {
+                    tasks_shown = self.active_tasks.len();
+                    has_tasks_overflow = false;
+                } else if cap < avail_task_rows {
+                    tasks_shown = cap;
+                    has_tasks_overflow = true;
+                } else {
+                    tasks_shown = avail_task_rows.saturating_sub(1);
+                    has_tasks_overflow = true;
+                }
+                transcript_rows -= middle_cost + tasks_shown + usize::from(has_tasks_overflow);
+            }
+        }
+        // 8. Slash-command / model-selector popup (`1..=6`)
         let popup_total = self.current_popup_items().len();
         let popup_rows = popup_total.min(6).min(transcript_rows.saturating_sub(2));
         transcript_rows -= popup_rows;
@@ -2054,9 +2726,14 @@ impl AcpTuiState {
             use_decstbm: transcript_rows >= 2 && transcript_rows < rows,
             transcript_rows,
             popup_rows,
+            has_spinner_row,
             has_warning_row,
+            queued_rows,
             has_rules,
             input_rows,
+            has_middle_rule,
+            tasks_shown,
+            has_tasks_overflow,
             has_status_row: true,
             dock_rows,
         }
@@ -2072,6 +2749,9 @@ impl AcpTuiState {
         now: Instant,
     ) -> Vec<String> {
         let p = self.color_profile;
+        let t = &self.ui_theme.tokens;
+        let rst = self.reset();
+        let ascii = self.glyph_ascii();
         let mut lines = Vec::new();
         match entry {
             TranscriptEntry::TurnStart {
@@ -2086,30 +2766,22 @@ impl AcpTuiState {
                         first = false;
                         if *is_human {
                             lines.push(format!(
-                                "{}> {}{}{}",
-                                sgr(p, "\x1b[1;38;5;252m"),
-                                sgr(p, "\x1b[0;38;5;255m"),
-                                raw_line,
-                                sgr(p, "\x1b[0m"),
+                                "{}> {rst}{}{raw_line}{rst}",
+                                self.style(t.user_bar),
+                                self.style(t.user_prompt),
                             ));
                         } else {
                             lines.push(format!(
-                                "{}{}{} {}> {}{}{}",
-                                sgr(p, "\x1b[1;38;5;75m"),
-                                badge,
-                                sgr(p, "\x1b[0m"),
-                                sgr(p, "\x1b[38;5;244m"),
-                                sgr(p, "\x1b[38;5;252m"),
-                                raw_line,
-                                sgr(p, "\x1b[0m"),
+                                "{}{badge}{rst} {}> {rst}{}{raw_line}{rst}",
+                                self.style(t.external_badge),
+                                self.style(t.thought),
+                                self.style(t.user_prompt),
                             ));
                         }
                     } else {
                         lines.push(format!(
-                            "{}  {}{}",
-                            sgr(p, "\x1b[38;5;252m"),
-                            raw_line,
-                            sgr(p, "\x1b[0m"),
+                            "{}  {raw_line}{rst}",
+                            self.style(t.user_prompt),
                         ));
                     }
                 }
@@ -2121,17 +2793,30 @@ impl AcpTuiState {
                 replayed_no_timer,
                 ..
             } => {
+                if !self.thoughts_expanded
+                    && matches!(self.ui_theme.show_thoughts, ShowThoughts::Hidden)
+                {
+                    return lines;
+                }
+                let open_dot = if ascii { "o" } else { "○" };
+                let ell = if ascii { "..." } else { "…" };
                 let header = match finished_at {
                     None => {
                         let secs = now.saturating_duration_since(*started_at).as_secs_f64();
                         if *replayed_no_timer {
-                            "○ Thinking…".to_owned()
+                            format!("{open_dot} Thinking{ell}")
                         } else {
-                            format!("○ Thought for {secs:.1}s (…)")
+                            format!("{open_dot} Thought for {secs:.1}s ({ell})")
                         }
                     }
                     Some(end) => {
-                        let glyph = if self.details_expanded { "▾" } else { "▸" };
+                        let glyph = if self.thoughts_expanded {
+                            if ascii { "v" } else { "▾" }
+                        } else if ascii {
+                            ">"
+                        } else {
+                            "▸"
+                        };
                         if *replayed_no_timer {
                             format!("{glyph} Thought")
                         } else {
@@ -2144,26 +2829,19 @@ impl AcpTuiState {
                         }
                     }
                 };
-                lines.push(format!(
-                    "{}{}{}",
-                    sgr(p, "\x1b[38;5;244m"),
-                    header,
-                    sgr(p, "\x1b[0m"),
-                ));
-                if self.details_expanded {
+                let th_sgr = self.style(t.thought);
+                lines.push(format!("{th_sgr}{header}{rst}"));
+                if self.thoughts_expanded {
                     for raw_line in text.split('\n') {
-                        lines.push(format!(
-                            "{}  {}{}",
-                            sgr(p, "\x1b[38;5;242m"),
-                            raw_line,
-                            sgr(p, "\x1b[0m"),
-                        ));
+                        lines.push(format!("{th_sgr}  {raw_line}{rst}"));
                     }
                 }
             }
-            TranscriptEntry::Assistant { lines: src_lines, .. } => {
+            TranscriptEntry::Assistant {
+                lines: src_lines, ..
+            } => {
                 for al in src_lines {
-                    lines.push(render_markdown_logical_line(al, p));
+                    lines.push(render_markdown_logical_line(al, &self.ui_theme, p));
                 }
             }
             TranscriptEntry::ToolCall {
@@ -2173,64 +2851,68 @@ impl AcpTuiState {
                 detail,
                 ..
             } => {
-                let (dot_color, verb) = classify_tool_presentation(kind, status);
+                let (dot_spec, verb) = classify_tool_presentation(kind, status, t);
+                let dot = if ascii { "*" } else { "●" };
                 let raw_summary = if title.is_empty() || title.eq_ignore_ascii_case("tool") {
-                    if detail.is_empty() { "tool" } else { detail.as_str() }
+                    if detail.is_empty() {
+                        "tool"
+                    } else {
+                        detail.as_str()
+                    }
                 } else {
                     title.as_str()
                 };
                 let summary_text = compact_tool_summary(raw_summary);
-                let display_summary = if self.details_expanded {
+                let display_summary = if self.tool_details_expanded {
                     summary_text
                 } else {
                     let cap = cols.saturating_sub(14).clamp(12, 100);
-                    truncate_display_width(&summary_text, cap)
+                    truncate_display_width(&summary_text, cap, ascii)
                 };
                 lines.push(format!(
-                    "{}●{} {}{} {}{}{}",
-                    sgr(p, dot_color),
-                    sgr(p, "\x1b[0m"),
-                    sgr(p, "\x1b[38;5;250m"),
-                    verb,
-                    sgr(p, "\x1b[38;5;245m"),
-                    display_summary,
-                    sgr(p, "\x1b[0m"),
+                    "{}{dot}{rst} {}{verb} {}{display_summary}{rst}",
+                    self.style(dot_spec),
+                    self.style(t.assistant_text),
+                    self.style(t.thought),
                 ));
-                if self.details_expanded && !detail.is_empty() && detail != title {
-                    lines.push(format!(
-                        "{}  {}{}",
-                        sgr(p, "\x1b[38;5;242m"),
-                        detail,
-                        sgr(p, "\x1b[0m"),
-                    ));
+                if self.tool_details_expanded && !detail.is_empty() && detail != title {
+                    lines.push(format!("{}  {detail}{rst}", self.style(t.thought)));
                 }
             }
             TranscriptEntry::TurnEnd {
                 stop_reason, error, ..
             } => {
+                let sep = if ascii { "-" } else { "·" };
                 let msg = if error.is_empty() {
-                    format!("· turn {stop_reason}")
+                    format!("{sep} turn {stop_reason}")
                 } else {
-                    format!("· turn {stop_reason}: {error}")
+                    format!("{sep} turn {stop_reason}: {error}")
                 };
-                let color = if error.is_empty() {
-                    "\x1b[38;5;244m"
+                let spec = if error.is_empty() {
+                    t.thought
                 } else {
-                    "\x1b[38;5;203m"
+                    t.tool_err
                 };
-                lines.push(format!("{}{}{}", sgr(p, color), msg, sgr(p, "\x1b[0m")));
+                lines.push(format!("{}{msg}{rst}", self.style(spec)));
             }
             TranscriptEntry::SystemNotice { level, text } => {
-                let color = match level.as_str() {
-                    "error" => "\x1b[38;5;203m",
-                    "warn" => "\x1b[38;5;214m",
-                    _ => "\x1b[38;5;245m",
+                let spec = match level.as_str() {
+                    "error" => t.tool_err,
+                    "warn" => t.tool_running,
+                    _ => t.thought,
                 };
                 let prefix = match level.as_str() {
-                    "error" => "✗ ",
-                    "warn" => "⚠ ",
-                    _ => "· ",
+                    "error" => {
+                        if ascii { "x " } else { "✗ " }
+                    }
+                    "warn" => {
+                        if ascii { "! " } else { "⚠ " }
+                    }
+                    _ => {
+                        if ascii { "- " } else { "· " }
+                    }
                 };
+                let col_sgr = self.style(spec);
                 let mut first = true;
                 for raw_line in text.split('\n') {
                     let lead = if first {
@@ -2239,13 +2921,7 @@ impl AcpTuiState {
                     } else {
                         "  "
                     };
-                    lines.push(format!(
-                        "{}{}{}{}",
-                        sgr(p, color),
-                        lead,
-                        raw_line,
-                        sgr(p, "\x1b[0m"),
-                    ));
+                    lines.push(format!("{col_sgr}{lead}{raw_line}{rst}"));
                 }
             }
         }
@@ -2254,8 +2930,8 @@ impl AcpTuiState {
 
     /// Optimal redraw: emits ONLY the pinned bottom dock when neither geometry,
     /// dock height, nor transcript revision changed (preserving mouse selection
-    /// inside rows `1..=transcript_rows` while typing!), or full DECSTBM render
-    /// otherwise (`DIR-259`).
+    /// inside rows `1..=transcript_rows` while typing or animating the spinner!),
+    /// or full DECSTBM render otherwise (`DIR-259`, `DIR-264`).
     pub fn render_optimal(&mut self, rows: u16, cols: u16, sync_wrap: bool) -> Vec<u8> {
         self.render_optimal_at(rows, cols, sync_wrap, Instant::now())
     }
@@ -2267,10 +2943,12 @@ impl AcpTuiState {
         sync_wrap: bool,
         now: Instant,
     ) -> Vec<u8> {
+        self.last_render_cols = cols.max(1);
         let layout = self.compute_layout(rows, cols);
+        self.clamp_input_scroll_for_layout(&layout);
         let key = (rows, cols, layout.dock_rows, self.transcript_rev);
         if layout.use_decstbm && self.last_rendered == Some(key) {
-            return self.render_dock_only(&layout, sync_wrap);
+            return self.render_dock_only_at(&layout, sync_wrap, now);
         }
         let bytes = self.render_full_at(&layout, sync_wrap, now);
         self.decstbm_active = layout.use_decstbm;
@@ -2296,7 +2974,7 @@ impl AcpTuiState {
             layout
                 .rows
                 .saturating_mul(layout.cols.min(256))
-                .min(MAX_VIEWPORT_EMIT_BYTES + 4096)
+                .min(MAX_VIEWPORT_EMIT_BYTES + MAX_DOCK_EMIT_BYTES)
                 .saturating_add(512),
         );
         if sync_wrap {
@@ -2309,7 +2987,7 @@ impl AcpTuiState {
                 out.push_str("\x1b[r");
             }
             out.push_str("\x1b[2J");
-            let (cur_row, cur_col) = self.append_dock(&mut out, layout, 0);
+            let (cur_row, cur_col) = self.append_dock_bounded(&mut out, layout, 0, now);
             out.push_str(&format!("\x1b[{cur_row};{cur_col}H\x1b[?25h"));
             if sync_wrap {
                 out.push_str("\x1b[?2026l");
@@ -2329,7 +3007,7 @@ impl AcpTuiState {
         let eff_scroll = self.append_transcript_region(&mut out, layout.cols, t_rows, now);
 
         // 3. Render pinned bottom dock strictly below row `t_rows` via absolute CUP.
-        let (cur_row, cur_col) = self.append_dock(&mut out, layout, eff_scroll);
+        let (cur_row, cur_col) = self.append_dock_bounded(&mut out, layout, eff_scroll, now);
         out.push_str(&format!("\x1b[{cur_row};{cur_col}H\x1b[?25h"));
         if sync_wrap {
             out.push_str("\x1b[?2026l");
@@ -2337,13 +3015,25 @@ impl AcpTuiState {
         out.into_bytes()
     }
 
-    fn render_dock_only(&self, layout: &LayoutGeometry, sync_wrap: bool) -> Vec<u8> {
-        let mut out = String::with_capacity(layout.dock_rows.saturating_mul(layout.cols.min(256)) + 256);
+    fn render_dock_only_at(
+        &self,
+        layout: &LayoutGeometry,
+        sync_wrap: bool,
+        now: Instant,
+    ) -> Vec<u8> {
+        let mut out = String::with_capacity(
+            layout
+                .dock_rows
+                .saturating_mul(layout.cols.min(256))
+                .min(MAX_DOCK_EMIT_BYTES)
+                .saturating_add(256),
+        );
         if sync_wrap {
             out.push_str("\x1b[?2026h");
         }
         out.push_str("\x1b[?25l\x1b[?6l");
-        let (cur_row, cur_col) = self.append_dock(&mut out, layout, self.scroll_offset);
+        let (cur_row, cur_col) =
+            self.append_dock_bounded(&mut out, layout, self.scroll_offset, now);
         out.push_str(&format!("\x1b[{cur_row};{cur_col}H\x1b[?25h"));
         if sync_wrap {
             out.push_str("\x1b[?2026l");
@@ -2469,14 +3159,88 @@ impl AcpTuiState {
         eff_scroll
     }
 
+    fn append_dock_bounded(
+        &self,
+        out: &mut String,
+        layout: &LayoutGeometry,
+        eff_scroll: usize,
+        now: Instant,
+    ) -> (usize, usize) {
+        let mut dock_buf = String::with_capacity(
+            layout
+                .dock_rows
+                .saturating_mul(layout.cols.min(256))
+                .min(MAX_DOCK_EMIT_BYTES),
+        );
+        let pos = self.append_dock(&mut dock_buf, layout, eff_scroll, now);
+        if dock_buf.len() <= MAX_DOCK_EMIT_BYTES {
+            out.push_str(&dock_buf);
+            return pos;
+        }
+        // Hard `MAX_DOCK_EMIT_BYTES` ceiling fallback on extreme terminal widths or
+        // combining-mark floods (`DIR-264` Gate-2 P1): render minimal UTF-8-byte-bounded
+        // plain composer + footer guaranteed strictly `<= MAX_DOCK_EMIT_BYTES`.
+        let safe_cols = layout.cols.min(256);
+        let mut fallback = String::with_capacity(1024);
+        let input_row = layout
+            .rows
+            .saturating_sub(usize::from(layout.has_status_row))
+            .max(1);
+        fallback.push_str(&format!("\x1b[{input_row};1H\x1b[2K"));
+        let avail = input_avail_cols(safe_cols);
+        let dlayout = build_draft_visual_layout(&self.draft, self.cursor, avail);
+        let prefix = if safe_cols <= 2 {
+            ""
+        } else if safe_cols <= 4 {
+            ">"
+        } else {
+            "> "
+        };
+        let prefix_w = display_width_str(prefix);
+        fallback.push_str(prefix);
+        if let Some(vrow) = dlayout.rows.get(dlayout.cursor_row) {
+            let line = clip_display_width_and_bytes(
+                &vrow.rendered,
+                safe_cols.saturating_sub(prefix_w),
+                MAX_DOCK_LINE_BYTES,
+            );
+            fallback.push_str(&line);
+        }
+        let cur_r = input_row;
+        let cur_c = (prefix_w + dlayout.cursor_col + 1).clamp(1, safe_cols.max(1));
+        if layout.has_status_row && layout.rows >= 2 {
+            let row = layout.rows;
+            fallback.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+            let summary = clip_display_width_and_bytes(
+                &format!("{} q:{}", self.execution, self.effective_queued_count()),
+                safe_cols,
+                256,
+            );
+            fallback.push_str(&summary);
+        }
+        if fallback.len() > MAX_DOCK_EMIT_BYTES {
+            fallback = truncate_utf8_bytes(&fallback, MAX_DOCK_EMIT_BYTES);
+        }
+        out.push_str(&fallback);
+        (cur_r.clamp(1, layout.rows), cur_c.clamp(1, layout.cols))
+    }
+
     fn append_dock(
         &self,
         out: &mut String,
         layout: &LayoutGeometry,
         eff_scroll: usize,
+        now: Instant,
     ) -> (usize, usize) {
-        let p = self.color_profile;
+        let t = &self.ui_theme.tokens;
+        let rst = self.reset();
+        let ascii = self.glyph_ascii();
         let cols = layout.cols;
+        let rule_ch = if ascii { '-' } else { '─' };
+        let rule_width = cols.min(1024);
+        let sep = if ascii { "|" } else { "·" };
+        let dot = if ascii { "*" } else { "●" };
+        let arrow = if ascii { ">" } else { "▸" };
         let mut row = layout.rows.saturating_sub(layout.dock_rows) + 1;
 
         // 1. Optional slash-command or model-selector popup rows
@@ -2489,113 +3253,346 @@ impl AcpTuiState {
                 0
             };
             let win_end = (win_start + layout.popup_rows).min(items.len());
+            let sel_sgr = self.style(t.slash_selected);
+            let pop_sgr = self.style(t.slash_popup);
+            let dash = if ascii { "-" } else { "—" };
             for item in &items[win_start..win_end] {
                 out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
-                let marker = if item.active_marker { "●" } else { " " };
+                let marker = if item.active_marker { dot } else { " " };
                 let desc_part = if item.description.is_empty() {
                     String::new()
                 } else {
-                    format!(" — {}", item.description)
+                    format!(" {dash} {}", item.description)
                 };
                 let text = format!(" {marker} {}{desc_part}", item.label);
                 let clipped = clip_display_width(&text, cols);
                 if item.selected {
-                    out.push_str(sgr(p, "\x1b[48;5;237;38;5;255m"));
+                    out.push_str(&sel_sgr);
                     out.push_str(&clipped);
-                    out.push_str(sgr(p, "\x1b[0m"));
+                    out.push_str(rst);
                 } else {
-                    out.push_str(sgr(p, "\x1b[38;5;248m"));
+                    out.push_str(&pop_sgr);
                     out.push_str(&clipped);
-                    out.push_str(sgr(p, "\x1b[0m"));
+                    out.push_str(rst);
                 }
                 row += 1;
             }
         }
 
-        // 2. Optional dedicated warning row
+        // 2. Optional live 8-dot Braille / ASCII turn spinner row (`DIR-264` Pillar 3A)
+        if layout.has_spinner_row
+            && let Some(act) = &self.turn_activity
+        {
+            out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+            let glyph = if ascii {
+                SPINNER_ASCII[self.spinner_frame % SPINNER_ASCII.len()]
+            } else {
+                SPINNER_UNICODE[self.spinner_frame % SPINNER_UNICODE.len()]
+            };
+            let ell = if ascii { "..." } else { "…" };
+            let secs = now.saturating_duration_since(act.started_at).as_secs_f64();
+            let label = match &act.phase {
+                TurnPhase::Loading => format!("Loading{ell} {secs:.1}s"),
+                TurnPhase::Thinking => format!("Thinking{ell} {secs:.1}s"),
+                TurnPhase::RunningTool(title) => {
+                    let cap = cols.saturating_sub(20).clamp(8, 80);
+                    let short = truncate_display_width(title, cap, ascii);
+                    format!("Running {short}{ell} {secs:.1}s")
+                }
+                TurnPhase::Responding => format!("Responding{ell} {secs:.1}s"),
+            };
+            let clipped = clip_display_width(&format!("{glyph} {label}"), cols);
+            out.push_str(&self.style(t.tool_running));
+            out.push_str(&clipped);
+            out.push_str(rst);
+            row += 1;
+        }
+
+        // 3. Optional dedicated warning row
         if layout.has_warning_row
             && let Some(warn) = &self.local_warning
         {
             out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
             let line = clip_display_width(&format!("! {warn}"), cols);
-            out.push_str(sgr(p, "\x1b[38;5;214m"));
+            out.push_str(&self.style(t.tool_running));
             out.push_str(&line);
-            out.push_str(sgr(p, "\x1b[0m"));
+            out.push_str(rst);
             row += 1;
         }
 
-        // 3. Top hairline rule
+        // 4. Live queued-messages strip (`DIR-264` Pillar 3B)
+        if layout.queued_rows > 0 {
+            let q_sgr = self.style(t.thought);
+            let badge_sgr = self.style(t.external_badge);
+            let can_promote =
+                self.daemon_supports_promote_queued && !self.promotable_human_id.is_empty();
+            let has_overflow =
+                self.queued_total > self.queued_previews.len().min(3) || self.queued_previews.is_empty();
+            let preview_slots = if has_overflow {
+                layout.queued_rows.saturating_sub(1).min(self.queued_previews.len())
+            } else {
+                layout.queued_rows.min(self.queued_previews.len())
+            };
+            let mut showed_promotable = false;
+            for item in self.queued_previews.iter().take(preview_slots) {
+                out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+                if item.source == "human" {
+                    let promote_hint = if can_promote && item.id == self.promotable_human_id {
+                        showed_promotable = true;
+                        "  (alt+m to send immediately)"
+                    } else {
+                        ""
+                    };
+                    let hint_w = display_width_str(promote_hint);
+                    let snippet_cap = cols.saturating_sub(hint_w + 3).max(4);
+                    let snippet = truncate_display_width(&item.preview, snippet_cap, ascii);
+                    let line = clip_display_width(&format!("{arrow} {snippet}{promote_hint}"), cols);
+                    out.push_str(&q_sgr);
+                    out.push_str(&line);
+                    out.push_str(rst);
+                } else {
+                    let badge = format_source_badge(&item.source);
+                    let prefix_plain = format!("{arrow} {badge} ");
+                    let prefix_w = display_width_str(&prefix_plain);
+                    let snippet = truncate_display_width(
+                        &item.preview,
+                        cols.saturating_sub(prefix_w).max(1),
+                        ascii,
+                    );
+                    if prefix_w < cols {
+                        out.push_str(&q_sgr);
+                        out.push_str(arrow);
+                        out.push(' ');
+                        out.push_str(rst);
+                        out.push_str(&badge_sgr);
+                        out.push_str(&badge);
+                        out.push_str(rst);
+                        out.push(' ');
+                        out.push_str(&q_sgr);
+                        out.push_str(&snippet);
+                        out.push_str(rst);
+                    } else {
+                        let clipped = clip_display_width(&prefix_plain, cols);
+                        out.push_str(&q_sgr);
+                        out.push_str(&clipped);
+                        out.push_str(rst);
+                    }
+                }
+                row += 1;
+            }
+            if layout.queued_rows > preview_slots {
+                out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+                let remaining = self.queued_total.saturating_sub(preview_slots);
+                let msg = if can_promote && !showed_promotable {
+                    format!(
+                        "{arrow} +{remaining} more queued  (alt+m to send queued human prompt immediately)"
+                    )
+                } else {
+                    format!("{arrow} +{remaining} more queued")
+                };
+                let clipped = clip_display_width(&msg, cols);
+                out.push_str(&q_sgr);
+                out.push_str(&clipped);
+                out.push_str(rst);
+                row += 1;
+            }
+        }
+
+        // 5. Top hairline rule
         if layout.has_rules {
             out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
-            out.push_str(sgr(p, "\x1b[38;5;239m"));
-            for _ in 0..cols {
-                out.push('─');
+            out.push_str(&self.style(t.hairline));
+            for _ in 0..rule_width {
+                out.push(rule_ch);
             }
-            out.push_str(sgr(p, "\x1b[0m"));
+            out.push_str(rst);
             row += 1;
         }
 
-        // 4. Dedicated local human input editor box (1..=input_rows, multi-line safe)
+        // 6. Dedicated soft-wrapping local human input composer (`1..=input_rows`)
         let input_start_row = row;
         let (cursor_row, cursor_col) =
             self.append_input_box(out, input_start_row, layout.input_rows, cols);
         row += layout.input_rows;
 
-        // 5. Bottom hairline rule
+        // 7. Middle hairline + collapsible active tasks tray (`0..=max_task_rows` + `+K more`)
+        if layout.has_middle_rule {
+            out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+            out.push_str(&self.style(t.hairline));
+            for _ in 0..rule_width {
+                out.push(rule_ch);
+            }
+            out.push_str(rst);
+            row += 1;
+        }
+        if layout.tasks_rows() > 0 {
+            let dot_sgr = self.style(t.task_dot);
+            let txt_sgr = self.style(t.task_text);
+            let run_sgr = self.style(t.tool_running);
+            let show_n = layout.tasks_shown.min(self.active_tasks.len());
+            for task in self.active_tasks.iter().take(show_n) {
+                out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+                let status_suffix = "  running";
+                let lead = format!("{dot} [{}] ", task.started_hms);
+                let fixed_w = display_width_str(&lead) + display_width_str(status_suffix);
+                if fixed_w + 2 <= cols {
+                    let sum = truncate_display_width(&task.summary, cols - fixed_w, ascii);
+                    out.push_str(&dot_sgr);
+                    out.push_str(dot);
+                    out.push_str(rst);
+                    out.push_str(&txt_sgr);
+                    out.push_str(&format!(" [{}] {sum}", task.started_hms));
+                    out.push_str(rst);
+                    out.push_str(&run_sgr);
+                    out.push_str(status_suffix);
+                    out.push_str(rst);
+                } else {
+                    let plain = format!("{lead}{}{status_suffix}", task.summary);
+                    let clipped = clip_display_width(&plain, cols);
+                    out.push_str(&txt_sgr);
+                    out.push_str(&clipped);
+                    out.push_str(rst);
+                }
+                row += 1;
+            }
+            if layout.has_tasks_overflow {
+                out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+                let more = self.active_tasks.len().saturating_sub(show_n);
+                let line = clip_display_width(&format!("  +{more} more active tasks (/tasks)"), cols);
+                out.push_str(&txt_sgr);
+                out.push_str(&line);
+                out.push_str(rst);
+                row += 1;
+            }
+        }
+
+        // 8. Bottom hairline rule
         if layout.has_rules {
             out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
-            out.push_str(sgr(p, "\x1b[38;5;239m"));
-            for _ in 0..cols {
-                out.push('─');
+            out.push_str(&self.style(t.hairline));
+            for _ in 0..rule_width {
+                out.push(rule_ch);
             }
-            out.push_str(sgr(p, "\x1b[0m"));
+            out.push_str(rst);
             row += 1;
         }
 
-        // 6. 1-line muted status footer
+        // 9. Antigravity 1-line split status footer
         if layout.has_status_row && row <= layout.rows {
             out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+            let (left_dot_spec, left_text) = if self.has_active_turn() {
+                (t.tool_running, format!(" working {sep} esc to cancel"))
+            } else {
+                (
+                    t.tool_ok,
+                    format!(
+                        " ready {sep} enter send {sep} / commands {sep} {} detach",
+                        self.detach_hint
+                    ),
+                )
+            };
+            let left_plain = format!("{dot}{left_text}");
+
             let model_part = if self.current_model.is_empty() {
                 String::new()
             } else {
-                format!(" · {}", self.current_model)
+                format!(" {sep} {}", self.current_model)
             };
-            let frozen_tag = if self.frozen { " · FROZEN" } else { "" };
+            let tasks_part = if self.active_tasks.is_empty() {
+                String::new()
+            } else if self.active_tasks.len() == 1 {
+                format!(" {sep} 1 task")
+            } else {
+                format!(" {sep} {} tasks", self.active_tasks.len())
+            };
+            let frozen_tag = if self.frozen {
+                format!(" {sep} FROZEN")
+            } else {
+                String::new()
+            };
             let fence_tag = if self.fence != "open" {
-                format!(" · fence:{}", self.fence)
+                format!(" {sep} fence:{}", self.fence)
             } else {
                 String::new()
             };
             let scroll_tag = if eff_scroll > 0 {
-                format!(" · scroll:+{eff_scroll}")
+                format!(" {sep} scroll:+{eff_scroll}")
             } else {
                 String::new()
             };
-            let send_tag = if self.pending_submit.is_some() || self.pending_model_req.is_some() {
-                " · sending…"
+            let send_tag = if self.pending_submit.is_some()
+                || self.pending_model_req.is_some()
+                || self.pending_promote_req.is_some()
+            {
+                if ascii {
+                    format!(" {sep} sending...")
+                } else {
+                    format!(" {sep} sending…")
+                }
             } else {
-                ""
+                String::new()
             };
-            let exp_tag = if self.details_expanded {
-                " · expanded"
+            let exp_tag = if self.details_expanded() {
+                format!(" {sep} expanded")
             } else {
-                ""
+                String::new()
             };
             let warn_inline = if !layout.has_warning_row
                 && let Some(w) = &self.local_warning
             {
-                format!(" · ! {w}")
+                format!(" {sep} ! {w}")
             } else {
                 String::new()
             };
-            let footer = format!(
-                "{}{model_part} · {} · q:{}{frozen_tag}{fence_tag}{send_tag}{scroll_tag}{exp_tag}{warn_inline} · {} detach",
-                self.execution, self.status, self.pending_count, self.detach_hint
+            let q_disp = self.effective_queued_count();
+            let right_plain = format!(
+                "{}{model_part}{tasks_part} {sep} q:{q_disp}{frozen_tag}{fence_tag}{send_tag}{scroll_tag}{exp_tag}{warn_inline}",
+                self.execution
             );
-            let clipped = clip_display_width(&footer, cols);
-            out.push_str(sgr(p, "\x1b[38;5;244m"));
-            out.push_str(&clipped);
-            out.push_str(sgr(p, "\x1b[0m"));
+
+            let left_w = display_width_str(&left_plain);
+            let right_w = display_width_str(&right_plain);
+            let left_sgr = self.style(t.status_left);
+            let right_sgr = self.style(t.status_right);
+            let dot_sgr = self.style(left_dot_spec);
+
+            if left_w + 2 + right_w <= cols {
+                let gap = cols - left_w - right_w;
+                out.push_str(&dot_sgr);
+                out.push_str(dot);
+                out.push_str(rst);
+                out.push_str(&left_sgr);
+                out.push_str(&left_text);
+                out.push_str(rst);
+                for _ in 0..gap {
+                    out.push(' ');
+                }
+                out.push_str(&right_sgr);
+                out.push_str(&right_plain);
+                out.push_str(rst);
+            } else if right_w + 8 <= cols {
+                let left_avail = cols - right_w - 2;
+                let clipped_left = clip_display_width(&left_text, left_avail.saturating_sub(display_width_str(dot)));
+                let used_left = display_width_str(dot) + display_width_str(&clipped_left);
+                let gap = cols.saturating_sub(used_left + right_w);
+                out.push_str(&dot_sgr);
+                out.push_str(dot);
+                out.push_str(rst);
+                out.push_str(&left_sgr);
+                out.push_str(&clipped_left);
+                out.push_str(rst);
+                for _ in 0..gap {
+                    out.push(' ');
+                }
+                out.push_str(&right_sgr);
+                out.push_str(&right_plain);
+                out.push_str(rst);
+            } else {
+                let clipped = clip_display_width(&right_plain, cols);
+                out.push_str(&right_sgr);
+                out.push_str(&clipped);
+                out.push_str(rst);
+            }
         }
 
         (
@@ -2611,67 +3608,437 @@ impl AcpTuiState {
         input_rows: usize,
         cols: usize,
     ) -> (usize, usize) {
-        let p = self.color_profile;
-        let (clean_lines, cur_line_idx, cur_char_col) =
-            sanitize_draft_multiline(&self.draft, self.cursor);
-
-        let visible_start_line = if cur_line_idx >= input_rows {
-            cur_line_idx + 1 - input_rows
-        } else {
-            0
-        };
+        let t = &self.ui_theme.tokens;
+        let rst = self.reset();
+        let prompt_sgr = self.style(t.input_prompt);
+        let text_sgr = self.style(t.input_text);
+        let avail = input_avail_cols(cols);
+        let dlayout = build_draft_visual_layout(&self.draft, self.cursor, avail);
+        let visible_start = clamp_input_scroll(
+            self.input_scroll_row,
+            dlayout.rows.len(),
+            dlayout.cursor_row,
+            input_rows.max(1),
+        );
         let mut hw_row = start_row;
         let mut hw_col = 1usize;
 
         for slot in 0..input_rows {
             let row = start_row + slot;
             out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
-            let line_idx = visible_start_line + slot;
-            let Some(line_text) = clean_lines.get(line_idx) else {
+            let v_idx = visible_start + slot;
+            let Some(vrow) = dlayout.rows.get(v_idx) else {
                 continue;
             };
             let prefix = if cols <= 2 {
                 ""
             } else if cols <= 4 {
-                if line_idx == 0 { ">" } else { " " }
-            } else if line_idx == 0 {
+                if v_idx == 0 { ">" } else { " " }
+            } else if v_idx == 0 {
                 "> "
             } else {
                 "  "
             };
             let prefix_w = display_width_str(prefix);
-            let avail = cols.saturating_sub(prefix_w);
-            let is_cursor_line = line_idx == cur_line_idx;
+            let is_cursor_row = v_idx == dlayout.cursor_row;
 
-            out.push_str(sgr(p, "\x1b[1;38;5;75m"));
+            out.push_str(&prompt_sgr);
             out.push_str(prefix);
-            out.push_str(sgr(p, "\x1b[0m"));
+            out.push_str(rst);
 
-            if avail == 0 {
-                if is_cursor_line {
-                    hw_row = row;
-                    hw_col = cols.max(1);
-                }
-                continue;
+            let clipped = clip_display_width_and_bytes(
+                &vrow.rendered,
+                cols.saturating_sub(prefix_w),
+                MAX_DOCK_LINE_BYTES,
+            );
+            if !clipped.is_empty() {
+                out.push_str(&text_sgr);
+                out.push_str(&clipped);
+                out.push_str(rst);
             }
 
-            // Compute glyph-aligned horizontal window reserving 1 visible cell for
-            // the insertion cursor so `hw_col` NEVER exceeds `cols` (`DIR-259`).
-            let (slice_str, cursor_offset_cols) = horizontal_input_window(
-                line_text,
-                if is_cursor_line { cur_char_col } else { 0 },
-                avail,
-                is_cursor_line,
-            );
-            out.push_str(&slice_str);
-
-            if is_cursor_line {
+            if is_cursor_row {
                 hw_row = row;
-                hw_col = (prefix_w + cursor_offset_cols + 1).clamp(1, cols);
+                hw_col = (prefix_w + dlayout.cursor_col + 1).clamp(1, cols.max(1));
             }
         }
         (hw_row, hw_col)
     }
+}
+
+// ---------------------------------------------------------------------------
+// Soft-wrapping multi-line composer layout & deterministic inverse cursor map
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftVisualRow {
+    is_continuation: bool,
+    raw_start: usize,
+    rendered: String,
+    /// Monotonic `(col, raw_byte)` cursor stops along this visual row.
+    stops: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DraftVisualLayout {
+    rows: Vec<DraftVisualRow>,
+    cursor_row: usize,
+    cursor_col: usize,
+}
+
+impl DraftVisualLayout {
+    /// Canonical deterministic inverse cursor mapping (`DIR-264` Gate-1 R3 P1):
+    /// picks the stop in `target_row` with maximal `col <= target_col`, breaking
+    /// equal-column ties (e.g. combining marks, leading zero-width/bidi chars,
+    /// stripped escape sequences like `a\u{202E}b`) by picking the **rightmost
+    /// (maximal) valid UTF-8 raw byte offset**. Excludes the soft-wrap seam
+    /// belonging to `target_row + 1` so `Up` never bounces back to the row below.
+    fn cursor_byte_for_visual_pos(&self, target_row: usize, target_col: usize) -> usize {
+        let Some(row) = self.rows.get(target_row) else {
+            return 0;
+        };
+        let next_cont_start = self
+            .rows
+            .get(target_row + 1)
+            .filter(|next| next.is_continuation)
+            .map(|next| next.raw_start);
+        let mut best_col: Option<usize> = None;
+        let mut best_byte = row.raw_start;
+        for &(c, b) in &row.stops {
+            if let Some(limit) = next_cont_start
+                && b >= limit
+                && row.raw_start < limit
+            {
+                continue;
+            }
+            if c <= target_col
+                && best_col.is_none_or(|prev_c| c > prev_c || (c == prev_c && b >= best_byte))
+            {
+                best_col = Some(c);
+                best_byte = b;
+            }
+        }
+        best_byte
+    }
+}
+
+fn input_avail_cols(cols: usize) -> usize {
+    let prefix_w = if cols <= 2 {
+        0
+    } else if cols <= 4 {
+        1
+    } else {
+        2
+    };
+    cols.saturating_sub(prefix_w).max(1)
+}
+
+fn clamp_input_scroll(
+    current: usize,
+    total_rows: usize,
+    cursor_row: usize,
+    visible_rows: usize,
+) -> usize {
+    let visible_rows = visible_rows.max(1);
+    let max_scroll = total_rows.saturating_sub(visible_rows);
+    let mut scroll = current.min(max_scroll);
+    if cursor_row < scroll {
+        scroll = cursor_row;
+    } else if cursor_row >= scroll + visible_rows {
+        scroll = cursor_row + 1 - visible_rows;
+    }
+    scroll
+}
+
+/// Hard per-cluster zero-width combining-mark display cap (bytes) so excessive
+/// combining marks never starve subsequent visible text on the composer line
+/// while keeping raw `self.draft` submission and cluster offsets lossless (`DIR-264` Gate-2 P2).
+const MAX_CLUSTER_RENDER_BYTES: usize = 32;
+
+#[derive(Debug)]
+enum DraftToken {
+    Newline { raw_start: usize, raw_end: usize },
+    Cluster {
+        raw_start: usize,
+        raw_end: usize,
+        rendered: String,
+        width: usize,
+    },
+    LeadingInvisible {
+        raw_end: usize,
+        rendered: String,
+    },
+}
+
+/// Shared Pass-1 atomic sanitized display-cluster tokenizer used by BOTH
+/// `build_draft_visual_layout` AND horizontal/delete editing (`DIR-264` Gate-2 P1).
+fn tokenize_draft_clusters(draft: &str) -> Vec<DraftToken> {
+    let mut san = TerminalSanitizer::new(false);
+    let mut tokens: Vec<DraftToken> = Vec::new();
+    let mut ch_buf = [0u8; 4];
+
+    for (byte_start, ch) in draft.char_indices() {
+        let byte_end = byte_start + ch.len_utf8();
+        let s = ch.encode_utf8(&mut ch_buf);
+        let out = san.push(s);
+        if out == "\n" {
+            tokens.push(DraftToken::Newline {
+                raw_start: byte_start,
+                raw_end: byte_end,
+            });
+            continue;
+        }
+        let w = display_width_str(&out);
+        if w == 0 {
+            match tokens.last_mut() {
+                Some(DraftToken::Cluster {
+                    raw_end, rendered, ..
+                }) => {
+                    *raw_end = byte_end;
+                    if rendered.len().saturating_add(out.len()) <= MAX_CLUSTER_RENDER_BYTES {
+                        rendered.push_str(&out);
+                    }
+                }
+                Some(DraftToken::LeadingInvisible { raw_end, rendered }) => {
+                    *raw_end = byte_end;
+                    if rendered.len().saturating_add(out.len()) <= MAX_CLUSTER_RENDER_BYTES {
+                        rendered.push_str(&out);
+                    }
+                }
+                _ => {
+                    let bounded = if out.len() <= MAX_CLUSTER_RENDER_BYTES {
+                        out
+                    } else {
+                        String::new()
+                    };
+                    tokens.push(DraftToken::LeadingInvisible {
+                        raw_end: byte_end,
+                        rendered: bounded,
+                    });
+                }
+            }
+            continue;
+        }
+        tokens.push(DraftToken::Cluster {
+            raw_start: byte_start,
+            raw_end: byte_end,
+            rendered: out,
+            width: w,
+        });
+    }
+    let _ = san.finish();
+    tokens
+}
+
+fn draft_canonical_boundaries(draft: &str) -> Vec<usize> {
+    let tokens = tokenize_draft_clusters(draft);
+    let mut bounds = Vec::with_capacity(tokens.len().saturating_add(1));
+    bounds.push(0);
+    for tok in tokens {
+        let end = match tok {
+            DraftToken::Newline { raw_end, .. }
+            | DraftToken::Cluster { raw_end, .. }
+            | DraftToken::LeadingInvisible { raw_end, .. } => raw_end,
+        };
+        if bounds.last().copied() != Some(end) {
+            bounds.push(end);
+        }
+    }
+    bounds
+}
+
+fn build_draft_visual_layout(draft: &str, byte_cursor: usize, avail_cols: usize) -> DraftVisualLayout {
+    let avail_cols = avail_cols.max(1);
+    let mut clamped_cursor = byte_cursor.min(draft.len());
+    while clamped_cursor > 0 && !draft.is_char_boundary(clamped_cursor) {
+        clamped_cursor -= 1;
+    }
+
+    let tokens = tokenize_draft_clusters(draft);
+
+    // Pass 2: Soft-wrap atomic clusters into visual rows whose stops contain
+    // ONLY canonical atomic cluster boundaries.
+    let mut rows = vec![DraftVisualRow {
+        is_continuation: false,
+        raw_start: 0,
+        rendered: String::new(),
+        stops: vec![(0, 0)],
+    }];
+    let mut col = 0usize;
+    let mut pending_wrap = false;
+
+    for tok in tokens {
+        match tok {
+            DraftToken::Newline { raw_start, raw_end } => {
+                if let Some(cur) = rows.last_mut()
+                    && cur.stops.last().is_none_or(|&(_, b)| b < raw_start)
+                {
+                    cur.stops.push((col, raw_start));
+                }
+                if pending_wrap {
+                    // Explicitly represent the exact-width pre-newline cursor
+                    // seam (`abcd\nx` at col 4 -> byte 4 at `(row 1, col 0)`,
+                    // distinct from byte 3 at `(row 0, col 3)`, `DIR-264` Gate-2 P2).
+                    rows.push(DraftVisualRow {
+                        is_continuation: true,
+                        raw_start,
+                        rendered: String::new(),
+                        stops: vec![(0, raw_start)],
+                    });
+                }
+                col = 0;
+                pending_wrap = false;
+                rows.push(DraftVisualRow {
+                    is_continuation: false,
+                    raw_start: raw_end,
+                    rendered: String::new(),
+                    stops: vec![(0, raw_end)],
+                });
+            }
+            DraftToken::LeadingInvisible { raw_end, rendered } => {
+                if let Some(cur) = rows.last_mut() {
+                    cur.rendered.push_str(&rendered);
+                    // Replace col-0 stop with the canonical post-invisible boundary so
+                    // navigating to col 0 lands strictly past leading invisible bytes!
+                    cur.stops.clear();
+                    cur.stops.push((0, raw_end));
+                }
+            }
+            DraftToken::Cluster {
+                raw_start,
+                raw_end,
+                rendered,
+                width,
+            } => {
+                let eff_w = width.min(avail_cols);
+                if pending_wrap || (col > 0 && col + eff_w > avail_cols) {
+                    col = 0;
+                    pending_wrap = false;
+                    rows.push(DraftVisualRow {
+                        is_continuation: true,
+                        raw_start,
+                        rendered: String::new(),
+                        stops: vec![(0, raw_start)],
+                    });
+                }
+                if let Some(cur) = rows.last_mut() {
+                    cur.rendered.push_str(&rendered);
+                    col += eff_w;
+                    cur.stops.push((col, raw_end));
+                }
+                if col >= avail_cols {
+                    pending_wrap = true;
+                }
+            }
+        }
+    }
+    if pending_wrap {
+        rows.push(DraftVisualRow {
+            is_continuation: true,
+            raw_start: draft.len(),
+            rendered: String::new(),
+            stops: vec![(0, draft.len())],
+        });
+    }
+
+    // Forward cursor lookup: pick the last visual row whose `raw_start <= clamped_cursor`
+    // (placing an exact soft-wrap seam cleanly at `(next_row, col 0)`).
+    let mut cursor_row = 0usize;
+    for (idx, r) in rows.iter().enumerate() {
+        if clamped_cursor >= r.raw_start {
+            cursor_row = idx;
+        } else {
+            break;
+        }
+    }
+    let mut cursor_col = 0usize;
+    if let Some(r) = rows.get(cursor_row) {
+        for &(c, b) in &r.stops {
+            if b <= clamped_cursor {
+                cursor_col = c;
+            } else {
+                break;
+            }
+        }
+    }
+    cursor_col = cursor_col.min(avail_cols.saturating_sub(1));
+
+    DraftVisualLayout {
+        rows,
+        cursor_row,
+        cursor_col,
+    }
+}
+
+/// Clips a visual row to `(max_cols, max_bytes)` while reserving UTF-8 byte
+/// capacity for ALL visible base characters first so repeated bounded combining
+/// mark clusters across a row can NEVER crowd out subsequent visible text
+/// (`DIR-264` Gate-2 P2).
+fn clip_display_width_and_bytes(s: &str, max_cols: usize, max_bytes: usize) -> String {
+    let mut base_bytes = 0usize;
+    let mut scan_cols = 0usize;
+    for ch in s.chars() {
+        let w = display_width_char(ch);
+        if w > 0 {
+            if scan_cols + w > max_cols {
+                break;
+            }
+            if base_bytes.saturating_add(ch.len_utf8()) > max_bytes {
+                break;
+            }
+            base_bytes = base_bytes.saturating_add(ch.len_utf8());
+            scan_cols += w;
+        }
+    }
+    let combining_budget = max_bytes.saturating_sub(base_bytes);
+    let mut used_combining = 0usize;
+    let mut out = String::new();
+    let mut used_cols = 0usize;
+    for ch in s.chars() {
+        let w = display_width_char(ch);
+        if w == 0 {
+            if used_combining.saturating_add(ch.len_utf8()) <= combining_budget
+                && out.len().saturating_add(ch.len_utf8()) <= max_bytes
+            {
+                out.push(ch);
+                used_combining = used_combining.saturating_add(ch.len_utf8());
+            }
+            continue;
+        }
+        if used_cols + w > max_cols || out.len().saturating_add(ch.len_utf8()) > max_bytes {
+            break;
+        }
+        out.push(ch);
+        used_cols += w;
+    }
+    out
+}
+
+fn is_tool_terminal_status(status: &str) -> bool {
+    let st = status.to_ascii_lowercase();
+    matches!(
+        st.as_str(),
+        "completed" | "ok" | "done" | "succeeded" | "failed" | "error" | "denied" | "cancelled"
+    )
+}
+
+fn format_hms_from_unix_secs(secs: u64) -> String {
+    let day_secs = secs % 86_400;
+    let h = day_secs / 3600;
+    let m = (day_secs % 3600) / 60;
+    let s = day_secs % 60;
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -2685,17 +4052,20 @@ struct VisualRowBoundary {
     active_osc8: Option<String>,
 }
 
-fn sgr(profile: ColorProfile, code: &'static str) -> &'static str {
-    if profile.emits_styling() { code } else { "" }
-}
-
 fn display_width_char(ch: char) -> usize {
     let cp = ch as u32;
     if cp == 0
         || (0x0300..=0x036F).contains(&cp)
+        || (0x0483..=0x0489).contains(&cp)
+        || (0x0591..=0x05BD).contains(&cp)
+        || (0x064B..=0x065F).contains(&cp)
+        || (0x0E31..=0x0E3A).contains(&cp)
+        || (0x0E47..=0x0E4E).contains(&cp)
+        || (0x1160..=0x11FF).contains(&cp)
         || (0x1AB0..=0x1AFF).contains(&cp)
         || (0x1DC0..=0x1DFF).contains(&cp)
         || (0x20D0..=0x20FF).contains(&cp)
+        || (0x3099..=0x309A).contains(&cp)
         || (0xFE00..=0xFE0F).contains(&cp)
         || (0xFE20..=0xFE2F).contains(&cp)
         || (0x200B..=0x200D).contains(&cp)
@@ -2741,15 +4111,17 @@ fn clip_display_width(s: &str, max_cols: usize) -> String {
     out
 }
 
-fn truncate_display_width(s: &str, max_cols: usize) -> String {
+fn truncate_display_width(s: &str, max_cols: usize, ascii: bool) -> String {
     if display_width_str(s) <= max_cols {
         return s.to_owned();
     }
-    if max_cols <= 1 {
-        return "…".to_owned();
+    let ell = if ascii { "..." } else { "…" };
+    let ell_w = display_width_str(ell);
+    if max_cols <= ell_w {
+        return clip_display_width(ell, max_cols);
     }
-    let mut out = clip_display_width(s, max_cols - 1);
-    out.push('…');
+    let mut out = clip_display_width(s, max_cols - ell_w);
+    out.push_str(ell);
     out
 }
 
@@ -2994,89 +4366,90 @@ pub(crate) fn validate_osc8_url(url: &str) -> bool {
     })
 }
 
-fn render_markdown_logical_line(line: &AssistantLine, p: ColorProfile) -> String {
+fn render_markdown_logical_line(line: &AssistantLine, theme: &UiTheme, p: ColorProfile) -> String {
     if line.markdown_disabled {
         return line.text.clone();
     }
+    let t = &theme.tokens;
+    let rst = sgr_reset(p);
+    let ascii = matches!(theme.glyph_set, GlyphSet::Ascii);
     let trimmed = line.text.trim_start();
     if is_markdown_fence_line(&line.text) {
         let lang = trimmed.trim_start_matches('`').trim();
+        let bar = if ascii { "---" } else { "───" };
         let label = if lang.is_empty() {
-            "───".to_owned()
+            bar.to_owned()
         } else {
-            format!("─── {lang} ───")
+            format!("{bar} {lang} {bar}")
         };
-        return format!("{}{}{}", sgr(p, "\x1b[38;5;242m"), label, sgr(p, "\x1b[0m"));
+        return format!("{}{label}{rst}", t.thought.sgr(p));
     }
     if line.in_code_fence {
         // Inside fenced code block: ZERO Markdown inline parsing, ZERO OSC 8,
         // ZERO synthetic line breaks so every script copies byte-identically!
-        return format!(
-            "{}{}{}",
-            sgr(p, "\x1b[38;5;152m"),
-            line.text,
-            sgr(p, "\x1b[0m"),
-        );
+        return format!("{}{}{rst}", t.code_block.sgr(p), line.text);
     }
 
     let allow_osc8 = p.emits_styling() && !line.osc8_disabled;
 
     // Horizontal rule
     if matches!(trimmed, "---" | "***" | "___") {
-        return format!(
-            "{}────────────────────{}",
-            sgr(p, "\x1b[38;5;240m"),
-            sgr(p, "\x1b[0m"),
-        );
+        let hr = if ascii {
+            "--------------------"
+        } else {
+            "────────────────────"
+        };
+        return format!("{}{hr}{rst}", t.hairline.sgr(p));
     }
 
     // Headings (`# `, `## `, `### `)
     for hashes in ["### ", "## ", "# "] {
         if let Some(rest) = trimmed.strip_prefix(hashes) {
-            let body = render_markdown_inline(rest, p, allow_osc8, "\x1b[1;38;5;111m");
-            return format!(
-                "{}{}{}",
-                sgr(p, "\x1b[1;38;5;111m"),
-                body,
-                sgr(p, "\x1b[0m"),
-            );
+            let head_sgr = t.heading.sgr(p);
+            let body = render_markdown_inline(rest, theme, p, allow_osc8, &head_sgr);
+            return format!("{head_sgr}{body}{rst}");
         }
     }
 
     // Blockquotes (`> `)
     if let Some(rest) = trimmed.strip_prefix("> ") {
         let indent = &line.text[..line.text.len().saturating_sub(trimmed.len())];
-        let body = render_markdown_inline(rest, p, allow_osc8, "\x1b[38;5;246m");
-        return format!(
-            "{indent}{}│ {}{}{}",
-            sgr(p, "\x1b[38;5;242m"),
-            sgr(p, "\x1b[38;5;246m"),
-            body,
-            sgr(p, "\x1b[0m"),
-        );
+        let th_sgr = t.thought.sgr(p);
+        let body = render_markdown_inline(rest, theme, p, allow_osc8, &th_sgr);
+        let qbar = if ascii { "| " } else { "│ " };
+        return format!("{indent}{}{qbar}{th_sgr}{body}{rst}", t.hairline.sgr(p));
     }
 
     // Bullet lists (`- ` or `* `)
     if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
         let indent = &line.text[..line.text.len().saturating_sub(trimmed.len())];
-        let body = render_markdown_inline(rest, p, allow_osc8, "");
+        let base_sgr = t.assistant_text.sgr(p);
+        let body = render_markdown_inline(rest, theme, p, allow_osc8, &base_sgr);
+        let bullet = if ascii { "-" } else { "•" };
         return format!(
-            "{indent}{}•{} {}",
-            sgr(p, "\x1b[38;5;75m"),
-            sgr(p, "\x1b[0m"),
-            body,
+            "{indent}{}{bullet}{rst} {base_sgr}{body}{rst}",
+            t.external_badge.sgr(p)
         );
     }
 
-    render_markdown_inline(&line.text, p, allow_osc8, "")
+    let base_sgr = t.assistant_text.sgr(p);
+    let body = render_markdown_inline(&line.text, theme, p, allow_osc8, &base_sgr);
+    if base_sgr.is_empty() {
+        body
+    } else {
+        format!("{base_sgr}{body}{rst}")
+    }
 }
 
 fn render_markdown_inline(
     text: &str,
+    theme: &UiTheme,
     p: ColorProfile,
     allow_osc8: bool,
-    base_sgr: &'static str,
+    base_sgr: &str,
 ) -> String {
+    let t = &theme.tokens;
+    let rst = sgr_reset(p);
     let mut out = String::with_capacity(text.len() + 32);
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -3087,13 +4460,13 @@ fn render_markdown_inline(
             && rel_end > 0
         {
             let code_body = &text[i + 1..i + 1 + rel_end];
-            out.push_str(sgr(p, "\x1b[48;5;237;38;5;252m"));
+            out.push_str(&t.code_inline.sgr(p));
             out.push(' ');
             out.push_str(code_body);
             out.push(' ');
-            out.push_str(sgr(p, "\x1b[0m"));
+            out.push_str(rst);
             if !base_sgr.is_empty() {
-                out.push_str(sgr(p, base_sgr));
+                out.push_str(base_sgr);
             }
             i += rel_end + 2;
             continue;
@@ -3104,9 +4477,13 @@ fn render_markdown_inline(
             && rel_end > 0
         {
             let bold_body = &text[i + 2..i + 2 + rel_end];
-            out.push_str(sgr(p, "\x1b[1m"));
+            if p.emits_styling() {
+                out.push_str("\x1b[1m");
+            }
             out.push_str(bold_body);
-            out.push_str(sgr(p, "\x1b[22m"));
+            if p.emits_styling() {
+                out.push_str("\x1b[22m");
+            }
             i += rel_end + 4;
             continue;
         }
@@ -3126,12 +4503,12 @@ fn render_markdown_inline(
                     out.push_str("\x1b]8;;");
                     out.push_str(url);
                     out.push_str("\x1b\\");
-                    out.push_str(sgr(p, "\x1b[4;38;5;111m"));
+                    out.push_str(&t.link.sgr(p));
                     out.push_str(label);
-                    out.push_str(sgr(p, "\x1b[24m\x1b[0m"));
+                    out.push_str(rst);
                     out.push_str("\x1b]8;;\x1b\\");
                     if !base_sgr.is_empty() {
-                        out.push_str(sgr(p, base_sgr));
+                        out.push_str(base_sgr);
                     }
                     i = url_start + rel_paren + 1;
                     continue;
@@ -3148,13 +4525,17 @@ fn render_markdown_inline(
     out
 }
 
-fn classify_tool_presentation(kind: &str, status: &str) -> (&'static str, &'static str) {
+fn classify_tool_presentation(
+    kind: &str,
+    status: &str,
+    tokens: &crate::ui_theme::UiTokens,
+) -> (StyleSpec, &'static str) {
     let st = status.to_ascii_lowercase();
     let k = kind.to_ascii_lowercase();
     let failed = matches!(st.as_str(), "failed" | "error" | "denied" | "cancelled");
     if failed {
         return (
-            "\x1b[38;5;203m",
+            tokens.tool_err,
             if st == "cancelled" { "Cancelled" } else { "Failed" },
         );
     }
@@ -3166,7 +4547,7 @@ fn classify_tool_presentation(kind: &str, status: &str) -> (&'static str, &'stat
             "fetch" => "Fetched",
             _ => "Ran",
         };
-        ("\x1b[38;5;77m", verb)
+        (tokens.tool_ok, verb)
     } else {
         let verb = match k.as_str() {
             "read" => "Reading",
@@ -3175,7 +4556,7 @@ fn classify_tool_presentation(kind: &str, status: &str) -> (&'static str, &'stat
             "fetch" => "Fetching",
             _ => "Running",
         };
-        ("\x1b[38;5;214m", verb)
+        (tokens.tool_running, verb)
     }
 }
 
@@ -3230,78 +4611,14 @@ fn format_source_badge(source: &str) -> String {
     }
 }
 
-fn sanitize_draft_multiline(draft: &str, byte_cursor: usize) -> (Vec<String>, usize, usize) {
-    let mut clamped = byte_cursor.min(draft.len());
-    while clamped > 0 && !draft.is_char_boundary(clamped) {
-        clamped -= 1;
-    }
-    let mut san = TerminalSanitizer::new(false);
-    let left = san.push(&draft[..clamped]);
-    let right = san.push(&draft[clamped..]);
-    let tail = san.finish();
-    let full = format!("{left}{right}{tail}");
-    let cur_line_idx = left.matches('\n').count();
-    let cur_char_col = left.rsplit('\n').next().map_or(0, |s| s.chars().count());
-    let lines: Vec<String> = full.split('\n').map(str::to_owned).collect();
-    (lines, cur_line_idx, cur_char_col)
-}
-
-/// Computes a display-width-aligned horizontal window for one input line,
-/// strictly reserving 1 visible column for the insertion cursor so cursor column
-/// NEVER overflows `cols` (`DIR-259`).
-fn horizontal_input_window(
-    line: &str,
-    cursor_char_idx: usize,
-    avail_cols: usize,
-    reserve_cursor_cell: bool,
-) -> (String, usize) {
-    let chars: Vec<(char, usize)> = line.chars().map(|c| (c, display_width_char(c))).collect();
-    let cur = cursor_char_idx.min(chars.len());
-    let max_cursor_offset = if reserve_cursor_cell {
-        avail_cols.saturating_sub(1)
-    } else {
-        avail_cols
-    };
-
-    // Walk backward from `cur` to find the earliest start index whose distance to `cur`
-    // fits within `max_cursor_offset` display columns.
-    let mut start = cur;
-    let mut left_cols = 0usize;
-    while start > 0 {
-        let w = chars[start - 1].1;
-        if left_cols + w > max_cursor_offset {
-            break;
-        }
-        left_cols += w;
-        start -= 1;
-    }
-
-    let mut out = String::new();
-    let mut used = 0usize;
-    let mut cursor_col_offset = 0usize;
-    for (idx, &(ch, w)) in chars.iter().enumerate().skip(start) {
-        if idx == cur {
-            cursor_col_offset = used;
-        }
-        if used + w > avail_cols {
-            break;
-        }
-        out.push(ch);
-        used += w;
-    }
-    if cur >= chars.len() {
-        cursor_col_offset = used.min(avail_cols.saturating_sub(1));
-    }
-    (out, cursor_col_offset)
-}
-
 /// Interactive `curator-host attach` driver for `interactive_backend = "acp"`
-/// (`HS-ACP-008`, `HS-ACP-009`, `DIR-259`).
+/// (`HS-ACP-008`, `HS-ACP-009`, `DIR-259`, `DIR-264`).
 pub async fn attach_acp(
     client: &ControlClient,
     execution: &str,
     chord: &str,
     osc_mode: Osc7501Mode,
+    ui: UiThemeResolution,
 ) -> Result<()> {
     let mut detach = DetachFilter::new(chord)?;
     let (mut rows, mut cols) = size();
@@ -3326,7 +4643,10 @@ pub async fn attach_acp(
     let (mut input_rx, input_reader) = InputReader::start()?;
     let mut state = AcpTuiState::new(execution, chord)
         .with_color_profile(color_profile)
+        .with_ui_theme(ui.theme)
+        .with_initial_warning(ui.warning)
         .with_acp_v2(acp_v2);
+    state.set_terminal_size(rows, cols);
     let initial_detail = format!(
         "{} fence={}{}",
         if response.state.frozen { "frozen" } else { "ready" },
@@ -3353,20 +4673,56 @@ pub async fn attach_acp(
     }
 
     let (mut writer, mut reader) = stream.into_split();
+    let mut anim_interval = tokio::time::interval(Duration::from_millis(120));
+    anim_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut thought_tick_mod: u8 = 0;
+    let mut esc_deadline: Option<tokio::time::Instant> = None;
 
     let outcome: Result<AttachExitReason> = 'attach: loop {
-        let thought_tick = async {
-            if state.has_active_thought() {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            } else {
-                std::future::pending::<()>().await;
-            }
-        };
+        let anim_active = state.has_active_turn() || state.has_active_thought();
         tokio::select! {
-            () = thought_tick => {
-                state.bump_thought_tick();
+            _ = anim_interval.tick(), if anim_active => {
+                if state.has_active_turn() {
+                    state.tick_spinner();
+                }
+                thought_tick_mod = thought_tick_mod.wrapping_add(1);
+                if state.has_active_thought() && thought_tick_mod.is_multiple_of(2) {
+                    state.bump_thought_tick();
+                }
                 if output(&state.render_optimal(rows, cols, sync_wrap)).is_err() {
                     state.invalidate_render_cache();
+                }
+            }
+            () = async {
+                match esc_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if esc_deadline.is_some() => {
+                esc_deadline = None;
+                let (actions, detached) = state.flush_standalone_esc_timeout(Some(&mut detach));
+                for action in actions {
+                    let TuiAction::SendFrame(af) = action;
+                    if let Err(err) = writer.send_frame(&af).await {
+                        break 'attach Err(err.into());
+                    }
+                }
+                if output(&state.render_optimal(rows, cols, sync_wrap)).is_err() {
+                    state.invalidate_render_cache();
+                }
+                if detached {
+                    let _ = writer
+                        .send_frame(&AttachFrame {
+                            kind: "detach".to_owned(),
+                            ..AttachFrame::default()
+                        })
+                        .await;
+                    let _ = tokio::time::timeout(
+                        Duration::from_millis(250),
+                        reader.recv_frame(),
+                    )
+                    .await;
+                    break Ok(AttachExitReason::Detached);
                 }
             }
             frame = reader.recv_frame() => match frame {
@@ -3409,6 +4765,11 @@ pub async fn attach_acp(
                 Some(Err(err)) => break Err(err.into()),
                 Some(Ok(bytes)) => {
                     let (actions, detached) = state.feed_input_with_detach(&bytes, &mut detach);
+                    esc_deadline = if state.has_pending_esc() {
+                        Some(tokio::time::Instant::now() + Duration::from_millis(40))
+                    } else {
+                        None
+                    };
                     for action in actions {
                         let TuiAction::SendFrame(af) = action;
                         if let Err(err) = writer.send_frame(&af).await {
@@ -3439,6 +4800,7 @@ pub async fn attach_acp(
                 if (new_rows, new_cols) != (rows, cols) {
                     rows = new_rows;
                     cols = new_cols;
+                    state.set_terminal_size(rows, cols);
                     state.invalidate_render_cache();
                     let _ = writer
                         .send_frame(&AttachFrame {
@@ -4714,7 +6076,7 @@ mod tests {
         //    and preserves the newest bottom line!
         let mut tall = AcpTuiState::new("seat-tall", "ctrl-] d")
             .with_color_profile(ColorProfile::None);
-        tall.details_expanded = true;
+        tall.thoughts_expanded = true;
         tall.apply_event(AcpAttachEvent::TurnStart {
             seq: 1,
             turn_id: "t-tall".into(),
@@ -4800,6 +6162,754 @@ mod tests {
             "newer-gen3-model",
             "newer authoritative ModelInfo must not be overwritten by delayed SetModelAck"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn dir264_composer_visual_layout_inverse_map_and_multiline_navigation() -> Result<()> {
+        // 1. Canonical rightmost tie-break inverse cursor map (Gate-1 R3 P1!):
+        //    (a) `a\u{202E}b`: raw bytes 1 and 4 both map to col 1 -> tie-break MUST select 4!
+        let bidi = "a\u{202E}b";
+        let lay_bidi = build_draft_visual_layout(bidi, 0, 20);
+        assert_eq!(lay_bidi.cursor_byte_for_visual_pos(0, 0), 0);
+        assert_eq!(lay_bidi.cursor_byte_for_visual_pos(0, 1), 4);
+        assert_eq!(lay_bidi.cursor_byte_for_visual_pos(0, 2), 5);
+
+        //    (b) Leading zero-width/bidi `\u{202E}ab`: col 0 tie-break MUST select byte 3!
+        let lead = "\u{202E}ab";
+        let lay_lead = build_draft_visual_layout(lead, 0, 20);
+        assert_eq!(lay_lead.cursor_byte_for_visual_pos(0, 0), 3);
+
+        //    (c) Combining mark `e\u{0301}x`: col 1 MUST select byte 3 (never splitting base+mark)!
+        let comb = "e\u{0301}x";
+        let lay_comb = build_draft_visual_layout(comb, 0, 20);
+        assert_eq!(lay_comb.cursor_byte_for_visual_pos(0, 1), 3);
+
+        //    (d) Stripped CSI escape `a\x1b[31mb`: col 1 MUST select byte 6 (after escape)!
+        let esc = "a\x1b[31mb";
+        let lay_esc = build_draft_visual_layout(esc, 0, 20);
+        assert_eq!(lay_esc.cursor_byte_for_visual_pos(0, 1), 6);
+
+        //    (e) Expanded 4-space tab `\tx` and wide CJK `aaa界` at exact last col!
+        let tab_lay = build_draft_visual_layout("\tx", 0, 20);
+        assert_eq!(tab_lay.cursor_byte_for_visual_pos(0, 0), 0);
+        assert_eq!(tab_lay.cursor_byte_for_visual_pos(0, 3), 0);
+        assert_eq!(tab_lay.cursor_byte_for_visual_pos(0, 4), 1);
+
+        let cjk_lay = build_draft_visual_layout("aaa界", 3, 4);
+        assert_eq!(cjk_lay.rows.len(), 2, "wide CJK at col 3 of 4 must wrap to row 1");
+        assert_eq!(cjk_lay.cursor_row, 1);
+        assert_eq!(cjk_lay.cursor_col, 0);
+
+        //    (f) Exact-width pending wrap (`"abcd"` at width 4) creates trailing row for cursor at end!
+        let exact = build_draft_visual_layout("abcd", 4, 4);
+        assert_eq!(exact.rows.len(), 2);
+        assert_eq!((exact.cursor_row, exact.cursor_col), (1, 0));
+        // Moving up from row 1 with huge target_col never bounces back to byte 4!
+        assert_eq!(exact.cursor_byte_for_visual_pos(0, 99), 3);
+
+        //    (g) Gate-2 P1 #3 regression: combining mark & stripped CSI immediately
+        //        before a soft-wrap seam MUST NEVER land inside the cluster or escape!
+        let lay_comb_wrap = build_draft_visual_layout("ab\u{0301}界", 7, 3);
+        assert_eq!(lay_comb_wrap.rows.len(), 2);
+        assert_eq!(
+            lay_comb_wrap.cursor_byte_for_visual_pos(0, 2),
+            1,
+            "must land before atomic `b\\u{{0301}}`, NEVER at byte 2 between base and combining mark"
+        );
+        let lay_csi_wrap = build_draft_visual_layout("ab\x1b[31m界", 10, 3);
+        assert_eq!(lay_csi_wrap.rows.len(), 2);
+        assert_eq!(
+            lay_csi_wrap.cursor_byte_for_visual_pos(0, 2),
+            1,
+            "must land before atomic `b\\x1b[31m`, NEVER at byte 6 inside CSI sequence"
+        );
+
+        // 2. Multi-line Up/Down cursor navigation with `preferred_cursor_col` + Ctrl+J newline
+        //    + 32 KiB draft cap + resize scroll clamping!
+        let mut tui = AcpTuiState::new("seat-comp", "ctrl-] d");
+        tui.set_terminal_size(24, 20);
+        // Ctrl+J (`\n`) inserts literal newline instead of submitting!
+        let acts = tui.feed_input(b"abcdef\nxy\n123456");
+        assert!(acts.is_empty());
+        assert_eq!(tui.draft(), "abcdef\nxy\n123456");
+        // Cursor at end of line 2 (col 6); Up -> line 1 (short, col 2), Up -> line 0 (restores col 6!)
+        let _ = tui.feed_input(b"\x1b[A");
+        assert_eq!(tui.cursor(), 9, "Up to short line `xy` lands at end of `xy`");
+        let _ = tui.feed_input(b"\x1b[A");
+        assert_eq!(tui.cursor(), 6, "Second Up preserves preferred_cursor_col=6 onto `abcdef`");
+        // Down -> back to end of `xy` -> Down -> back to col 6 of `123456`!
+        let _ = tui.feed_input(b"\x1b[B\x1b[B");
+        assert_eq!(tui.cursor(), tui.draft().len());
+
+        // Resize scroll clamping: 15 lines in draft, render at rows=12 -> input_rows=4 -> scroll=11;
+        // resize taller to rows=60 -> input_rows=10 (default max_input_rows) -> scroll clamps to 5;
+        // Home (`Ctrl+A`) clamps back to 0!
+        let mut tall_draft = AcpTuiState::new("seat-scroll-in", "ctrl-] d");
+        let many = (0..15).map(|i| format!("L{i:02}")).collect::<Vec<_>>().join("\n");
+        let _ = tall_draft.feed_input(format!("\x1b[200~{many}\x1b[201~").as_bytes());
+        let _ = tall_draft.render_optimal(12, 40, false);
+        assert_eq!(tall_draft.input_scroll_row, 11);
+        tall_draft.set_terminal_size(60, 40);
+        assert_eq!(tall_draft.input_scroll_row, 5);
+        let _ = tall_draft.feed_input(&[0x01]);
+        let _ = tall_draft.render_optimal(60, 40, false);
+        assert_eq!(tall_draft.input_scroll_row, 0);
+
+        // 32 KiB draft cap enforcement on typing and paste!
+        let mut capped = AcpTuiState::new("seat-cap", "ctrl-] d");
+        let big = "a".repeat(MAX_INTERACTIVE_QUEUE_BYTES + 100);
+        let _ = capped.feed_input(format!("\x1b[200~{big}\x1b[201~").as_bytes());
+        assert_eq!(capped.draft().len(), MAX_INTERACTIVE_QUEUE_BYTES);
+        assert!(capped.local_warning().is_some());
+        let _ = capped.feed_input(b"z");
+        assert_eq!(capped.draft().len(), MAX_INTERACTIVE_QUEUE_BYTES);
+        Ok(())
+    }
+
+    #[test]
+    fn dir264_dynamic_dock_tasks_tray_spinner_queued_strip_alt_m_and_theme() -> Result<()> {
+        use crate::ui_theme::{GlyphSet, ShowThoughts, UiPreset, UiTheme};
+
+        let t0 = Instant::now();
+        let mut tui = AcpTuiState::new("seat-dyn", "ctrl-] d");
+
+        // 1. Dynamic composer (`1 -> 4 -> 1`) + Active Tasks Tray (`0 -> 1 -> 3 -> 7 (+K more) -> 0`)
+        //    dynamically resize DECSTBM scroll region cleanly!
+        let base_layout = tui.compute_layout(24, 80);
+        assert_eq!(base_layout.input_rows, 1);
+        assert_eq!(base_layout.tasks_rows(), 0);
+        assert!(!base_layout.has_middle_rule);
+        assert_eq!(base_layout.transcript_rows, 20);
+
+        let _ = tui.feed_input(b"r1\nr2\nr3\nr4");
+        let grown_layout = tui.compute_layout(24, 80);
+        assert_eq!(grown_layout.input_rows, 4);
+        assert_eq!(grown_layout.transcript_rows, 17);
+        let f_grown = String::from_utf8(tui.render_optimal_at(24, 80, false, t0))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(f_grown.contains("\x1b[1;17r"));
+
+        // Clear draft -> shrinks back to 1 input row (20 transcript rows)!
+        let _ = tui.feed_input(&[0x15]);
+        assert_eq!(tui.compute_layout(24, 80).input_rows, 1);
+
+        // Start a turn + 7 running tools -> spinner + tasks tray (`max_task_rows=5` -> 5 visible + `+K more` -> 6 rows, or capped cleanly)!
+        tui.apply_event_with_clock(
+            AcpAttachEvent::TurnStart {
+                seq: 1,
+                turn_id: "t-dyn".into(),
+                source: "human".into(),
+                text: "build all".into(),
+                continuation: false,
+            },
+            t0,
+            3_661, // 01:01:01 UTC
+        );
+        assert!(tui.has_active_turn());
+        // Verify spinner progression: Loading -> Thinking -> RunningTool -> Responding!
+        let s_load = String::from_utf8(tui.render_at(24, 80, false, t0 + Duration::from_secs(1)))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(s_load.contains("Loading") && s_load.contains("working") && s_load.contains("esc to cancel"));
+
+        tui.apply_event_with_clock(
+            AcpAttachEvent::ThoughtChunk {
+                seq: 2,
+                turn_id: "t-dyn".into(),
+                text: "planning".into(),
+            },
+            t0 + Duration::from_secs(1),
+            3_662,
+        );
+        let s_think = String::from_utf8(tui.render_at(24, 80, false, t0 + Duration::from_secs(2)))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(s_think.contains("Thinking"));
+
+        for i in 1..=7u64 {
+            tui.apply_event_with_clock(
+                AcpAttachEvent::ToolCall {
+                    seq: 2 + i,
+                    turn_id: "t-dyn".into(),
+                    tool_call_id: format!("tc-{i}"),
+                    kind: "execute".into(),
+                    title: format!("cargo check crate-{i}"),
+                    status: "running".into(),
+                    detail: String::new(),
+                },
+                t0 + Duration::from_secs(2),
+                3_661 + i,
+            );
+        }
+        assert_eq!(tui.active_task_count(), 7);
+        let lay_tasks = tui.compute_layout(24, 80);
+        assert!(lay_tasks.has_middle_rule);
+        assert_eq!(lay_tasks.tasks_shown, 5);
+        assert!(lay_tasks.has_tasks_overflow);
+        assert_eq!(lay_tasks.tasks_rows(), 6, "5 displayed + 1 overflow row = 6");
+        let f_tasks = String::from_utf8(tui.render_optimal_at(24, 80, false, t0 + Duration::from_secs(3)))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(f_tasks.contains("[01:01:02] cargo check crate-1"));
+        assert!(f_tasks.contains("running"));
+        assert!(f_tasks.contains("+2 more active tasks"));
+        assert!(f_tasks.contains("7 tasks"));
+
+        // Gate-2 P2 #5 regression: with exactly 6 tasks and `max_task_rows = 5`,
+        // MUST show strictly 5 tasks + `+1 more active tasks (/tasks)`!
+        tui.apply_event_with_clock(
+            AcpAttachEvent::ToolCall {
+                seq: 19,
+                turn_id: "t-dyn".into(),
+                tool_call_id: "tc-7".into(),
+                kind: "execute".into(),
+                title: "cargo check crate-7".into(),
+                status: "completed".into(),
+                detail: String::new(),
+            },
+            t0 + Duration::from_secs(3),
+            3_669,
+        );
+        assert_eq!(tui.active_task_count(), 6);
+        let f_six = String::from_utf8(tui.render_at(24, 80, false, t0 + Duration::from_secs(3)))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(f_six.contains("+1 more active tasks"), "6 tasks with max_task_rows=5 must emit +1 more: {f_six}");
+
+        // Gate-2 P2 #4 regression: holding delivery fence during Busy turn MUST keep spinner & tasks!
+        tui.apply_event_at(
+            AcpAttachEvent::Status {
+                seq: 19,
+                input_state: WireInputState::Busy,
+                queued: 0,
+                acp_session_id: "s-1".into(),
+                detail: "busy fence=held".into(),
+                model: String::new(),
+            },
+            t0 + Duration::from_secs(3),
+        );
+        assert!(tui.has_active_turn(), "Held fence during active Busy turn must NOT clear spinner");
+        assert_eq!(tui.active_task_count(), 6, "Held fence during active Busy turn must NOT clear tasks");
+
+        // Dock-only spinner tick MUST NOT repaint the transcript region!
+        let _ = tui.render_optimal_at(24, 80, false, t0 + Duration::from_secs(3));
+        tui.tick_spinner();
+        let tick_frame = String::from_utf8(tui.render_optimal_at(24, 80, false, t0 + Duration::from_secs(3)))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(
+            !tick_frame.contains("\x1b[1;1H") && !tick_frame.contains("\x1b[2J"),
+            "tick_spinner must take dock-only fast path without repainting transcript"
+        );
+
+        // `/tasks hide` collapses tray to 0 rows; `/tasks show` restores it!
+        let _ = tui.feed_input(b"/tasks hide\r");
+        assert_eq!(tui.compute_layout(24, 80).tasks_rows(), 0);
+        let _ = tui.feed_input(b"/tasks show\r");
+        assert_eq!(tui.compute_layout(24, 80).tasks_rows(), 6);
+
+        // AssistantChunk -> Responding; TurnEnd -> clears spinner & tasks cleanly!
+        tui.apply_event_with_clock(
+            AcpAttachEvent::AssistantChunk {
+                seq: 20,
+                turn_id: "t-dyn".into(),
+                text: "All done.".into(),
+            },
+            t0 + Duration::from_secs(4),
+            3_670,
+        );
+        let s_resp = String::from_utf8(tui.render_at(24, 80, false, t0 + Duration::from_secs(4)))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(s_resp.contains("Responding"));
+        tui.apply_event_with_clock(
+            AcpAttachEvent::TurnEnd {
+                seq: 21,
+                turn_id: "t-dyn".into(),
+                stop_reason: "end_turn".into(),
+                error: String::new(),
+            },
+            t0 + Duration::from_secs(5),
+            3_671,
+        );
+        assert!(!tui.has_active_turn());
+        assert_eq!(tui.active_task_count(), 0);
+        let s_idle = String::from_utf8(tui.render_at(24, 80, false, t0 + Duration::from_secs(5)))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(s_idle.contains("ready") && !s_idle.contains("esc to cancel"));
+
+        // Reattach Busy recovery + Status(Unknown) clear!
+        tui.apply_event_at(
+            AcpAttachEvent::Status {
+                seq: 22,
+                input_state: WireInputState::Busy,
+                queued: 0,
+                acp_session_id: "s-1".into(),
+                detail: "busy".into(),
+                model: String::new(),
+            },
+            t0 + Duration::from_secs(6),
+        );
+        assert!(tui.has_active_turn(), "reattach Busy status must activate spinner");
+        tui.apply_event_at(
+            AcpAttachEvent::Status {
+                seq: 23,
+                input_state: WireInputState::Unknown,
+                queued: 0,
+                acp_session_id: "s-1".into(),
+                detail: "unknown fence=unknown".into(),
+                model: String::new(),
+            },
+            t0 + Duration::from_secs(7),
+        );
+        assert!(!tui.has_active_turn(), "Status(Unknown) must clear spinner");
+
+        // 2. Queued-messages strip + stale-version rejection + `Capabilities`-gated `Alt+M`!
+        let mut q_tui = AcpTuiState::new("seat-q", "ctrl-] d");
+        q_tui.apply_event(AcpAttachEvent::QueueSnapshot {
+            seq: 1,
+            version: 5,
+            total_queued: 4,
+            items: vec![
+                QueuedPromptPreview {
+                    id: "e1".into(),
+                    rev: 1,
+                    source: "enqueue".into(),
+                    preview: "ext one".into(),
+                    urgent: false,
+                },
+                QueuedPromptPreview {
+                    id: "e2".into(),
+                    rev: 1,
+                    source: "reminder:r1".into(),
+                    preview: "ext two".into(),
+                    urgent: false,
+                },
+                QueuedPromptPreview {
+                    id: "e3".into(),
+                    rev: 1,
+                    source: "ingress:chat:1".into(),
+                    preview: "ext three".into(),
+                    urgent: false,
+                },
+            ],
+            promotable_human_id: "h-4".into(),
+            promotable_human_rev: 2,
+        });
+        // Stale snapshot (version 4 < 5) MUST be ignored!
+        q_tui.apply_event(AcpAttachEvent::QueueSnapshot {
+            seq: 2,
+            version: 4,
+            total_queued: 0,
+            items: vec![],
+            promotable_human_id: String::new(),
+            promotable_human_rev: 0,
+        });
+        assert_eq!(q_tui.queued_total(), 4);
+
+        // Before `Capabilities { supports_promote_queued: true }`, Alt+M MUST emit 0 frames + warning!
+        let pre_cap_acts = q_tui.feed_input(b"\x1bm");
+        assert!(pre_cap_acts.is_empty());
+        assert!(q_tui.local_warning().is_some());
+
+        // Advertise capability -> overflow row hints alt+m, and Alt+M sends `promote_queued` for `h-4`!
+        q_tui.apply_event(AcpAttachEvent::Capabilities {
+            seq: 3,
+            supports_promote_queued: true,
+        });
+        let q_frame = String::from_utf8(q_tui.render(24, 100, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let mut q_vt = VirtualTerm::new(24, 100);
+        q_vt.feed(&q_frame);
+        let q_screen = (0..24)
+            .map(|r| q_vt.row_text(r))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(q_screen.contains("[enqueue] ext one"), "screen={q_screen}");
+        assert!(q_screen.contains("+1 more queued"), "screen={q_screen}");
+        assert!(q_screen.contains("alt+m"), "screen={q_screen}");
+
+        let prm_acts = q_tui.feed_input(b"\x1bm");
+        assert_eq!(prm_acts.len(), 1);
+        let TuiAction::SendFrame(pf) = &prm_acts[0];
+        assert_eq!(pf.kind, "promote_queued");
+        let parsed_prm: AcpPromoteQueuedSubmit = serde_json::from_slice(&pf.data)?;
+        assert_eq!(parsed_prm.item_id, "h-4");
+        assert_eq!(parsed_prm.item_rev, 2);
+        q_tui.apply_event(AcpAttachEvent::promote_ack(
+            4,
+            parsed_prm.req_id,
+            true,
+            "h-4",
+            2,
+            "ok",
+            "promoted",
+        ));
+        assert!(q_tui.local_warning().is_none());
+
+        // 3. Standalone `Esc` cancel arbitration vs `DetachFilter` (`ctrl-[ [`)!
+        let mut esc_busy = AcpTuiState::new("seat-esc", "ctrl-] d");
+        let mut det_norm = DetachFilter::new("ctrl-] d")?;
+        esc_busy.apply_event_at(
+            AcpAttachEvent::TurnStart {
+                seq: 1,
+                turn_id: "t-e".into(),
+                source: "human".into(),
+                text: "go".into(),
+                continuation: false,
+            },
+            t0,
+        );
+        let (a_in, d_in) = esc_busy.feed_input_with_detach(b"\x1b", &mut det_norm);
+        assert!(a_in.is_empty() && !d_in && esc_busy.has_pending_esc());
+        let (a_esc, d_esc) = esc_busy.flush_standalone_esc_timeout(Some(&mut det_norm));
+        assert!(!d_esc && a_esc.len() == 1);
+        assert!(matches!(&a_esc[0], TuiAction::SendFrame(f) if f.kind == "cancel"));
+
+        // When detach chord starts with `ctrl-[` (`0x1b`), timeout MUST NOT send cancel!
+        let mut det_esc = DetachFilter::new("ctrl-[ [")?;
+        let _ = esc_busy.feed_input_with_detach(b"\x1b", &mut det_esc);
+        let (a_hold, d_hold) = esc_busy.flush_standalone_esc_timeout(Some(&mut det_esc));
+        assert!(a_hold.is_empty() && !d_hold);
+
+        // 4. Short-terminal collapse priority (`rows = 1..24`), DECSTBM `\x1b[r` reset on shrink,
+        //    hard `MAX_DOCK_EMIT_BYTES` ceiling on `cols = 4000`, `show_thoughts: Hidden`,
+        //    ASCII glyphs, and `ColorProfile::None` strictly 0 SGR & 0 OSC 8!
+        let mut theme = UiTheme::preset(UiPreset::AntigravityDark);
+        theme.show_thoughts = ShowThoughts::Hidden;
+        theme.glyph_set = GlyphSet::Ascii;
+        let mut themed = AcpTuiState::new("seat-th", "ctrl-] d")
+            .with_ui_theme(theme)
+            .with_color_profile(ColorProfile::None);
+        themed.apply_event(AcpAttachEvent::TurnStart {
+            seq: 1,
+            turn_id: "t-th".into(),
+            source: "human".into(),
+            text: "hi".into(),
+            continuation: false,
+        });
+        themed.apply_event(AcpAttachEvent::ThoughtChunk {
+            seq: 2,
+            turn_id: "t-th".into(),
+            text: "hidden-thought-secret".into(),
+        });
+        themed.apply_event(AcpAttachEvent::AssistantChunk {
+            seq: 3,
+            turn_id: "t-th".into(),
+            text: "See [Link](https://example.org/doc)\n".into(),
+        });
+        themed.apply_event(AcpAttachEvent::TurnEnd {
+            seq: 4,
+            turn_id: "t-th".into(),
+            stop_reason: "end_turn".into(),
+            error: String::new(),
+        });
+        let f_none = String::from_utf8(themed.render_optimal(24, 80, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(!f_none.contains("hidden-thought-secret") && !f_none.contains("Thought"));
+        assert!(!f_none.contains("\x1b[0m") && !f_none.contains("\x1b]8;"));
+        assert!(f_none.contains("----"), "ASCII glyph_set must render ASCII hairline");
+
+        // Shrinking from DECSTBM (24x80) to tiny (3x80) MUST emit `\x1b[r` reset!
+        let f_shrink = String::from_utf8(themed.render_optimal(3, 80, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(f_shrink.contains("\x1b[r"), "shrinking out of DECSTBM must emit \\x1b[r]");
+
+        // Gate-2 P2 #4 regression: idle background `"bg"` chunk MUST NOT start an indefinite spinner!
+        tui.apply_event_at(
+            AcpAttachEvent::AssistantChunk {
+                seq: 24,
+                turn_id: "bg".into(),
+                text: "background notice".into(),
+            },
+            t0 + Duration::from_secs(8),
+        );
+        assert!(!tui.has_active_turn(), "idle bg chunk must NOT activate spinner");
+
+        // Gate-2 R2 P2 #3 regression: two idle `bg` running tools + completing both
+        // MUST NEVER insert active tasks or activate Loading/RunningTool spinner!
+        tui.apply_event_at(
+            AcpAttachEvent::ToolCall {
+                seq: 25,
+                turn_id: "bg".into(),
+                tool_call_id: "bg-1".into(),
+                kind: "execute".into(),
+                title: "bg task 1".into(),
+                status: "running".into(),
+                detail: String::new(),
+            },
+            t0 + Duration::from_secs(8),
+        );
+        tui.apply_event_at(
+            AcpAttachEvent::ToolCall {
+                seq: 26,
+                turn_id: "bg".into(),
+                tool_call_id: "bg-2".into(),
+                kind: "execute".into(),
+                title: "bg task 2".into(),
+                status: "running".into(),
+                detail: String::new(),
+            },
+            t0 + Duration::from_secs(8),
+        );
+        assert_eq!(tui.active_task_count(), 0);
+        assert!(!tui.has_active_turn());
+        tui.apply_event_at(
+            AcpAttachEvent::ToolCall {
+                seq: 27,
+                turn_id: "bg".into(),
+                tool_call_id: "bg-1".into(),
+                kind: "execute".into(),
+                title: "bg task 1".into(),
+                status: "completed".into(),
+                detail: String::new(),
+            },
+            t0 + Duration::from_secs(9),
+        );
+        tui.apply_event_at(
+            AcpAttachEvent::ToolCall {
+                seq: 28,
+                turn_id: "bg".into(),
+                tool_call_id: "bg-2".into(),
+                kind: "execute".into(),
+                title: "bg task 2".into(),
+                status: "completed".into(),
+                detail: String::new(),
+            },
+            t0 + Duration::from_secs(9),
+        );
+        assert!(
+            !tui.has_active_turn(),
+            "completing idle bg tools must NEVER start a persistent Loading/Running spinner"
+        );
+
+        // Gate-2 R2 P2 #2 regression: held delivery with 2 queued items -> removing 1
+        // publishes QueueSnapshot(total_queued=1) -> footer MUST show `q:1` (not stale `q:2`)!
+        let mut q_rem = AcpTuiState::new("seat-q-rem", "ctrl-] d");
+        q_rem.apply_event(AcpAttachEvent::Status {
+            seq: 1,
+            input_state: WireInputState::Idle,
+            queued: 2,
+            acp_session_id: "s-rem".into(),
+            detail: "ready fence=held".into(),
+            model: String::new(),
+        });
+        q_rem.apply_event(AcpAttachEvent::QueueSnapshot {
+            seq: 2,
+            version: 1,
+            total_queued: 2,
+            items: Vec::new(),
+            promotable_human_id: "h-1".into(),
+            promotable_human_rev: 1,
+        });
+        q_rem.apply_event(AcpAttachEvent::QueueSnapshot {
+            seq: 3,
+            version: 2,
+            total_queued: 1,
+            items: Vec::new(),
+            promotable_human_id: "h-1".into(),
+            promotable_human_rev: 1,
+        });
+        let q_rem_frame = String::from_utf8(q_rem.render_at(24, 80, false, t0))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(
+            q_rem_frame.contains("q:1") && !q_rem_frame.contains("q:2"),
+            "v2 footer must show authoritative QueueSnapshot q:1 instead of stale q:2: {q_rem_frame}"
+        );
+
+        // Gate-2 R2 P1 #5 regression: horizontal navigation, Backspace, and Delete MUST
+        // respect canonical sanitized cluster boundaries (`e\u{0301}x` and `ab\x1b[31m界`)!
+        let mut clust = AcpTuiState::new("seat-cluster-edit", "ctrl-] d");
+        let _ = clust.feed_input("\x1b[200~e\u{0301}x\x1b[201~".as_bytes());
+        assert_eq!(clust.cursor(), 4);
+        let _ = clust.feed_input(b"\x1b[D"); // Left -> before `x` (byte 3)
+        assert_eq!(clust.cursor(), 3);
+        let _ = clust.feed_input(b"\x1b[D"); // Left -> before `e\u{0301}` (byte 0, NOT byte 1!)
+        assert_eq!(clust.cursor(), 0, "Left must never stop inside combining cluster e+U+0301");
+        let _ = clust.feed_input(b"\x1b[C"); // Right -> after `e\u{0301}` (byte 3)
+        assert_eq!(clust.cursor(), 3);
+        let _ = clust.feed_input(b"\x7f"); // Backspace -> deletes entire `e\u{0301}` atomically!
+        assert_eq!(clust.draft(), "x");
+        assert_eq!(clust.cursor(), 0);
+        // Forward Delete from 0 on `e\u{0301}x` deletes entire `e\u{0301}` atomically!
+        let mut clust_del = AcpTuiState::new("seat-cluster-del", "ctrl-] d");
+        let _ = clust_del.feed_input("\x1b[200~e\u{0301}x\x1b[201~".as_bytes());
+        let _ = clust_del.feed_input(b"\x01\x1b[3~"); // Ctrl+A (Home) + Delete
+        assert_eq!(clust_del.draft(), "x");
+        assert_eq!(clust_del.cursor(), 0);
+
+        // Gate-2 R3 P1 #2 regressions:
+        // (a) Deleting `\n` in `e\n\u{0301}x` fuses `e\u{0301}` -> cursor recanonicalizes
+        //     out of interior byte 1 to byte 3 so subsequent typing never splits the cluster!
+        let mut fuse = AcpTuiState::new("seat-cluster-fuse", "ctrl-] d");
+        let _ = fuse.feed_input("\x1b[200~e\n\u{0301}x\x1b[201~".as_bytes());
+        let _ = fuse.feed_input(b"\x01\x1b[C\x1b[3~"); // Home, Right (byte 1), Delete (\n)
+        assert_eq!(fuse.draft(), "e\u{0301}x");
+        assert_eq!(fuse.cursor(), 3, "cursor must recanonicalize past newly fused e+U+0301 cluster");
+        let _ = fuse.feed_input(b"Z");
+        assert_eq!(fuse.draft(), "e\u{0301}Zx");
+        // (b) Japanese combining voiced sound mark `か\u{3099}x`: `\u{3099}` is width 0 (fuses
+        //     with `か` width 2 -> total width 3, canonical boundaries `[0, 6, 7]`)!
+        assert_eq!(display_width_str("か\u{3099}x"), 3);
+        let mut jp = AcpTuiState::new("seat-jp-comb", "ctrl-] d");
+        let _ = jp.feed_input("\x1b[200~か\u{3099}x\x1b[201~".as_bytes());
+        let _ = jp.feed_input(b"\x1b[D\x1b[D"); // Left twice -> byte 0 (never byte 3 inside か+U+3099!)
+        assert_eq!(jp.cursor(), 0);
+        let _ = jp.feed_input(b"\x1b[3~"); // Delete removes `か\u{3099}` atomically!
+        assert_eq!(jp.draft(), "x");
+
+        // Gate-2 R3 P2 #5 regression: TurnStart(t) -> frozen Status -> buffered ToolCall(t)
+        // MUST NOT recreate active task or spinner while frozen; Busy Status reactivates!
+        let mut frz = AcpTuiState::new("seat-frz-tool", "ctrl-] d");
+        frz.apply_event_at(
+            AcpAttachEvent::TurnStart {
+                seq: 1,
+                turn_id: "t-frz".into(),
+                source: "human".into(),
+                text: "go".into(),
+                continuation: false,
+            },
+            t0,
+        );
+        frz.apply_event_at(
+            AcpAttachEvent::Status {
+                seq: 2,
+                input_state: WireInputState::Busy,
+                queued: 0,
+                acp_session_id: "s-frz".into(),
+                detail: "frozen fence=held frozen=true".into(),
+                model: String::new(),
+            },
+            t0 + Duration::from_secs(1),
+        );
+        frz.apply_event_at(
+            AcpAttachEvent::ToolCall {
+                seq: 3,
+                turn_id: "t-frz".into(),
+                tool_call_id: "tc-frz".into(),
+                kind: "execute".into(),
+                title: "buffered tool".into(),
+                status: "running".into(),
+                detail: String::new(),
+            },
+            t0 + Duration::from_secs(2),
+        );
+        assert!(!frz.has_active_turn(), "buffered ToolCall while frozen must not restart spinner");
+        assert_eq!(frz.active_task_count(), 0, "buffered ToolCall while frozen must not recreate task");
+        frz.apply_event_at(
+            AcpAttachEvent::Status {
+                seq: 4,
+                input_state: WireInputState::Busy,
+                queued: 0,
+                acp_session_id: "s-frz".into(),
+                detail: "busy fence=open".into(),
+                model: String::new(),
+            },
+            t0 + Duration::from_secs(3),
+        );
+        assert!(frz.has_active_turn(), "explicit Busy status must reactivate spinner");
+
+        // Gate-2 R3 P2 #6 regression: 34 clusters of (e + 15 * `\u{0301}`) + ` next` (1,059 B > 1,024 B)
+        // MUST preserve visible ` next` suffix within MAX_DOCK_LINE_BYTES!
+        let mut multi_comb_str = String::new();
+        for _ in 0..34 {
+            multi_comb_str.push('e');
+            for _ in 0..15 {
+                multi_comb_str.push('\u{0301}');
+            }
+        }
+        multi_comb_str.push_str(" next");
+        let clipped_multi = clip_display_width_and_bytes(&multi_comb_str, 78, MAX_DOCK_LINE_BYTES);
+        assert!(clipped_multi.len() <= MAX_DOCK_LINE_BYTES);
+        assert!(
+            clipped_multi.ends_with(" next"),
+            "row-wide combining budget must preserve visible suffix: {clipped_multi:?}"
+        );
+
+        // Gate-2 R3 P2 #7 regression: exact-width pre-newline seam `abcd\nx` at avail=4
+        // places byte 3 at (0, 3), byte 4 at (1, 0), and byte 5 at (2, 0)!
+        let lay_pre_nl_3 = build_draft_visual_layout("abcd\nx", 3, 4);
+        let lay_pre_nl_4 = build_draft_visual_layout("abcd\nx", 4, 4);
+        let lay_pre_nl_5 = build_draft_visual_layout("abcd\nx", 5, 4);
+        assert_eq!((lay_pre_nl_3.cursor_row, lay_pre_nl_3.cursor_col), (0, 3));
+        assert_eq!((lay_pre_nl_4.cursor_row, lay_pre_nl_4.cursor_col), (1, 0));
+        assert_eq!((lay_pre_nl_5.cursor_row, lay_pre_nl_5.cursor_col), (2, 0));
+        assert_eq!(lay_pre_nl_4.cursor_byte_for_visual_pos(0, 3), 3);
+        assert_eq!(lay_pre_nl_4.cursor_byte_for_visual_pos(1, 0), 4);
+        assert_eq!(lay_pre_nl_4.cursor_byte_for_visual_pos(2, 0), 5);
+
+        // Gate-2 R2 P2 #4 regression: `e` + 512 `\u{0301}` + ` next` in 80-col composer
+        // MUST preserve visible ` next` suffix with exact cursor alignment AND lossless draft!
+        let mut vis_comb = AcpTuiState::new("seat-vis-comb", "ctrl-] d");
+        let mut combining_with_suffix = String::from("e");
+        for _ in 0..512 {
+            combining_with_suffix.push('\u{0301}');
+        }
+        combining_with_suffix.push_str(" next");
+        let _ = vis_comb.feed_input(format!("\x1b[200~{combining_with_suffix}\x1b[201~").as_bytes());
+        assert_eq!(vis_comb.draft(), combining_with_suffix);
+        let vis_frame = String::from_utf8(vis_comb.render_at(24, 80, false, t0))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(
+            vis_frame.contains(" next"),
+            "composer must retain visible suffix after combining-mark run: {vis_frame}"
+        );
+        let vis_layout = build_draft_visual_layout(&combining_with_suffix, combining_with_suffix.len(), 78);
+        assert_eq!(vis_layout.cursor_col, 6, "cursor col must align with `e` (1) + ` next` (5)");
+
+        // Gate-2 P2 #6 regression: detach chord `ctrl-[ d` + Alt+M (`\x1bm`) still invokes promote!
+        let mut q_ctrl_esc = AcpTuiState::new("seat-q-esc", "ctrl-[ d");
+        let mut det_ctrl_esc = DetachFilter::new("ctrl-[ d")?;
+        q_ctrl_esc.apply_event(AcpAttachEvent::Capabilities {
+            seq: 1,
+            supports_promote_queued: true,
+        });
+        q_ctrl_esc.apply_event(AcpAttachEvent::QueueSnapshot {
+            seq: 2,
+            version: 1,
+            total_queued: 1,
+            items: vec![QueuedPromptPreview {
+                id: "h-esc".into(),
+                rev: 1,
+                source: "human".into(),
+                preview: "go".into(),
+                urgent: false,
+            }],
+            promotable_human_id: "h-esc".into(),
+            promotable_human_rev: 1,
+        });
+        let (esc_prm_acts, esc_prm_det) =
+            q_ctrl_esc.feed_input_with_detach(b"\x1bm", &mut det_ctrl_esc);
+        assert!(!esc_prm_det);
+        assert_eq!(esc_prm_acts.len(), 1);
+        assert!(matches!(&esc_prm_acts[0], TuiAction::SendFrame(f) if f.kind == "promote_queued"));
+
+        // Pathological wide terminal (24x4000) AND 9,000 combining acute marks (`e` + 9000 * `\u{0301}`)
+        // MUST keep isolated dock emission strictly `<= MAX_DOCK_EMIT_BYTES` (`DIR-264` Gate-2 P1 #7)!
+        let mut comb_flood = AcpTuiState::new("seat-comb-dock", "ctrl-] d");
+        let mut monster = String::from("e");
+        for _ in 0..9_000 {
+            monster.push('\u{0301}');
+        }
+        let _ = comb_flood.feed_input(format!("\x1b[200~{monster}\x1b[201~").as_bytes());
+        let comb_layout = comb_flood.compute_layout(24, 80);
+        let mut isolated_dock = String::new();
+        let _ = comb_flood.append_dock_bounded(&mut isolated_dock, &comb_layout, 0, t0);
+        assert!(
+            isolated_dock.len() <= MAX_DOCK_EMIT_BYTES,
+            "combining-mark flood dock exceeded 16 KiB ceiling: {} bytes",
+            isolated_dock.len()
+        );
+        let wide_layout = themed.compute_layout(24, 4000);
+        let mut wide_isolated_dock = String::new();
+        let _ = themed.append_dock_bounded(&mut wide_isolated_dock, &wide_layout, 0, t0);
+        assert!(
+            wide_isolated_dock.len() <= MAX_DOCK_EMIT_BYTES,
+            "wide terminal isolated dock exceeded 16 KiB ceiling: {} bytes",
+            wide_isolated_dock.len()
+        );
+        for r in 1..=24u16 {
+            let l = themed.compute_layout(r, 80);
+            assert!(l.transcript_rows + l.dock_rows <= usize::from(r));
+            if r >= 4 {
+                assert_eq!(l.transcript_rows + l.dock_rows, usize::from(r));
+            }
+        }
         Ok(())
     }
 }

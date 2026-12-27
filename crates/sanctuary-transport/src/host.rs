@@ -261,6 +261,7 @@ pub(crate) struct Inner {
     /// events have been published into `AcpTranscript` (`DIR-259`).
     acp_publishing_gen: Option<u64>,
     acp_model_switch_inflight: bool,
+    queue_snapshot_version: u64,
     last_prompt: Option<PromptObservation>,
     last_delivery_error: Option<String>,
     last_starvation_persist: Option<Instant>,
@@ -2037,8 +2038,11 @@ enum HookAttemptError {
 enum CommitKind {
     /// Ordinary fail-closed durable transition (poisons host on `StateWriteFailed`).
     Mandatory,
-    /// Admission transition enforcing prospective ACP dual-SID budget; fails closed on write failure.
+    /// Admission transition enforcing prospective ACP dual-SID budget + promotion reservation.
     Admission,
+    /// ACP immediate-promotion transition consuming an already-reserved promotion
+    /// slot without double-reserving a second human promotion (`DIR-264` Gate-2 P1).
+    AcpPromote,
     /// ACP turn dispatch enforcing actual inflight state `<= MAX_ADMISSION_STATE_BYTES` after compaction.
     AcpDispatch,
     /// Explicitly compensated transition (`op_freeze_at`, `op_unfreeze_at`, `op_stop`,
@@ -2975,6 +2979,37 @@ impl Host {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn arm_mock_active_acp_turn_for_test(&self, acp_gen: u64, rpc_id: u64) {
+        let mut inner = self.lock();
+        inner.state.acp_inflight = Some(sanctuary_wire::AcpInflightTurn {
+            item_id: "sat-cancel-item".to_owned(),
+            item_rev: 1,
+            source: "human".to_owned(),
+            acp_session_id: "sat-sid".to_owned(),
+            rpc_id,
+            started_at: "2026-12-27T00:00:00Z".to_owned(),
+        });
+        inner.active_claim = Some(ActiveDeliveryClaim {
+            token: 999_999,
+            kind: ClaimKind::Acp,
+            items: vec![("sat-cancel-item".to_owned(), 1)],
+            consumer_id: None,
+            delivery_id: Some(format!("acp-{acp_gen}-{rpc_id}")),
+            workload_epoch: inner.state.epoch,
+            attach_input_seq: inner.attach_input_seq,
+            program_status_seq: inner.program_status_seq,
+            revoked: false,
+        });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_mock_active_acp_turn_for_test(&self) {
+        let mut inner = self.lock();
+        inner.state.acp_inflight = None;
+        inner.active_claim = None;
+    }
+
     pub(crate) fn current_acp_status_event(
         &self,
         status_override: Option<&str>,
@@ -3011,19 +3046,148 @@ impl Host {
     }
 
     pub(crate) fn push_acp_status_snapshot(&self, status_override: Option<&str>) {
-        let (input_state, queued, acp_session_id, detail) = {
-            let inner = self.lock();
+        let (input_state, queued, acp_session_id, detail, q_snap) = {
+            let mut inner = self.lock();
             let s = &inner.state;
             let detail = Self::acp_status_detail(&inner, status_override);
-            (
+            let status_tuple = (
                 s.input_state.unwrap_or(WireInputState::Unknown),
                 s.pending_interactive.len(),
                 s.acp_session_id.clone(),
                 detail,
+            );
+            let q_snap = Self::bump_acp_queue_snapshot_locked(&mut inner);
+            (
+                status_tuple.0,
+                status_tuple.1,
+                status_tuple.2,
+                status_tuple.3,
+                q_snap,
             )
         };
+        if let Some(snap) = q_snap {
+            self.acp_transcript
+                .push_versioned_status_and_queue_snapshot(
+                    Some((input_state, queued, &acp_session_id, &detail)),
+                    snap.0,
+                    snap.1,
+                    snap.2,
+                    snap.3,
+                    snap.4,
+                );
+        } else {
+            self.acp_transcript
+                .push_status(input_state, queued, &acp_session_id, &detail);
+        }
+    }
+
+    fn is_item_protected_locked(inner: &Inner, item: &InteractiveQueueItem) -> bool {
+        if inner
+            .state
+            .acp_inflight
+            .as_ref()
+            .is_some_and(|inf| inf.item_id == item.id && inf.item_rev == item.rev)
+        {
+            return true;
+        }
+        if inner
+            .active_claim
+            .as_ref()
+            .is_some_and(|c| c.items.iter().any(|(cid, crev)| cid == &item.id && *crev == item.rev))
+        {
+            return true;
+        }
+        inner.uncertain_items.contains(&item.id) || inner.submit_uncertain_items.contains(&item.id)
+    }
+
+    fn acp_queue_snapshot_tuple_locked(
+        inner: &Inner,
+        version: u64,
+    ) -> (u64, usize, Vec<sanctuary_wire::QueuedPromptPreview>, String, u64) {
+        let mut total_queued = 0usize;
+        let mut items = Vec::with_capacity(3);
+        let mut promotable_human_id = String::new();
+        let mut promotable_human_rev = 0u64;
+        for entry in inner.state.pending_interactive.iter() {
+            if Self::is_item_protected_locked(inner, entry) {
+                continue;
+            }
+            total_queued = total_queued.saturating_add(1);
+            if promotable_human_id.is_empty() && entry.source == "human" {
+                promotable_human_id =
+                    sanctuary_wire::truncate_utf8_bytes(&entry.id, 128).to_owned();
+                promotable_human_rev = entry.rev;
+            }
+            if items.len() < 3 {
+                let first_line = entry
+                    .prompt
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .unwrap_or(entry.prompt.as_str());
+                let clean = sanctuary_wire::sanitize_terminal_text(first_line, true);
+                let preview = sanctuary_wire::truncate_utf8_bytes(clean.trim(), 160).to_owned();
+                items.push(sanctuary_wire::QueuedPromptPreview {
+                    id: sanctuary_wire::truncate_utf8_bytes(&entry.id, 128).to_owned(),
+                    rev: entry.rev,
+                    source: sanctuary_wire::truncate_utf8_bytes(&entry.source, 64).to_owned(),
+                    preview,
+                    urgent: entry.urgent,
+                });
+            }
+        }
+        (
+            version,
+            total_queued,
+            items,
+            promotable_human_id,
+            promotable_human_rev,
+        )
+    }
+
+    fn bump_acp_queue_snapshot_locked(
+        inner: &mut Inner,
+    ) -> Option<(u64, usize, Vec<sanctuary_wire::QueuedPromptPreview>, String, u64)> {
+        if inner.state.interactive_backend != Some(WireInteractiveBackend::Acp) {
+            return None;
+        }
+        inner.queue_snapshot_version = inner.queue_snapshot_version.saturating_add(1);
+        let ver = inner.queue_snapshot_version;
+        Some(Self::acp_queue_snapshot_tuple_locked(inner, ver))
+    }
+
+    fn emit_acp_queue_snapshot(
+        &self,
+        snap: (u64, usize, Vec<sanctuary_wire::QueuedPromptPreview>, String, u64),
+    ) {
         self.acp_transcript
-            .push_status(input_state, queued, &acp_session_id, &detail);
+            .push_queue_snapshot(snap.0, snap.1, snap.2, snap.3, snap.4);
+    }
+
+    pub(crate) fn publish_acp_queue_snapshot(&self) {
+        let snap = {
+            let mut inner = self.lock();
+            Self::bump_acp_queue_snapshot_locked(&mut inner)
+        };
+        if let Some(snap) = snap {
+            self.emit_acp_queue_snapshot(snap);
+        }
+    }
+
+    /// Captures an authoritative current `QueueSnapshot` event for v2 attach
+    /// handshake and lag recovery without bumping the monotonic mutation version (`DIR-264`).
+    pub(crate) fn current_acp_queue_snapshot(&self, seq: u64) -> sanctuary_wire::AcpAttachEvent {
+        let (version, total_queued, items, promotable_human_id, promotable_human_rev) = {
+            let inner = self.lock();
+            Self::acp_queue_snapshot_tuple_locked(&inner, inner.queue_snapshot_version)
+        };
+        sanctuary_wire::AcpAttachEvent::QueueSnapshot {
+            seq,
+            version,
+            total_queued,
+            items,
+            promotable_human_id,
+            promotable_human_rev,
+        }
     }
 
     pub(crate) fn interactive(&self) -> Option<Interactive> {
@@ -3158,8 +3322,35 @@ fn hook_matches_starvation_event(hook: &WakeHook) -> bool {
     (hook_state(hook).event_mask & event_bit("intervention_needed")) != 0
 }
 
-fn acp_prospective_fits_admission_budget_inner(next: &State, project_starvation: bool) -> bool {
+fn interactive_queue_accounting_bytes(q: &[InteractiveQueueItem]) -> usize {
+    q.iter()
+        .fold(0usize, |acc, e| {
+            acc.saturating_add(e.prompt.len())
+                .saturating_add(e.source.len())
+        })
+}
+
+fn acp_prospective_fits_admission_budget_inner(
+    next: &State,
+    project_starvation: bool,
+    reserve_promotion: bool,
+) -> bool {
+    if reserve_promotion
+        && interactive_queue_accounting_bytes(&next.pending_interactive) > MAX_PENDING_BYTES
+    {
+        return false;
+    }
     let mut prospective = next.clone();
+    if reserve_promotion
+        && let Some(human) = prospective
+            .pending_interactive
+            .make_mut()
+            .iter_mut()
+            .find(|i| i.source == "human" && !(i.urgent && i.interrupt))
+    {
+        human.urgent = true;
+        human.interrupt = true;
+    }
     let worst_id = prospective
         .pending_interactive
         .iter()
@@ -3294,7 +3485,7 @@ fn acp_prospective_fits_admission_budget_inner(next: &State, project_starvation:
 
 impl Host {
     fn acp_prospective_fits_admission_budget(next: &State) -> bool {
-        acp_prospective_fits_admission_budget_inner(next, true)
+        acp_prospective_fits_admission_budget_inner(next, true, true)
     }
 
     /// Validates that an ACP seat's pending queue (either ordinary restored
@@ -3335,7 +3526,10 @@ impl Host {
         if check.pending_interactive.is_empty() {
             return true;
         }
-        compact_applied_to_fit(&mut check) && Self::acp_prospective_fits_admission_budget(&check)
+        // Keep legacy startup recovery compatible with pre-DIR-264 boundary
+        // states by omitting new-admission promotion reservation here (`DIR-264`).
+        compact_applied_to_fit(&mut check)
+            && acp_prospective_fits_admission_budget_inner(&check, true, false)
     }
 
     fn commit_transition<T>(
@@ -3344,30 +3538,40 @@ impl Host {
         f: impl FnOnce(&mut Inner, &mut State) -> Result<T, TransportError>,
         publish: impl FnOnce(&mut Inner, &T),
     ) -> Result<T, TransportError> {
-        let out = {
+        let out_and_snap = {
             let mut inner = self.lock();
             if inner.poisoned {
                 return Err(coded("host_storage_unavailable"));
             }
+            let claim_before = inner
+                .active_claim
+                .as_ref()
+                .map(|c| (c.token, c.revoked, c.items.len()));
             let mut next = inner.state.clone();
             let out = f(&mut inner, &mut next)?;
+            let mut auto_q_snap = None;
+            let mut auto_status = None;
             if kind == CommitKind::Startup || next != inner.state {
                 next.wait_subscribers = 0;
                 next.background_work = 0;
                 next.program_status = None;
                 let fits = compact_applied_to_fit(&mut next);
-                if kind == CommitKind::Admission {
+                if matches!(kind, CommitKind::Admission | CommitKind::AcpPromote) {
                     if !fits {
                         return Err(StoreError::StateCapacityExceeded.into());
                     }
                     // Exact serialized preflight for durable `State.acp_session_id`
-                    // + `State.acp_inflight` metadata (accounting for worst-case 6x
-                    // Go-JSON HTML escaping of BOTH 256-byte `acp_session_id` fields,
-                    // `item_id`, and `source`, including frozen empty-SID deferred
-                    // startup and SID growth across crash replacement, `HS-ACP-004`).
+                    // + `State.acp_inflight` metadata. `CommitKind::Admission` reserves
+                    // 47 B for a future promotion; `CommitKind::AcpPromote` consumes an
+                    // existing reservation without double-reserving (`DIR-264` Gate-2 P1).
+                    let fits_budget = if kind == CommitKind::Admission {
+                        Self::acp_prospective_fits_admission_budget(&next)
+                    } else {
+                        acp_prospective_fits_admission_budget_inner(&next, true, false)
+                    };
                     if next.mode == Some(WireMode::Interactive)
                         && next.interactive_backend == Some(WireInteractiveBackend::Acp)
-                        && !Self::acp_prospective_fits_admission_budget(&next)
+                        && !fits_budget
                     {
                         return Err(StoreError::StateCapacityExceeded.into());
                     }
@@ -3397,6 +3601,10 @@ impl Host {
                         {
                             inner.safety_seen_busy_since_quarantine = true;
                         }
+                        let queue_changed = next.pending_interactive
+                            != inner.state.pending_interactive
+                            || next.acp_inflight != inner.state.acp_inflight;
+                        let mut claim_revoked = false;
                         let hard_was_open = !inner.state.frozen
                             && !inner.state.security_stopped
                             && !inner.state.stop_requested
@@ -3416,6 +3624,7 @@ impl Host {
                         if hard_closed {
                             let had_claim = inner.active_claim.is_some();
                             inner.revoke_all_claims();
+                            claim_revoked = had_claim;
                             if hard_was_open || had_claim {
                                 inner.bump_native_input_epoch_locked();
                             }
@@ -3425,11 +3634,33 @@ impl Host {
                                 .as_ref()
                                 .is_some_and(|c| c.kind == ClaimKind::Preempt);
                             inner.revoke_pty_claim();
+                            claim_revoked = has_pty_claim;
                             if !has_preempt {
                                 inner.bump_native_input_epoch_locked();
                             }
                         }
                         inner.state = next;
+                        publish(&mut inner, &out);
+                        let claim_changed = inner
+                            .active_claim
+                            .as_ref()
+                            .map(|c| (c.token, c.revoked, c.items.len()))
+                            != claim_before;
+                        if queue_changed || claim_revoked || claim_changed {
+                            auto_q_snap = Self::bump_acp_queue_snapshot_locked(&mut inner);
+                            if queue_changed
+                                && inner.state.interactive_backend
+                                    == Some(WireInteractiveBackend::Acp)
+                            {
+                                let s = &inner.state;
+                                auto_status = Some((
+                                    s.input_state.unwrap_or(WireInputState::Unknown),
+                                    s.pending_interactive.len(),
+                                    s.acp_session_id.clone(),
+                                    Self::acp_status_detail(&inner, None),
+                                ));
+                            }
+                        }
                     }
                     Err(
                         e @ (StoreError::StateSyncUnknown(_)
@@ -3462,11 +3693,33 @@ impl Host {
                     }
                     Err(e) => return Err(e.into()),
                 }
+            } else {
+                publish(&mut inner, &out);
+                let claim_changed = inner
+                    .active_claim
+                    .as_ref()
+                    .map(|c| (c.token, c.revoked, c.items.len()))
+                    != claim_before;
+                if claim_changed {
+                    auto_q_snap = Self::bump_acp_queue_snapshot_locked(&mut inner);
+                }
             }
-            publish(&mut inner, &out);
-            out
+            (out, auto_q_snap, auto_status)
         };
-        Ok(out)
+        if let Some(snap) = out_and_snap.1 {
+            let status_ref = out_and_snap
+                .2
+                .as_ref()
+                .map(|(st, q, sid, detail)| (*st, *q, sid.as_str(), detail.as_str()));
+            self.acp_transcript
+                .push_versioned_status_and_queue_snapshot(
+                    status_ref, snap.0, snap.1, snap.2, snap.3, snap.4,
+                );
+        } else if let Some((input_state, queued, sid, detail)) = out_and_snap.2 {
+            self.acp_transcript
+                .push_status(input_state, queued, &sid, &detail);
+        }
+        Ok(out_and_snap.0)
     }
 
     fn verify_self(&self, token: &str) -> bool {
@@ -5707,7 +5960,7 @@ impl Host {
                         normal_index
                     };
                     q.insert(index, item);
-                    let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
+                    let bytes = interactive_queue_accounting_bytes(q);
                     if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
                         return Err(coded("queue_capacity_exceeded"));
                     }
@@ -5820,7 +6073,7 @@ impl Host {
                     normal_index.min(q.len())
                 };
                 q.insert(index, item);
-                let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
+                let bytes = interactive_queue_accounting_bytes(q);
                 if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
                     return Err(coded("queue_capacity_exceeded"));
                 }
@@ -5935,6 +6188,7 @@ impl Host {
             self.bump_native_input_epoch();
         }
         if !matches!(preempt_reservation, Some(PreemptAction::Native { .. })) {
+            self.publish_acp_queue_snapshot();
             self.notify_waiters();
             self.wake.notify_one();
         }
@@ -6000,7 +6254,7 @@ impl Host {
                 };
                 let q = s.pending_interactive.make_mut();
                 q.push(item);
-                let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
+                let bytes = interactive_queue_accounting_bytes(q);
                 if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
                     return Err(coded("queue_capacity_exceeded"));
                 }
@@ -6023,6 +6277,94 @@ impl Host {
         self.notify_waiters();
         self.wake.notify_one();
         Ok((final_id, final_rev))
+    }
+
+    /// Promotes a waiting, non-protected human prompt to immediate next-to-run
+    /// (`urgent = true, interrupt = true`) inside one durable admission commit
+    /// and then cancels any active ACP turn via generation-bound `session/cancel`
+    /// (`DIR-264` `Alt+M`).
+    pub(crate) fn promote_queued_acp_human_prompt(
+        &self,
+        requested_id: Option<&str>,
+        requested_rev: Option<u64>,
+    ) -> Result<(String, u64), TransportError> {
+        self.check_attach_admitted()?;
+        let mut preempt_cancel: Option<(Arc<dyn StructuredBackend>, u64, u64)> = None;
+        let (promoted_id, promoted_rev) = self.commit_transition(
+            CommitKind::AcpPromote,
+            |inner, s| {
+                Self::check_attach_admitted_state(s)?;
+                if s.mode != Some(WireMode::Interactive)
+                    || s.interactive_backend != Some(WireInteractiveBackend::Acp)
+                {
+                    return Err(coded("attach_unsupported"));
+                }
+                let target_idx = if let Some(req_id) = requested_id.filter(|id| !id.is_empty()) {
+                    let found = s.pending_interactive.iter().position(|e| {
+                        e.id == req_id && requested_rev.is_none_or(|r| r == 0 || e.rev == r)
+                    });
+                    let Some(idx) = found else {
+                        return Err(coded("no_queued_human_prompt"));
+                    };
+                    let entry = &s.pending_interactive[idx];
+                    if entry.source != "human" || Self::is_item_protected_locked(inner, entry) {
+                        return Err(coded("item_protected"));
+                    }
+                    idx
+                } else {
+                    let Some(idx) = s.pending_interactive.iter().position(|e| {
+                        e.source == "human" && !Self::is_item_protected_locked(inner, e)
+                    }) else {
+                        return Err(coded("no_queued_human_prompt"));
+                    };
+                    idx
+                };
+                let inflight_head = s.pending_interactive.first().is_some_and(|head| {
+                    s.acp_inflight
+                        .as_ref()
+                        .is_some_and(|inf| inf.item_id == head.id && inf.item_rev == head.rev)
+                });
+                let q = s.pending_interactive.make_mut();
+                let mut item = q.remove(target_idx);
+                let id = item.id.clone();
+                let rev = item.rev;
+                item.urgent = true;
+                item.interrupt = true;
+                // Place strictly next-to-run behind any active `acp_inflight` head,
+                // ahead of both ordinary and previously queued urgent items!
+                let insert_idx = usize::from(inflight_head).min(q.len());
+                q.insert(insert_idx, item);
+                let bytes = interactive_queue_accounting_bytes(q);
+                if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
+                    return Err(StoreError::StateCapacityExceeded.into());
+                }
+                Ok((id, rev))
+            },
+            |inner, _| {
+                if let Some(Interactive::Acp(acp)) = inner.interactive.as_ref()
+                    && let Some(inflight) = inner.state.acp_inflight.as_ref()
+                    && let Some(claim) = inner.active_claim.as_ref()
+                    && claim.kind == ClaimKind::Acp
+                    && claim.delivery_id.as_deref()
+                        == Some(format!("acp-{}-{}", acp.generation(), inflight.rpc_id).as_str())
+                {
+                    let acp_gen = acp.generation();
+                    preempt_cancel = Some((Arc::clone(acp), acp_gen, inflight.rpc_id));
+                }
+            },
+        )?;
+        if let Some((acp, acp_gen, rpc_id)) = preempt_cancel {
+            let cancelled = acp.cancel_turn(acp_gen, rpc_id);
+            if cancelled {
+                self.append_host_log(&format!(
+                    "acp event=attach_promote_cancel acp_gen={acp_gen} rpc_id={rpc_id} promoted_id={promoted_id} promoted_rev={promoted_rev}"
+                ));
+            }
+        }
+        self.push_acp_status_snapshot(None);
+        self.notify_waiters();
+        self.wake.notify_one();
+        Ok((promoted_id, promoted_rev))
     }
 
     /// Re-validates attach admission and atomically captures `(acp_gen, rpc_id)`
@@ -6099,7 +6441,7 @@ impl Host {
                     let mut item = item.clone();
                     item.rev = rev;
                     q.push(item.clone());
-                    let bytes: usize = q.iter().map(|e| e.prompt.len() + e.source.len()).sum();
+                    let bytes = interactive_queue_accounting_bytes(q);
                     if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
                         return Err(coded("queue_capacity_exceeded"));
                     }
@@ -6132,6 +6474,7 @@ impl Host {
                 inner.prune_tracking();
             },
         )?;
+        self.publish_acp_queue_snapshot();
         self.notify_waiters();
         self.wake.notify_one();
         Ok(())
@@ -6441,6 +6784,11 @@ impl Host {
             revoked: false,
         });
         inner.wait_seq = next_seq;
+        let q_snap = Self::bump_acp_queue_snapshot_locked(&mut inner);
+        drop(inner);
+        if let Some(snap) = q_snap {
+            self.emit_acp_queue_snapshot(snap);
+        }
         WaitClaim::Offer(WaitOffer {
             token,
             delivery: offer.delivery,
@@ -6603,6 +6951,7 @@ impl Host {
         if result.is_err() {
             self.release_claim(DeliveryClaimToken(token));
         } else {
+            self.push_acp_status_snapshot(None);
             self.notify_waiters();
             self.wake.notify_one();
         }
@@ -6617,7 +6966,7 @@ impl Host {
         // If persistence fails (e.g. `InvalidStateLock`), poison storage fail-
         // closed and release the dead claim token so it can neither strand the
         // queue nor expose unmerged duplicates before restart recovery!
-        if self
+        let fail_snap = if self
             .commit_transition(
                 CommitKind::Mandatory,
                 |inner, s| {
@@ -6654,14 +7003,26 @@ impl Host {
             .is_err()
         {
             let mut inner = self.lock();
+            let mut cleared = false;
             if inner
                 .active_claim
                 .as_ref()
                 .is_some_and(|claim| claim.token == token)
             {
                 inner.active_claim = None;
+                cleared = true;
             }
             inner.poisoned = true;
+            if cleared {
+                Self::bump_acp_queue_snapshot_locked(&mut inner)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(snap) = fail_snap {
+            self.emit_acp_queue_snapshot(snap);
         }
         self.notify_waiters();
         self.wake.notify_one();
@@ -7723,7 +8084,7 @@ impl Host {
                     // HS-ACP-005: `StateUpdateUnknown` / `StateSyncUnknown` poisons host,
                     // retires ACP supervision, establishes fail-closed in-memory guard,
                     // and prohibits both resend and `TurnEnd`!
-                    {
+                    let uncertain_snap = {
                         let mut inner = self.lock();
                         inner.poisoned = true;
                         inner.acp_retiring = true;
@@ -7735,15 +8096,25 @@ impl Host {
                             g = next;
                         }
                         apply_guard(&mut inner.state, g);
+                        let mut cleared = false;
                         if inner
                             .active_claim
                             .as_ref()
                             .is_some_and(|c| c.token == token_id)
                         {
                             inner.active_claim = None;
+                            cleared = true;
                         }
-                    }
+                        if cleared {
+                            Self::bump_acp_queue_snapshot_locked(&mut inner)
+                        } else {
+                            None
+                        }
+                    };
                     claim_guard.disarm();
+                    if let Some(snap) = uncertain_snap {
+                        self.emit_acp_queue_snapshot(snap);
+                    }
                     self.acp_transcript.push_system_notice(
                         "error",
                         &format!(
@@ -7849,13 +8220,15 @@ impl Host {
                 // Failed to persist `fence=Unknown`: establish fail-closed in-memory
                 // guard, poison storage & retire ACP supervision, and report storage
                 // failure truthfully instead of falsely claiming durable `fence=unknown`.
-                let (still_ours, epoch) = {
+                let (still_ours, epoch, fail_status, fail_snap) = {
                     let mut inner = self.lock();
                     let ours = inner.active_claim.as_ref().is_some_and(|c| {
                         c.token == token_id
                             && c.kind == ClaimKind::Acp
                             && c.delivery_id.as_deref() == Some(expected_delivery_id.as_str())
                     });
+                    let mut status_tuple = None;
+                    let mut q_snap = None;
                     if ours {
                         inner.active_claim = None;
                         inner.poisoned = true;
@@ -7872,8 +8245,16 @@ impl Host {
                             "storage_failure_persisting_unknown ({}): {code}: {detail}",
                             err.code()
                         ));
+                        let detail_str = Self::acp_status_detail(&inner, Some("unavailable"));
+                        status_tuple = Some((
+                            inner.state.input_state.unwrap_or(WireInputState::Unknown),
+                            inner.state.pending_interactive.len(),
+                            inner.state.acp_session_id.clone(),
+                            detail_str,
+                        ));
+                        q_snap = Self::bump_acp_queue_snapshot_locked(&mut inner);
                     }
-                    (ours, inner.state.epoch)
+                    (ours, inner.state.epoch, status_tuple, q_snap)
                 };
                 claim_guard.disarm();
                 if !still_ours {
@@ -7892,7 +8273,17 @@ impl Host {
                         err.code()
                     ),
                 );
-                self.push_acp_status_snapshot(Some("unavailable"));
+                if let Some(snap) = fail_snap {
+                    let st_ref = fail_status
+                        .as_ref()
+                        .map(|(st, q, sid, d)| (*st, *q, sid.as_str(), d.as_str()));
+                    self.acp_transcript
+                        .push_versioned_status_and_queue_snapshot(
+                            st_ref, snap.0, snap.1, snap.2, snap.3, snap.4,
+                        );
+                } else if let Some((st, q, sid, d)) = fail_status {
+                    self.acp_transcript.push_status(st, q, &sid, &d);
+                }
                 self.fire_event(
                     "intervention_needed",
                     &format!("acp:indeterminate_persist_failed:{epoch}:{rpc_id}"),
@@ -9500,6 +9891,7 @@ impl Host {
                 inner.prune_tracking();
             },
         )?;
+        self.publish_acp_queue_snapshot();
         self.notify_waiters();
         self.wake.notify_one();
         Ok(())
@@ -9569,6 +9961,7 @@ impl Host {
                 }
             },
         )?;
+        self.publish_acp_queue_snapshot();
         self.notify_waiters();
         self.wake.notify_one();
         Ok(())
@@ -10097,6 +10490,7 @@ impl Host {
             }
         }
         self.lock().idle_since = None;
+        self.publish_acp_queue_snapshot();
         self.notify_waiters();
         self.wake.notify_one();
         Ok(())
@@ -18177,15 +18571,24 @@ mod tests {
             prior.fence = Some(WireFence::Open);
             prior.input_state = Some(WireInputState::Idle);
             prior.item_rev_seq = 2;
-            // Grow `pending_interactive` from above the budget down to the exact
-            // fit boundary (<32 B headroom — smaller than the ~350 B supervisor hook)!
-            let mut pad_len = 32_000usize;
+            prior.reminders = GoSlice::from(vec![sanctuary_wire::Reminder {
+                id: "start-reval-pad".to_owned(),
+                prompt: "r".repeat(28_000),
+                every_seconds: 3600,
+                enabled: false,
+                generation: 1,
+                ..sanctuary_wire::Reminder::default()
+            }]);
+            // Grow `pending_interactive` (staying strictly below `MAX_PENDING_BYTES`)
+            // down to the exact `61,440 B` serialized startup budget boundary
+            // (<32 B headroom — smaller than the ~350 B supervisor hook)!
+            let mut pad_len = 16_000usize;
             loop {
                 prior.pending_interactive = GoSlice::from(vec![
                     InteractiveQueueItem {
                         id: "tight-1".to_owned(),
                         source: "enqueue".to_owned(),
-                        prompt: "a".repeat(28_000),
+                        prompt: "a".repeat(16_000),
                         rev: 1,
                         ..InteractiveQueueItem::default()
                     },
@@ -18197,7 +18600,7 @@ mod tests {
                         ..InteractiveQueueItem::default()
                     },
                 ]);
-                if Host::acp_prospective_fits_admission_budget(&prior) {
+                if Host::acp_startup_fits_dispatch_budget(&prior) {
                     break;
                 }
                 pad_len = pad_len.saturating_sub(64);
@@ -18207,13 +18610,17 @@ mod tests {
             while lo + 1 < hi {
                 let mid = (lo + hi) / 2;
                 prior.pending_interactive.make_mut()[1].prompt = "b".repeat(mid);
-                if Host::acp_prospective_fits_admission_budget(&prior) {
+                if Host::acp_startup_fits_dispatch_budget(&prior) {
                     lo = mid;
                 } else {
                     hi = mid;
                 }
             }
             prior.pending_interactive.make_mut()[1].prompt = "b".repeat(lo);
+            assert!(
+                interactive_queue_accounting_bytes(&prior.pending_interactive) < MAX_PENDING_BYTES,
+                "8b boundary state must hit serialized 61,440 B cap below MAX_PENDING_BYTES"
+            );
             let store = SessionStore::open(&seed_cfg.state_dir)?;
             let tight_host = Host::new(seed_cfg, store, Some(prior))?;
             let start_err = tight_host
@@ -18335,7 +18742,7 @@ mod tests {
                         .make_mut()
                         .retain(|i| !(i.id == inf.item_id && i.rev == inf.item_rev));
                 }
-                acp_prospective_fits_admission_budget_inner(&c, false)
+                acp_prospective_fits_admission_budget_inner(&c, false, false)
             };
             let mut pad_len = 32_000usize;
             loop {
@@ -18703,6 +19110,14 @@ mod tests {
                     rev: 1,
                     ..InteractiveQueueItem::default()
                 }]),
+                reminders: GoSlice::from(vec![sanctuary_wire::Reminder {
+                    id: "short-tpl-pad".to_owned(),
+                    prompt: "r".repeat(28_000),
+                    every_seconds: 3600,
+                    enabled: false,
+                    generation: 1,
+                    ..sanctuary_wire::Reminder::default()
+                }]),
                 starvation: Some(QueueStarvationFinding {
                     episode_id: 1,
                     escalation_payload: "{{hook_id}}{{hook_id}}{{hook_id}}{{hook_id}}".to_owned(),
@@ -18711,16 +19126,20 @@ mod tests {
                 ..State::default()
             };
             let mut big_pad = 0usize;
-            let mut hi_pad = MAX_ADMISSION_STATE_BYTES;
+            let mut hi_pad = 32_000usize;
             while big_pad + 1 < hi_pad {
                 let mid = (big_pad + hi_pad) / 2;
                 short_tpl.pending_interactive.make_mut()[0].prompt = "p".repeat(mid);
-                if acp_prospective_fits_admission_budget_inner(&short_tpl, true) {
+                if acp_prospective_fits_admission_budget_inner(&short_tpl, true, true) {
                     big_pad = mid;
                 } else {
                     hi_pad = mid;
                 }
             }
+            assert!(
+                big_pad + 200 + "enqueue".len() < MAX_PENDING_BYTES,
+                "short_tpl test must hit serialized 61,440 B ceiling below MAX_PENDING_BYTES (big_pad={big_pad})"
+            );
             let mut plain_tpl = short_tpl.clone();
             plain_tpl.starvation = Some(QueueStarvationFinding {
                 episode_id: 1,
@@ -18729,12 +19148,12 @@ mod tests {
             });
             plain_tpl.pending_interactive.make_mut()[0].prompt = "p".repeat(big_pad + 200);
             assert!(
-                acp_prospective_fits_admission_budget_inner(&plain_tpl, true),
+                acp_prospective_fits_admission_budget_inner(&plain_tpl, true, true),
                 "shorter persisted {{hook_id}} payload must reserve strictly more budget than plain-short"
             );
             short_tpl.pending_interactive.make_mut()[0].prompt = "p".repeat(big_pad + 200);
             assert!(
-                !acp_prospective_fits_admission_budget_inner(&short_tpl, true),
+                !acp_prospective_fits_admission_budget_inner(&short_tpl, true, true),
                 "repeated {{hook_id}} expansion in shorter persisted payload must be budgeted"
             );
 
@@ -18960,6 +19379,468 @@ mod tests {
                 "stale gen-1 completion must never clobber gen-2 published model"
             );
             ms_host.close().await;
+        }
+
+        // 11. `DIR-264` Pillar 3B: atomic ownership-safe promotion (incl. 4th human behind
+        //     3 externals, next-to-run ahead of other urgents, `wait`-claimed `item_protected`,
+        //     claim-change `QueueSnapshot` emission without durable write, and separate live
+        //     promotion reservation vs legacy startup recovery at exact 61,440 B ceiling!).
+        {
+            let phost = new_acp_test_host(dir.path(), "acp-promote-3b")?;
+            let pmock = MockStructuredBackend::new(
+                1,
+                "prm-sid",
+                3,
+                Duration::ZERO,
+                Some(phost.acp_transcript()),
+            );
+            phost.lock().interactive = Some(Interactive::Acp(pmock));
+
+            // Subscribe before mutations so we can assert monotonic QueueSnapshot publication!
+            let (_, _, _, mut rx) = phost.acp_transcript().snapshot_and_subscribe_with_caps();
+
+            // Enqueue 3 external notices (including 1 urgent) + 1 human prompt (4th in queue!).
+            for idx in 1..=3 {
+                let req = Request {
+                    op: "enqueue".to_owned(),
+                    execution: "acp-promote-3b".to_owned(),
+                    notice: Notice {
+                        id: format!("ext-{idx}"),
+                        reference: format!("ext-{idx}"),
+                        prompt: format!("ext-notice-{idx}"),
+                        urgent: idx == 1,
+                        ..Notice::default()
+                    },
+                    ..Request::default()
+                };
+                phost.op_enqueue(&req).await?;
+            }
+            let (human_id, human_rev) = phost.enqueue_acp_human_prompt("human-fourth")?;
+
+            let snap = phost.current_acp_queue_snapshot(0);
+            match snap {
+                sanctuary_wire::AcpAttachEvent::QueueSnapshot {
+                    total_queued,
+                    items,
+                    promotable_human_id,
+                    promotable_human_rev,
+                    ..
+                } => {
+                    assert_eq!(total_queued, 4);
+                    assert_eq!(items.len(), 3, "preview capped to 3 items");
+                    assert_eq!(
+                        promotable_human_id, human_id,
+                        "promotable_human_id must identify 4th human behind 3 externals"
+                    );
+                    assert_eq!(promotable_human_rev, human_rev);
+                }
+                other => return Err(format!("expected QueueSnapshot, got {other:?}").into()),
+            }
+
+            // Promote 4th human item -> MUST move to index 0 ahead of urgent external #1,
+            // setting `urgent = true, interrupt = true` while preserving `id`/`rev`/`first_pending_at`!
+            let before_meta = phost
+                .snapshot()
+                .pending_interactive
+                .iter()
+                .find(|i| i.id == human_id)
+                .map(|i| (i.first_pending_at.clone(), i.internal_origin.clone()))
+                .ok_or("missing human item before promote")?;
+            let (pid, prev) =
+                phost.promote_queued_acp_human_prompt(Some(&human_id), Some(human_rev))?;
+            assert_eq!((pid.as_str(), prev), (human_id.as_str(), human_rev));
+            let s_after = phost.snapshot();
+            assert_eq!(s_after.pending_interactive[0].id, human_id);
+            assert!(s_after.pending_interactive[0].urgent);
+            assert!(s_after.pending_interactive[0].interrupt);
+            assert_eq!(
+                (
+                    s_after.pending_interactive[0].first_pending_at.clone(),
+                    s_after.pending_interactive[0].internal_origin.clone(),
+                ),
+                before_meta
+            );
+
+            // Claim via `wait` (NO durable store mutation!) -> MUST publish fresh monotonic
+            // `QueueSnapshot` hiding claimed item AND reject promotion with `item_protected`!
+            let drained_before_claim: Vec<u64> = std::iter::from_fn(|| rx.try_recv().ok())
+                .filter_map(|ev| match ev {
+                    sanctuary_wire::AcpAttachEvent::QueueSnapshot { version, .. } => Some(version),
+                    _ => None,
+                })
+                .collect();
+            let v_before_claim = drained_before_claim.last().copied().unwrap_or(0);
+            let offer = match phost.claim_for_wait_with_options(true, Some(1), 0, None) {
+                WaitClaim::Offer(o) => o,
+                _ => return Err("expected wait claim offer".into()),
+            };
+            assert_eq!(offer.delivery.items[0].id, human_id);
+            let claimed_snap = phost.current_acp_queue_snapshot(0);
+            if let sanctuary_wire::AcpAttachEvent::QueueSnapshot {
+                version,
+                promotable_human_id,
+                ..
+            } = claimed_snap
+            {
+                assert!(
+                    version > v_before_claim,
+                    "claim acquire must advance snapshot version"
+                );
+                assert!(
+                    promotable_human_id.is_empty(),
+                    "wait-claimed human must not be reported as promotable"
+                );
+            }
+            let prot_err = phost
+                .promote_queued_acp_human_prompt(Some(&human_id), Some(human_rev))
+                .err()
+                .ok_or("wait-claimed human must reject promote")?;
+            assert_eq!(prot_err.code(), "item_protected");
+
+            // Release claim (still NO durable write!) -> advances snapshot version & restores visibility!
+            phost.release_claim(offer.token);
+            let mut saw_release_version = 0u64;
+            while let Ok(ev) = rx.try_recv() {
+                if let sanctuary_wire::AcpAttachEvent::QueueSnapshot {
+                    version,
+                    promotable_human_id,
+                    ..
+                } = ev
+                    && promotable_human_id == human_id
+                {
+                    saw_release_version = saw_release_version.max(version);
+                }
+            }
+            assert!(
+                saw_release_version > v_before_claim,
+                "release_claim must publish QueueSnapshot restoring promotable visibility"
+            );
+
+            // Exact 61,440 B admission boundary: legacy startup recovery (`reserve_promotion=false`)
+            // admits a persisted human-item boundary state (strictly below `MAX_PENDING_BYTES`)
+            // that new live admission (`reserve_promotion=true`) reserves 47 B promotion growth against!
+            let mut base_state = phost.snapshot();
+            base_state.pending_interactive.make_mut().clear();
+            base_state.records.make_mut().clear();
+            base_state.reminders = GoSlice::from(vec![sanctuary_wire::Reminder {
+                id: "rem-boundary-pad".to_owned(),
+                prompt: "r".repeat(28_000),
+                every_seconds: 3600,
+                enabled: false,
+                generation: 1,
+                ..sanctuary_wire::Reminder::default()
+            }]);
+            base_state
+                .pending_interactive
+                .make_mut()
+                .push(sanctuary_wire::InteractiveQueueItem {
+                    id: "h-boundary".to_owned(),
+                    rev: 1,
+                    source: "human".to_owned(),
+                    prompt: "a".repeat(12_000),
+                    urgent: false,
+                    interrupt: false,
+                    ..sanctuary_wire::InteractiveQueueItem::default()
+                });
+            // Binary-search exact padding on a second item so `reserve_promotion=false` fits
+            // while `reserve_promotion=true` (adding `urgent:true,interrupt:true` overhead) fails!
+            let mut lo = 0usize;
+            let mut hi = 19_000usize;
+            while lo < hi {
+                let mid = (lo + hi).div_ceil(2);
+                let mut trial = base_state.clone();
+                trial
+                    .pending_interactive
+                    .make_mut()
+                    .push(sanctuary_wire::InteractiveQueueItem {
+                        id: "pad".to_owned(),
+                        rev: 2,
+                        source: "enqueue".to_owned(),
+                        prompt: "b".repeat(mid),
+                        ..sanctuary_wire::InteractiveQueueItem::default()
+                    });
+                if Host::acp_startup_fits_dispatch_budget(&trial) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            let mut boundary = base_state;
+            boundary
+                .pending_interactive
+                .make_mut()
+                .push(sanctuary_wire::InteractiveQueueItem {
+                    id: "pad".to_owned(),
+                    rev: 2,
+                    source: "enqueue".to_owned(),
+                    prompt: "b".repeat(lo),
+                    ..sanctuary_wire::InteractiveQueueItem::default()
+                });
+            assert!(
+                interactive_queue_accounting_bytes(&boundary.pending_interactive) < MAX_PENDING_BYTES,
+                "boundary state must sit strictly below MAX_PENDING_BYTES so 47 B reservation is tested"
+            );
+            assert!(
+                Host::acp_startup_fits_dispatch_budget(&boundary),
+                "legacy startup recovery MUST accept exact boundary state"
+            );
+            assert!(
+                !Host::acp_prospective_fits_admission_budget(&boundary),
+                "live admission MUST reserve promotion overhead at exact boundary"
+            );
+
+            // Gate-2 P1 #2 (reminder removal suppression advances queue_snapshot_version)
+            // + P1 #6 (two ordinary waiting humans at exact 61,440 B boundary can STILL
+            // promote the first human cleanly via `CommitKind::AcpPromote`!)
+            // + P2 #3 (Tier-1 `ack_wait_ex` updates both `Status` & `QueueSnapshot` coherently!).
+            let rem_host = new_acp_test_host(dir.path(), "acp-g2-regress")?;
+            let rem_mock = MockStructuredBackend::new(
+                1,
+                "g2-sid",
+                3,
+                Duration::ZERO,
+                Some(rem_host.acp_transcript()),
+            );
+            rem_host.lock().interactive = Some(Interactive::Acp(rem_mock));
+            rem_host.commit(|_, s| {
+                s.fence = Some(WireFence::Held);
+                Ok(())
+            })?;
+            // Inject a reminder + matching queued reminder item + 1 human prompt (2 total queued),
+            // observe version V, then remove reminder and assert BOTH `Status { queued: 1 }` AND
+            // `QueueSnapshot { total_queued: 1, version > V }` are emitted coherently (`DIR-264` Gate-2 P2)!
+            let (_, _, _, mut rem_rx) = rem_host.acp_transcript().snapshot_and_subscribe_with_caps();
+            rem_host.commit(|_, s| {
+                s.reminders.make_mut().push(sanctuary_wire::Reminder {
+                    id: "rem-1".to_owned(),
+                    prompt: "check".to_owned(),
+                    every_seconds: 60,
+                    generation: 1,
+                    ..sanctuary_wire::Reminder::default()
+                });
+                s.pending_interactive
+                    .make_mut()
+                    .push(sanctuary_wire::InteractiveQueueItem {
+                        id: "rem-q-1".to_owned(),
+                        rev: 1,
+                        source: "reminder:rem-1".to_owned(),
+                        prompt: "check".to_owned(),
+                        internal_origin: Some(sanctuary_wire::InternalNoticeOrigin {
+                            kind: "reminder".to_owned(),
+                            origin_id: "rem-1".to_owned(),
+                            generation: 1,
+                            ..sanctuary_wire::InternalNoticeOrigin::default()
+                        }),
+                        ..sanctuary_wire::InteractiveQueueItem::default()
+                    });
+                s.pending_interactive
+                    .make_mut()
+                    .push(sanctuary_wire::InteractiveQueueItem {
+                        id: "rem-human-1".to_owned(),
+                        rev: 2,
+                        source: "human".to_owned(),
+                        prompt: "keep me".to_owned(),
+                        ..sanctuary_wire::InteractiveQueueItem::default()
+                    });
+                Ok(())
+            })?;
+            while rem_rx.try_recv().is_ok() {}
+            let v_before_rem = match rem_host.current_acp_queue_snapshot(0) {
+                sanctuary_wire::AcpAttachEvent::QueueSnapshot {
+                    version,
+                    total_queued,
+                    ..
+                } => {
+                    assert_eq!(total_queued, 2);
+                    version
+                }
+                _ => return Err("expected QueueSnapshot".into()),
+            };
+            rem_host.op_reminder_remove("rem-1")?;
+            let mut rem_status_q = None;
+            let mut rem_snap_q = None;
+            let mut rem_snap_v = 0u64;
+            while let Ok(ev) = rem_rx.try_recv() {
+                match ev {
+                    sanctuary_wire::AcpAttachEvent::Status { queued, .. } => {
+                        rem_status_q = Some(queued);
+                    }
+                    sanctuary_wire::AcpAttachEvent::QueueSnapshot {
+                        version,
+                        total_queued,
+                        ..
+                    } => {
+                        rem_snap_v = version;
+                        rem_snap_q = Some(total_queued);
+                    }
+                    _ => {}
+                }
+            }
+            assert!(
+                rem_snap_v > v_before_rem,
+                "reminder suppression MUST advance queue_snapshot_version"
+            );
+            assert_eq!(rem_snap_q, Some(1), "reminder suppression must drop QueueSnapshot total_queued 2 -> 1");
+            assert_eq!(rem_status_q, Some(1), "reminder suppression must coherently publish Status queued=1");
+
+            // Gate-2 R2 P2 #1: no-write `release_claim` MUST atomically advance `queue_snapshot_version`
+            // in the same critical section as clearing `active_claim`!
+            rem_host.commit(|_, s| {
+                s.fence = Some(WireFence::Open);
+                Ok(())
+            })?;
+            let no_write_offer = match rem_host.claim_for_wait_with_options(true, Some(1), 0, None) {
+                WaitClaim::Offer(o) => o,
+                _ => return Err("expected wait claim offer for no-write release".into()),
+            };
+            let v_while_claimed = match rem_host.current_acp_queue_snapshot(0) {
+                sanctuary_wire::AcpAttachEvent::QueueSnapshot {
+                    version,
+                    total_queued,
+                    ..
+                } => {
+                    assert_eq!(total_queued, 0, "claimed single human must not be promotable");
+                    version
+                }
+                _ => return Err("expected QueueSnapshot while claimed".into()),
+            };
+            rem_host.release_claim(no_write_offer.token);
+            match rem_host.current_acp_queue_snapshot(0) {
+                sanctuary_wire::AcpAttachEvent::QueueSnapshot {
+                    version,
+                    total_queued,
+                    ..
+                } => {
+                    assert!(
+                        version > v_while_claimed,
+                        "no-write release_claim MUST advance queue_snapshot_version atomically"
+                    );
+                    assert_eq!(total_queued, 1);
+                }
+                _ => return Err("expected QueueSnapshot after no-write release".into()),
+            }
+            // Drain `rem-human-1` cleanly via Tier-1 `ack_wait_ex` and assert coherent Status + QueueSnapshot == 0!
+            let (_, _, _, mut g2_rx) = rem_host.acp_transcript().snapshot_and_subscribe_with_caps();
+            let offer2 = match rem_host.claim_for_wait_with_options(true, Some(1), 0, None) {
+                WaitClaim::Offer(o) => o,
+                _ => return Err("expected wait claim offer".into()),
+            };
+            let settled_items: Vec<InteractiveQueueItem> = offer2.delivery.items.iter().cloned().collect();
+            rem_host.ack_wait(offer2.token, &settled_items)?;
+            let mut last_status_q = None;
+            let mut last_snap_q = None;
+            while let Ok(ev) = g2_rx.try_recv() {
+                match ev {
+                    sanctuary_wire::AcpAttachEvent::Status { queued, .. } => {
+                        last_status_q = Some(queued);
+                    }
+                    sanctuary_wire::AcpAttachEvent::QueueSnapshot { total_queued, .. } => {
+                        last_snap_q = Some(total_queued);
+                    }
+                    _ => {}
+                }
+            }
+            assert_eq!(last_status_q, Some(0), "ack_wait must publish coherent Status queued=0");
+            assert_eq!(last_snap_q, Some(0), "ack_wait must publish coherent QueueSnapshot total_queued=0");
+
+            // Two ordinary waiting humans at exact 61,440 B live admission ceiling
+            // (with a 28 KiB disabled Reminder keeping `pending_interactive < MAX_PENDING_BYTES`):
+            // promoting the 1st human MUST SUCCEED via `CommitKind::AcpPromote` (no double-reservation)!
+            let pad_reminder = sanctuary_wire::Reminder {
+                id: "two-human-pad".to_owned(),
+                prompt: "r".repeat(28_000),
+                every_seconds: 3600,
+                enabled: false,
+                generation: 1,
+                ..sanctuary_wire::Reminder::default()
+            };
+            let mut two_base = rem_host.snapshot();
+            two_base.pending_interactive.make_mut().clear();
+            two_base.records.make_mut().clear();
+            two_base.reminders = GoSlice::from(vec![pad_reminder.clone()]);
+            two_base
+                .pending_interactive
+                .make_mut()
+                .push(sanctuary_wire::InteractiveQueueItem {
+                    id: "h-1".to_owned(),
+                    rev: 10,
+                    source: "human".to_owned(),
+                    prompt: "x".repeat(12_000),
+                    ..sanctuary_wire::InteractiveQueueItem::default()
+                });
+            let mut lo2 = 1usize;
+            let mut hi2 = 19_000usize;
+            while lo2 < hi2 {
+                let mid = (lo2 + hi2).div_ceil(2);
+                let mut trial = two_base.clone();
+                trial
+                    .pending_interactive
+                    .make_mut()
+                    .push(sanctuary_wire::InteractiveQueueItem {
+                        id: "h-2".to_owned(),
+                        rev: 11,
+                        source: "human".to_owned(),
+                        prompt: "y".repeat(mid),
+                        ..sanctuary_wire::InteractiveQueueItem::default()
+                    });
+                if Host::acp_prospective_fits_admission_budget(&trial) {
+                    lo2 = mid;
+                } else {
+                    hi2 = mid - 1;
+                }
+            }
+            assert!(
+                lo2 < 19_000,
+                "two-human boundary must converge strictly at 61,440 B serialized ceiling (lo2={lo2})"
+            );
+            let mut over_one = two_base.clone();
+            over_one
+                .pending_interactive
+                .make_mut()
+                .push(sanctuary_wire::InteractiveQueueItem {
+                    id: "h-2".to_owned(),
+                    rev: 11,
+                    source: "human".to_owned(),
+                    prompt: "y".repeat(lo2 + 1),
+                    ..sanctuary_wire::InteractiveQueueItem::default()
+                });
+            assert!(
+                interactive_queue_accounting_bytes(&over_one.pending_interactive) < MAX_PENDING_BYTES,
+                "two-human boundary must sit below MAX_PENDING_BYTES so 61,440 B reservation is exercised"
+            );
+            assert!(
+                !Host::acp_prospective_fits_admission_budget(&over_one),
+                "lo2 + 1 must exceed the exact 61,440 B admission budget"
+            );
+            rem_host.commit(|_, s| {
+                s.pending_interactive.make_mut().clear();
+                s.records.make_mut().clear();
+                s.reminders = GoSlice::from(vec![pad_reminder.clone()]);
+                s.pending_interactive
+                    .make_mut()
+                    .push(sanctuary_wire::InteractiveQueueItem {
+                        id: "h-1".to_owned(),
+                        rev: 10,
+                        source: "human".to_owned(),
+                        prompt: "x".repeat(12_000),
+                        ..sanctuary_wire::InteractiveQueueItem::default()
+                    });
+                s.pending_interactive
+                    .make_mut()
+                    .push(sanctuary_wire::InteractiveQueueItem {
+                        id: "h-2".to_owned(),
+                        rev: 11,
+                        source: "human".to_owned(),
+                        prompt: "y".repeat(lo2),
+                        ..sanctuary_wire::InteractiveQueueItem::default()
+                    });
+                Ok(())
+            })?;
+            let (p_id, p_rev) =
+                rem_host.promote_queued_acp_human_prompt(Some("h-1"), Some(10))?;
+            assert_eq!((p_id.as_str(), p_rev), ("h-1", 10));
+            rem_host.close().await;
+            phost.close().await;
         }
         Ok(())
     }

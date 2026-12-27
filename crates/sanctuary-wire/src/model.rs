@@ -1017,6 +1017,12 @@ pub struct LaunchSpec {
     /// `""` (`auto`), `"auto"`, or `"wait_only"`; omitted when empty.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub interactive_delivery: String,
+    /// Optional per-seat `"ui"` mini-brandbook override (`DIR-264`). Strictly
+    /// validated by the CLI TUI theme resolver (`deny_unknown_fields`); retained
+    /// opaquely here so `up` never breaks on UI overrides while keeping strict
+    /// `deny_unknown_fields` on all other `LaunchSpec` keys.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui: Option<serde_json::Value>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1209,6 +1215,19 @@ pub struct TurnUsage {
     pub quota_reset_at: String,
 }
 
+/// Bounded preview of one waiting item in the unified interactive queue
+/// surfaced by v2 `AcpAttachEvent::QueueSnapshot` (`DIR-264`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct QueuedPromptPreview {
+    pub id: String,
+    pub rev: u64,
+    pub source: String,
+    pub preview: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub urgent: bool,
+}
+
 /// Structured client->host prompt submission payload carried inside
 /// `AttachFrame { kind: "prompt", data: <UTF-8 JSON> }` (`HS-ACP-008`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1225,6 +1244,18 @@ pub struct AcpPromptSubmit {
 pub struct AcpSetModelSubmit {
     pub req_id: String,
     pub model_id: String,
+}
+
+/// Structured client->host immediate-promote request (`Alt+M`) carried inside
+/// `AttachFrame { kind: "promote_queued", data: <UTF-8 JSON> }` (`DIR-264`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpPromoteQueuedSubmit {
+    pub req_id: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub item_id: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub item_rev: u64,
 }
 
 /// Structured host->client event payload carried inside
@@ -1330,6 +1361,38 @@ pub enum AcpAttachEvent {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
     },
+    /// Explicit v2 daemon capability advertisement (`DIR-264`), enabling safe
+    /// feature gating against both pre-DIR-259 v1 daemons and DIR-259 v2 daemons.
+    Capabilities {
+        seq: u64,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        supports_promote_queued: bool,
+    },
+    /// Monotonically versioned waiting-queue preview (`DIR-264`, v2-only).
+    QueueSnapshot {
+        seq: u64,
+        version: u64,
+        total_queued: usize,
+        #[serde(default)]
+        items: Vec<QueuedPromptPreview>,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        promotable_human_id: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        promotable_human_rev: u64,
+    },
+    /// Private per-request acknowledgement for `promote_queued` (`DIR-264`, v2-only).
+    PromoteAck {
+        seq: u64,
+        req_id: String,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        item_id: String,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        item_rev: u64,
+        code: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
+    },
 }
 
 impl AcpAttachEvent {
@@ -1347,7 +1410,10 @@ impl AcpAttachEvent {
             | Self::AvailableCommands { seq, .. }
             | Self::ModelInfo { seq, .. }
             | Self::UsageUpdate { seq, .. }
-            | Self::SetModelAck { seq, .. } => *seq,
+            | Self::SetModelAck { seq, .. }
+            | Self::Capabilities { seq, .. }
+            | Self::QueueSnapshot { seq, .. }
+            | Self::PromoteAck { seq, .. } => *seq,
         }
     }
 
@@ -1365,7 +1431,10 @@ impl AcpAttachEvent {
             | Self::AvailableCommands { seq, .. }
             | Self::ModelInfo { seq, .. }
             | Self::UsageUpdate { seq, .. }
-            | Self::SetModelAck { seq, .. } => *seq = next,
+            | Self::SetModelAck { seq, .. }
+            | Self::Capabilities { seq, .. }
+            | Self::QueueSnapshot { seq, .. }
+            | Self::PromoteAck { seq, .. } => *seq = next,
         }
     }
 
@@ -1420,6 +1489,41 @@ impl AcpAttachEvent {
                 req_id: req_id.clone(),
                 accepted,
                 model_id: model_id.clone(),
+                code: code.clone(),
+                detail: truncate_utf8_bytes(detail, max_detail).to_owned(),
+            };
+            if serde_json::to_vec(&candidate)
+                .is_ok_and(|raw| raw.len() <= MAX_ACP_PROMPT_ACK_JSON_BYTES)
+                || max_detail == 0
+            {
+                return candidate;
+            }
+            max_detail /= 2;
+        }
+    }
+
+    /// Builds a `PromoteAck` guaranteed to serialize within
+    /// `MAX_ACP_PROMPT_ACK_JSON_BYTES` (`1024 B`) even under worst-case escaping.
+    pub fn promote_ack(
+        seq: u64,
+        req_id: impl Into<String>,
+        accepted: bool,
+        item_id: impl Into<String>,
+        item_rev: u64,
+        code: impl Into<String>,
+        detail: &str,
+    ) -> Self {
+        let req_id = truncate_utf8_bytes(&req_id.into(), MAX_ACP_REQ_ID_BYTES).to_owned();
+        let item_id = truncate_utf8_bytes(&item_id.into(), 128).to_owned();
+        let code = truncate_utf8_bytes(&code.into(), 64).to_owned();
+        let mut max_detail = detail.len().min(512);
+        loop {
+            let candidate = Self::PromoteAck {
+                seq,
+                req_id: req_id.clone(),
+                accepted,
+                item_id: item_id.clone(),
+                item_rev,
                 code: code.clone(),
                 detail: truncate_utf8_bytes(detail, max_detail).to_owned(),
             };
@@ -1494,6 +1598,30 @@ pub fn encode_acp_set_model_frame(submit: &AcpSetModelSubmit) -> Result<AttachFr
     Ok(frame)
 }
 
+/// Encodes and preflights a client `AcpPromoteQueuedSubmit` into an
+/// `AttachFrame { kind: "promote_queued" }`, enforcing `validate_acp_req_id`
+/// and `MAX_FRAME_BYTES` (`DIR-264`).
+pub fn encode_acp_promote_frame(
+    submit: &AcpPromoteQueuedSubmit,
+) -> Result<AttachFrame, &'static str> {
+    validate_acp_req_id(&submit.req_id)?;
+    if submit.item_id.len() > 128 {
+        return Err("invalid_frame");
+    }
+    let payload = serde_json::to_vec(submit).map_err(|_| "invalid_frame")?;
+    let frame = AttachFrame {
+        kind: "promote_queued".to_owned(),
+        data: GoBytes::from(payload),
+        rows: 0,
+        cols: 0,
+    };
+    let wire = to_go_json(&frame).map_err(|_| "invalid_frame")?;
+    if wire.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(frame)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1533,6 +1661,69 @@ mod tests {
             serde_json::to_string(&submit)?.len()
         );
         assert!(serde_json::from_str::<PendingPtySubmit>(r#"{"phase":"other"}"#).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn dir264_launch_spec_ui_normalization_and_promote_wire_bounds() -> serde_json::Result<()> {
+        // LaunchSpec accepts optional `ui`, propagates it in `normalized()`, omits when None,
+        // and still enforces `deny_unknown_fields` on unknown sibling keys.
+        let with_ui: LaunchSpec = serde_json::from_str(
+            r#"{"seat":"s1","ui":{"preset":"light","max_input_rows":8}}"#,
+        )?;
+        assert!(with_ui.ui.is_some());
+        let norm = with_ui.normalized();
+        assert_eq!(norm.ui, with_ui.ui);
+
+        let without_ui: LaunchSpec = serde_json::from_str(r#"{"seat":"s1"}"#)?;
+        assert!(without_ui.ui.is_none());
+        let val = serde_json::to_value(&without_ui)?;
+        assert!(val.get("ui").is_none());
+
+        assert!(serde_json::from_str::<LaunchSpec>(r#"{"seat":"s1","bogus":1}"#).is_err());
+
+        // `PromoteAck` stays strictly within `MAX_ACP_PROMPT_ACK_JSON_BYTES` (1024 B).
+        let huge_ack = AcpAttachEvent::promote_ack(
+            7,
+            "prm-1",
+            false,
+            "id".repeat(120),
+            99,
+            "item_protected",
+            &"x".repeat(2000),
+        );
+        let ack_json = serde_json::to_vec(&huge_ack)?;
+        assert!(ack_json.len() <= MAX_ACP_PROMPT_ACK_JSON_BYTES);
+
+        // `encode_acp_promote_frame` validates `req_id` & `item_id` length; `deny_unknown_fields` rejects extra keys.
+        let ok = encode_acp_promote_frame(&AcpPromoteQueuedSubmit {
+            req_id: "prm-1".to_owned(),
+            item_id: "h-1".to_owned(),
+            item_rev: 2,
+        });
+        assert!(ok.is_ok());
+        assert!(
+            encode_acp_promote_frame(&AcpPromoteQueuedSubmit {
+                req_id: "bad req".to_owned(),
+                item_id: "h-1".to_owned(),
+                item_rev: 1,
+            })
+            .is_err()
+        );
+        assert!(
+            encode_acp_promote_frame(&AcpPromoteQueuedSubmit {
+                req_id: "prm-2".to_owned(),
+                item_id: "a".repeat(129),
+                item_rev: 1,
+            })
+            .is_err()
+        );
+        assert!(
+            serde_json::from_str::<AcpPromoteQueuedSubmit>(
+                r#"{"req_id":"prm-1","item_id":"x","item_rev":1,"extra":true}"#
+            )
+            .is_err()
+        );
         Ok(())
     }
 }

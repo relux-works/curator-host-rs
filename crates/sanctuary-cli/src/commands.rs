@@ -1496,7 +1496,7 @@ fn warn_startup_attachments(seat: &str, summary: Option<&StartupAttachments>) {
 async fn attach(args: &[String]) -> Result<u8> {
     let f = parse(
         args,
-        &format!("{REMOTE} interactive-backend scroll-mode detach-key osc7501"),
+        &format!("{REMOTE} interactive-backend scroll-mode detach-key osc7501 ui-theme ui-config"),
         "",
     )?;
     let osc_mode = f
@@ -1504,6 +1504,14 @@ async fn attach(args: &[String]) -> Result<u8> {
         .map(|v| enum_flag::<terminal::Osc7501Mode>(&v, "invalid_osc7501_mode"))
         .transpose()?
         .unwrap_or_default();
+    let ui_theme_flag = f
+        .optional("ui-theme")
+        .map(|v| {
+            crate::ui_theme::UiPreset::parse(&v)
+                .ok_or_else(|| CliError::args("invalid_ui_theme"))
+        })
+        .transpose()?;
+    let ui_config_flag = f.optional("ui-config").map(PathBuf::from);
     let (client, st_resp) = resolved_status(&f, timeout(&f, "5s", false)?).await?;
     let s = st_resp.state;
     warn_startup_attachments(&s.execution, s.startup_attachments.as_ref());
@@ -1512,12 +1520,24 @@ async fn attach(args: &[String]) -> Result<u8> {
     {
         return Err(CliError::runtime("access_locked"));
     }
-    let global = store::load_global_config(home(&f))?.features;
-    let backend = f
+    let cli_backend = f
         .optional("interactive-backend")
         .map(|v| enum_flag::<WireInteractiveBackend>(&v, "unsupported_interactive_backend"))
-        .transpose()?
-        .or(s.interactive_backend)
+        .transpose()?;
+    let cli_detach = f.optional("detach-key");
+    let known_backend = cli_backend.or(s.interactive_backend);
+    // Scope optional global policy-read suppression STRICTLY to resolved ACP
+    // attachment when daemon/CLI already supply an authoritative detach key
+    // (`DIR-264` Gate-2 P2); preserve original global policy loading and
+    // `--scroll-mode` parsing semantics for `tmux` and `native` seats.
+    let skip_global_for_acp = known_backend == Some(WireInteractiveBackend::Acp)
+        && (cli_detach.is_some() || !s.interactive_detach_key.is_empty());
+    let global = if skip_global_for_acp {
+        store::default_global_config().features
+    } else {
+        store::load_global_config(home(&f))?.features
+    };
+    let backend = known_backend
         .or(global.interactive_backend)
         .unwrap_or_default();
     if backend == WireInteractiveBackend::Tmux {
@@ -1531,14 +1551,21 @@ async fn attach(args: &[String]) -> Result<u8> {
         };
         transport::run_tmux_attach(&session)?;
     } else if backend == WireInteractiveBackend::Acp {
-        let key = f.optional("detach-key").unwrap_or({
+        let key = cli_detach.unwrap_or({
             if s.interactive_detach_key.is_empty() {
                 global.interactive_detach_key
             } else {
                 s.interactive_detach_key
             }
         });
-        crate::acp_tui::attach_acp(&client, &s.execution, &key, osc_mode).await?;
+        let ui_resolution = crate::ui_theme::resolve_ui_theme(
+            &home(&f),
+            &s.execution,
+            f.has("remote"),
+            ui_config_flag.as_deref(),
+            ui_theme_flag,
+        );
+        crate::acp_tui::attach_acp(&client, &s.execution, &key, osc_mode, ui_resolution).await?;
     } else {
         let scroll = f
             .optional("scroll-mode")
@@ -1547,7 +1574,7 @@ async fn attach(args: &[String]) -> Result<u8> {
             .or(s.interactive_scroll_mode)
             .or(global.interactive_scroll_mode)
             .unwrap_or_default();
-        let key = f.optional("detach-key").unwrap_or({
+        let key = cli_detach.unwrap_or({
             if s.interactive_detach_key.is_empty() {
                 global.interactive_detach_key
             } else {

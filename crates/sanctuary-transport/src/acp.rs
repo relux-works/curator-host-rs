@@ -24,9 +24,9 @@ use nix::{
     unistd::Pid,
 };
 use sanctuary_wire::{
-    AcpAttachEvent, MAX_ACP_MODEL_ID_BYTES, MAX_ACP_TEXT_CHUNK_BYTES, ModelOption, SlashCommand,
-    TurnUsage, WireInputState, encode_acp_attach_frame, sanitize_terminal_text,
-    truncate_utf8_bytes, validate_acp_model_id, validate_acp_session_id,
+    AcpAttachEvent, MAX_ACP_MODEL_ID_BYTES, MAX_ACP_TEXT_CHUNK_BYTES, ModelOption,
+    QueuedPromptPreview, SlashCommand, TurnUsage, WireInputState, encode_acp_attach_frame,
+    sanitize_terminal_text, truncate_utf8_bytes, validate_acp_model_id, validate_acp_session_id,
 };
 use serde::de::{self, DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Number, Value, json};
@@ -187,6 +187,10 @@ pub(crate) struct AcpCapabilitySnapshot {
     pub available_models: Vec<ModelOption>,
     pub last_turn_usage: TurnUsage,
     pub session_usage: TurnUsage,
+    /// Broadcast-only event ordinal captured atomically at snapshot time
+    /// (excluding private ACK / notice sequence allocations) for exact lag
+    /// omission accounting (`DIR-264` Gate-2 P2).
+    pub broadcast_ordinal: u64,
 }
 
 impl AcpCapabilitySnapshot {
@@ -252,6 +256,9 @@ fn validate_raw_model_id(raw: &str) -> Option<String> {
 
 struct TranscriptInner {
     next_seq: u64,
+    /// Monotonic counter incremented ONLY on broadcast events (`push_locked`),
+    /// excluding private ACK / warning sequence allocations (`DIR-264` Gate-2 P2).
+    broadcast_ordinal: u64,
     published_gen: u64,
     events: VecDeque<(AcpAttachEvent, usize)>,
     bytes: usize,
@@ -263,6 +270,7 @@ struct TranscriptInner {
     current_turn_usage: Option<(String, TurnUsagePatch)>,
     last_turn_usage: TurnUsage,
     session_usage: TurnUsage,
+    last_queue_snapshot_version: u64,
 }
 
 impl AcpTranscript {
@@ -271,6 +279,7 @@ impl AcpTranscript {
         Self {
             inner: Mutex::new(TranscriptInner {
                 next_seq: 0,
+                broadcast_ordinal: 0,
                 published_gen: 0,
                 events: VecDeque::new(),
                 bytes: 0,
@@ -280,6 +289,7 @@ impl AcpTranscript {
                 current_turn_usage: None,
                 last_turn_usage: TurnUsage::default(),
                 session_usage: TurnUsage::default(),
+                last_queue_snapshot_version: 0,
             }),
             tx,
         }
@@ -296,6 +306,7 @@ impl AcpTranscript {
             return inner.next_seq;
         }
         inner.next_seq = next_seq;
+        inner.broadcast_ordinal = inner.broadcast_ordinal.saturating_add(1);
         let sz = serde_json::to_vec(&event).map_or(256, |v| v.len());
         while inner.events.len() >= ACP_MAX_TRANSCRIPT_EVENTS
             || (inner.bytes.saturating_add(sz) > ACP_MAX_TRANSCRIPT_BYTES
@@ -328,6 +339,38 @@ impl AcpTranscript {
         lock(&self.inner).current_model.clone()
     }
 
+    /// Atomically recovers the newest retained transcript event strictly newer
+    /// than `last_seen_seq` visible to the subscriber, calculates the exact
+    /// broadcast-only omission count (excluding private ACK / notice sequence
+    /// allocations), and installs a fresh `broadcast::Receiver` at the exact
+    /// tail under ONE `TranscriptInner` lock (`DIR-264` Gate-2 P1/P2).
+    pub(crate) fn recover_from_lag_and_resubscribe(
+        &self,
+        last_seen_seq: u64,
+        last_broadcast_ordinal: u64,
+        visible: impl Fn(&AcpAttachEvent) -> bool,
+    ) -> (
+        Option<AcpAttachEvent>,
+        u64,
+        u64,
+        u64,
+        broadcast::Receiver<AcpAttachEvent>,
+    ) {
+        let inner = lock(&self.inner);
+        let tail_seq = inner.next_seq;
+        let tail_ordinal = inner.broadcast_ordinal;
+        let retained = inner
+            .events
+            .iter()
+            .rev()
+            .find(|(ev, _)| ev.seq() > last_seen_seq && visible(ev))
+            .map(|(ev, _)| ev.clone());
+        let gap = tail_ordinal.saturating_sub(last_broadcast_ordinal);
+        let omitted = gap.saturating_sub(u64::from(retained.is_some()));
+        let fresh_rx = self.tx.subscribe();
+        (retained, tail_seq, tail_ordinal, omitted, fresh_rx)
+    }
+
     /// Atomically snapshots retained history, capability/metering state, and
     /// subscribes to live updates strictly after `last_seq` under ONE lock.
     pub(crate) fn snapshot_and_subscribe_with_caps(
@@ -346,6 +389,7 @@ impl AcpTranscript {
             available_models: inner.available_models.clone(),
             last_turn_usage: inner.last_turn_usage.clone(),
             session_usage: inner.session_usage.clone(),
+            broadcast_ordinal: inner.broadcast_ordinal,
         };
         let last_seq = inner.next_seq;
         let rx = self.tx.subscribe();
@@ -731,6 +775,75 @@ impl AcpTranscript {
         );
     }
 
+    /// Publishes an optional paired `Status` + monotonically versioned
+    /// `QueueSnapshot` atomically under ONE transcript lock, dropping BOTH if
+    /// `version <= last_queue_snapshot_version` so a delayed Busy `Status`
+    /// captured before a newer Idle settlement can NEVER supersede it (`DIR-264` Gate-2 P2).
+    pub(crate) fn push_versioned_status_and_queue_snapshot(
+        &self,
+        status: Option<(WireInputState, usize, &str, &str)>,
+        version: u64,
+        total_queued: usize,
+        items: Vec<QueuedPromptPreview>,
+        promotable_human_id: String,
+        promotable_human_rev: u64,
+    ) {
+        let mut inner = lock(&self.inner);
+        if version <= inner.last_queue_snapshot_version {
+            return;
+        }
+        inner.last_queue_snapshot_version = version;
+        if let Some((input_state, queued, acp_session_id, detail)) = status {
+            let model =
+                truncate_utf8_bytes(&inner.current_model, MAX_ACP_MODEL_ID_BYTES).to_owned();
+            Self::push_locked(
+                &mut inner,
+                &self.tx,
+                AcpAttachEvent::Status {
+                    seq: 0,
+                    input_state,
+                    queued,
+                    acp_session_id: truncate_utf8_bytes(acp_session_id, 256).to_owned(),
+                    detail: truncate_utf8_bytes(detail, 512).to_owned(),
+                    model,
+                },
+            );
+        }
+        Self::push_locked(
+            &mut inner,
+            &self.tx,
+            AcpAttachEvent::QueueSnapshot {
+                seq: 0,
+                version,
+                total_queued,
+                items,
+                promotable_human_id,
+                promotable_human_rev,
+            },
+        );
+    }
+
+    /// Publishes a monotonically versioned `QueueSnapshot` under ONE transcript
+    /// lock, silently dropping any out-of-order stale snapshot whose `version`
+    /// is not strictly greater than `last_queue_snapshot_version` (`DIR-264`).
+    pub(crate) fn push_queue_snapshot(
+        &self,
+        version: u64,
+        total_queued: usize,
+        items: Vec<QueuedPromptPreview>,
+        promotable_human_id: String,
+        promotable_human_rev: u64,
+    ) {
+        self.push_versioned_status_and_queue_snapshot(
+            None,
+            version,
+            total_queued,
+            items,
+            promotable_human_id,
+            promotable_human_rev,
+        );
+    }
+
     /// Consumes normalized [`StructuredEvent`]s from ANY [`StructuredBackend`]
     /// driver (`acp`, `mock`, future `stream_json` / `codex_app_server`).
     pub(crate) fn ingest_structured_event(&self, event: StructuredEvent) {
@@ -937,7 +1050,10 @@ impl AcpTranscript {
                 | AcpAttachEvent::AvailableCommands { .. }
                 | AcpAttachEvent::ModelInfo { .. }
                 | AcpAttachEvent::UsageUpdate { .. }
-                | AcpAttachEvent::SetModelAck { .. } => {}
+                | AcpAttachEvent::SetModelAck { .. }
+                | AcpAttachEvent::Capabilities { .. }
+                | AcpAttachEvent::QueueSnapshot { .. }
+                | AcpAttachEvent::PromoteAck { .. } => {}
             }
         }
         if let Some(tid) = active_turn_start_line.as_deref()
@@ -1139,8 +1255,104 @@ pub(crate) struct StagedCandidateSink {
     state: Mutex<CandidateSinkState>,
 }
 
+struct StagedBuffer {
+    events: Vec<(Option<String>, StructuredEvent)>,
+    /// Authoritative latest model state stored independently of the 128-event
+    /// generic staging cap so handshake `ModelInvalidated` / `ModelChanged`
+    /// Bounded per-session authoritative model slots (`<= 16` distinct sessions)
+    /// reserved independently of `ACP_MAX_STAGED_EVENTS` so neither capability
+    /// floods nor late cross-session notifications can discard a fresh session's
+    /// model metadata or invalidation (`DIR-264` Gate-2 P1).
+    latest_models: Vec<(Option<String>, StructuredEvent)>,
+    /// Tracks whether bounded per-session staging overflowed so `retain_session_staged`
+    /// can emit a deterministic fail-closed `ModelInvalidated` if the selected
+    /// session's staged model was evicted (`DIR-264` Gate-2 P2).
+    evicted_model_sessions: bool,
+}
+
+const ACP_MAX_STAGED_MODEL_SESSIONS: usize = 16;
+
+fn merge_staged_model_event(prev_ev: StructuredEvent, next_ev: StructuredEvent) -> StructuredEvent {
+    match next_ev {
+        StructuredEvent::ModelInvalidated {
+            mut available_models,
+        } => {
+            if available_models.is_empty() {
+                available_models = match prev_ev {
+                    StructuredEvent::ModelChanged {
+                        available_models, ..
+                    }
+                    | StructuredEvent::ModelInvalidated { available_models } => available_models,
+                    _ => Vec::new(),
+                };
+            }
+            StructuredEvent::ModelInvalidated { available_models }
+        }
+        StructuredEvent::ModelChanged {
+            mut current_model,
+            mut available_models,
+        } => {
+            let prev_invalidated = matches!(prev_ev, StructuredEvent::ModelInvalidated { .. });
+            let (prev_cur, prev_avail) = match prev_ev {
+                StructuredEvent::ModelChanged {
+                    current_model,
+                    available_models,
+                } => (current_model, available_models),
+                StructuredEvent::ModelInvalidated { available_models } => {
+                    (String::new(), available_models)
+                }
+                _ => (String::new(), Vec::new()),
+            };
+            if available_models.is_empty() {
+                available_models = prev_avail;
+            }
+            if current_model.is_empty() {
+                if prev_invalidated {
+                    StructuredEvent::ModelInvalidated { available_models }
+                } else {
+                    current_model = prev_cur;
+                    StructuredEvent::ModelChanged {
+                        current_model,
+                        available_models,
+                    }
+                }
+            } else {
+                StructuredEvent::ModelChanged {
+                    current_model,
+                    available_models,
+                }
+            }
+        }
+        other => other,
+    }
+}
+
+impl StagedBuffer {
+    fn new() -> Self {
+        Self {
+            events: Vec::new(),
+            latest_models: Vec::new(),
+            evicted_model_sessions: false,
+        }
+    }
+
+    fn record_model(&mut self, sid: Option<String>, ev: StructuredEvent) {
+        if let Some(pos) = self.latest_models.iter().position(|(s, _)| *s == sid) {
+            let (_, prev_ev) = self.latest_models.remove(pos);
+            let merged = merge_staged_model_event(prev_ev, ev);
+            self.latest_models.push((sid, merged));
+        } else {
+            if self.latest_models.len() >= ACP_MAX_STAGED_MODEL_SESSIONS {
+                self.latest_models.remove(0);
+                self.evicted_model_sessions = true;
+            }
+            self.latest_models.push((sid, ev));
+        }
+    }
+}
+
 enum CandidateSinkState {
-    Staging(Vec<(Option<String>, StructuredEvent)>),
+    Staging(StagedBuffer),
     Published {
         transcript: Arc<AcpTranscript>,
         generation: u64,
@@ -1150,7 +1362,7 @@ enum CandidateSinkState {
 impl StagedCandidateSink {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
-            state: Mutex::new(CandidateSinkState::Staging(Vec::new())),
+            state: Mutex::new(CandidateSinkState::Staging(StagedBuffer::new())),
         })
     }
 
@@ -1167,8 +1379,11 @@ impl StagedCandidateSink {
             },
         ) {
             transcript.reset_capabilities_for_promoted_generation(generation);
-            for (_, ev) in staged {
+            for (_, ev) in staged.events {
                 transcript.ingest_structured_event_for_gen(Some(generation), ev);
+            }
+            for (_, model_ev) in staged.latest_models {
+                transcript.ingest_structured_event_for_gen(Some(generation), model_ev);
             }
         }
     }
@@ -1187,8 +1402,14 @@ impl StructuredEventSink for StagedCandidateSink {
         let mut guard = lock(&self.state);
         match &mut *guard {
             CandidateSinkState::Staging(buf) => {
-                if buf.len() < ACP_MAX_STAGED_EVENTS {
-                    buf.push((session_id.map(str::to_owned), event));
+                if matches!(
+                    event,
+                    StructuredEvent::ModelChanged { .. }
+                        | StructuredEvent::ModelInvalidated { .. }
+                ) {
+                    buf.record_model(session_id.map(str::to_owned), event);
+                } else if buf.events.len() < ACP_MAX_STAGED_EVENTS {
+                    buf.events.push((session_id.map(str::to_owned), event));
                 }
             }
             CandidateSinkState::Published {
@@ -1204,20 +1425,34 @@ impl StructuredEventSink for StagedCandidateSink {
             // Session-scoped capability/model/turn updates MUST carry an explicit
             // matching `session_id`; only genuinely session-independent notices
             // (`SystemNotice` / `PermissionDeclined`) may be untagged (`DIR-259`).
-            buf.retain(|(sid, ev)| match sid.as_deref() {
+            buf.events.retain(|(sid, ev)| match sid.as_deref() {
                 Some(s) => s == session_id,
                 None => matches!(
                     ev,
                     StructuredEvent::SystemNotice { .. } | StructuredEvent::PermissionDeclined { .. }
                 ),
             });
+            buf.latest_models
+                .retain(|(sid, _)| sid.as_deref() == Some(session_id));
+            if buf.evicted_model_sessions && buf.latest_models.is_empty() {
+                // Deterministic fail-closed recovery on foreign-session overflow:
+                // invalidate staged model until authoritative handshake result supplies one.
+                buf.latest_models.push((
+                    Some(session_id.to_owned()),
+                    StructuredEvent::ModelInvalidated {
+                        available_models: Vec::new(),
+                    },
+                ));
+            }
         }
     }
 
     fn clear_staged(&self) {
         let mut guard = lock(&self.state);
         if let CandidateSinkState::Staging(buf) = &mut *guard {
-            buf.clear();
+            buf.events.clear();
+            buf.latest_models.clear();
+            buf.evicted_model_sessions = false;
         }
     }
 }
@@ -2203,17 +2438,15 @@ impl AcpSession {
                         .rev()
                         .find(|(s, _)| s == loaded)
                         .map(|(_, cid)| cid.clone());
-                    if let Some((cur, avail, cfg_id)) = extract_session_model_metadata(&res, None) {
+                    if let Some((cur_field, avail, cfg_id)) =
+                        extract_session_model_metadata(&res, model_config_id.as_deref())
+                    {
                         if let Some(cid) = cfg_id {
                             model_config_id = Some(cid);
                         }
-                        spec.sink.emit_for_session(
-                            Some(loaded),
-                            StructuredEvent::ModelChanged {
-                                current_model: cur,
-                                available_models: avail,
-                            },
-                        );
+                        if let Some(ev) = model_event_from_field(cur_field, avail) {
+                            spec.sink.emit_for_session(Some(loaded), ev);
+                        }
                     }
                     return Ok((loaded.to_owned(), rpc_id + 1, model_config_id));
                 }
@@ -2296,17 +2529,15 @@ impl AcpSession {
             .rev()
             .find(|(s, _)| s == sid)
             .map(|(_, cid)| cid.clone());
-        if let Some((cur, avail, cfg_id)) = extract_session_model_metadata(&new_result, None) {
+        if let Some((cur_field, avail, cfg_id)) =
+            extract_session_model_metadata(&new_result, model_config_id.as_deref())
+        {
             if let Some(cid) = cfg_id {
                 model_config_id = Some(cid);
             }
-            spec.sink.emit_for_session(
-                Some(sid),
-                StructuredEvent::ModelChanged {
-                    current_model: cur,
-                    available_models: avail,
-                },
-            );
+            if let Some(ev) = model_event_from_field(cur_field, avail) {
+                spec.sink.emit_for_session(Some(sid), ev);
+            }
         }
         Ok((sid.to_owned(), rpc_id + 1, model_config_id))
     }
@@ -3035,87 +3266,92 @@ async fn run_acp_io_actor(
                                 {
                                     match reply {
                                         RpcReply::Result(res) => {
-                                            let target_cfg_id =
-                                                pending.fallback_config_id.as_deref();
+                                            let target_cfg_id = pending
+                                                .fallback_config_id
+                                                .as_deref()
+                                                .or(model_config_id.as_deref());
                                             let meta =
                                                 extract_raw_models_metadata(&res, target_cfg_id);
                                             if let Some(cid) = meta.config_id {
                                                 model_config_id = Some(cid);
                                             }
-                                            let top_model = res
-                                                .get("modelId")
-                                                .or_else(|| res.get("currentModelId"))
-                                                .and_then(Value::as_str)
-                                                .map(str::to_owned);
-                                            let top_cfg_val = (pending.phase
-                                                == SetModelPhase::FallbackConfigOption)
-                                                .then(|| {
-                                                    res.get("currentValue")
-                                                        .or_else(|| res.get("current_value"))
-                                                        .and_then(Value::as_str)
-                                                        .map(str::to_owned)
-                                                })
-                                                .flatten();
-                                            let candidates: Vec<String> = [
+                                            let mut fields = vec![
                                                 meta.models_current,
                                                 meta.config_current,
-                                                top_model,
-                                                top_cfg_val,
-                                            ]
-                                            .into_iter()
-                                            .flatten()
-                                            .collect();
-                                            let all_valid = candidates
-                                                .iter()
-                                                .all(|c| validate_raw_model_id(c).is_some());
-                                            let first_cand = candidates.first().map(String::as_str);
-                                            let all_agree = first_cand.is_none_or(|first| {
-                                                candidates.iter().all(|c| c == first)
-                                            });
-                                            if candidates.is_empty()
-                                                || (all_valid
-                                                    && all_agree
-                                                    && first_cand
-                                                        == Some(pending.model_id.as_str()))
-                                            {
-                                                sink.emit(StructuredEvent::ModelChanged {
-                                                    current_model: pending.model_id.clone(),
-                                                    available_models: meta.available_models,
-                                                });
-                                                let _ = pending.reply_tx.send(Ok(pending.model_id));
-                                            } else if all_valid
-                                                && all_agree
-                                                && let Some(actual) = first_cand
-                                            {
-                                                sink.emit(StructuredEvent::ModelChanged {
-                                                    current_model: actual.to_owned(),
-                                                    available_models: meta.available_models,
-                                                });
-                                                let _ = pending.reply_tx.send(Err(
-                                                    TransportError::coded(
-                                                        "acp_rpc_error",
-                                                        format!(
-                                                            "backend kept model {actual:?} instead of requested {:?}",
-                                                            pending.model_id
-                                                        ),
-                                                    ),
+                                            ];
+                                            if let Some(obj) = res.as_object() {
+                                                // Inspect every top-level alias independently so
+                                                // contradictory or non-string fields never hide behind
+                                                // a first-match `.or_else()` (`DIR-264`).
+                                                fields.push(extract_raw_model_field(obj, "modelId"));
+                                                fields.push(extract_raw_model_field(
+                                                    obj,
+                                                    "currentModelId",
                                                 ));
-                                            } else {
-                                                // Invalid raw identifier (e.g. whitespace-padded /
-                                                // overlong) or contradictory authoritative values
-                                                // leave the active model unresolved (`DIR-259`).
-                                                sink.emit(StructuredEvent::ModelInvalidated {
-                                                    available_models: meta.available_models,
-                                                });
-                                                let _ = pending.reply_tx.send(Err(
-                                                    TransportError::coded(
-                                                        "acp_rpc_error",
-                                                        format!(
-                                                            "unresolved model switch result for {:?}: {candidates:?}",
-                                                            pending.model_id
+                                                if pending.phase
+                                                    == SetModelPhase::FallbackConfigOption
+                                                {
+                                                    fields.push(extract_raw_model_field(
+                                                        obj,
+                                                        "currentValue",
+                                                    ));
+                                                    fields.push(extract_raw_model_field(
+                                                        obj,
+                                                        "current_value",
+                                                    ));
+                                                }
+                                            }
+                                            match resolve_raw_model_fields(&fields) {
+                                                RawModelField::Absent => {
+                                                    sink.emit(StructuredEvent::ModelChanged {
+                                                        current_model: pending.model_id.clone(),
+                                                        available_models: meta.available_models,
+                                                    });
+                                                    let _ =
+                                                        pending.reply_tx.send(Ok(pending.model_id));
+                                                }
+                                                RawModelField::Valid(actual)
+                                                    if actual == pending.model_id =>
+                                                {
+                                                    sink.emit(StructuredEvent::ModelChanged {
+                                                        current_model: actual,
+                                                        available_models: meta.available_models,
+                                                    });
+                                                    let _ =
+                                                        pending.reply_tx.send(Ok(pending.model_id));
+                                                }
+                                                RawModelField::Valid(actual) => {
+                                                    sink.emit(StructuredEvent::ModelChanged {
+                                                        current_model: actual.clone(),
+                                                        available_models: meta.available_models,
+                                                    });
+                                                    let _ = pending.reply_tx.send(Err(
+                                                        TransportError::coded(
+                                                            "acp_rpc_error",
+                                                            format!(
+                                                                "backend kept model {actual:?} instead of requested {:?}",
+                                                                pending.model_id
+                                                            ),
                                                         ),
-                                                    ),
-                                                ));
+                                                    ));
+                                                }
+                                                RawModelField::Invalid => {
+                                                    // Non-string, invalid raw identifier, or
+                                                    // contradictory authoritative values leave the
+                                                    // active model unresolved (`DIR-259`, `DIR-264`).
+                                                    sink.emit(StructuredEvent::ModelInvalidated {
+                                                        available_models: meta.available_models,
+                                                    });
+                                                    let _ = pending.reply_tx.send(Err(
+                                                        TransportError::coded(
+                                                            "acp_rpc_error",
+                                                            format!(
+                                                                "unresolved model switch result for {:?}: {fields:?}",
+                                                                pending.model_id
+                                                            ),
+                                                        ),
+                                                    ));
+                                                }
                                             }
                                         }
                                         RpcReply::Error { code: -32601, .. }
@@ -3264,101 +3500,116 @@ fn parse_acp_usage_value(val: &Value) -> Option<TurnUsagePatch> {
     })
 }
 
-fn extract_config_option_models(
-    options: &[Value],
-    target_cfg_id: Option<&str>,
-) -> Option<(Option<String>, Vec<ModelOption>, String)> {
-    // Prefer an exact `target_cfg_id` match first (so a fallback `set_config_option`
-    // response that omits `category: "model"` still resolves cleanly, `DIR-259`).
-    let picked = target_cfg_id
-        .and_then(|target| {
-            options
-                .iter()
-                .find(|opt| opt.get("id").and_then(Value::as_str) == Some(target))
-        })
-        .or_else(|| {
-            options.iter().find(|opt| {
-                let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
-                let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
-                cat == "model" || id == "model"
-            })
-        })?;
-    let id = picked.get("id").and_then(Value::as_str).unwrap_or("");
-    // Preserve raw identifier bytes without trimming so whitespace-padded or
-    // overlong identifiers are rejected cleanly by `validate_raw_model_id` (`DIR-259`).
-    let current = picked
-        .get("currentValue")
-        .or_else(|| picked.get("current_value"))
-        .and_then(Value::as_str)
-        .map(str::to_owned);
-    let mut models = Vec::new();
-    if let Some(arr) = picked.get("options").and_then(Value::as_array) {
-        for item in arr.iter().take(ACP_MAX_AVAILABLE_MODELS) {
-            if let Some(mid) = item
-                .get("value")
-                .or_else(|| item.get("id"))
-                .and_then(Value::as_str)
-                .and_then(validate_raw_model_id)
-            {
-                models.push(ModelOption {
-                    id: mid,
-                    name: item
-                        .get("name")
-                        .and_then(Value::as_str)
-                        .map(|s| truncate_utf8_bytes(s, 128).to_owned())
-                        .unwrap_or_default(),
-                    description: item
-                        .get("description")
-                        .and_then(Value::as_str)
-                        .map(|s| truncate_utf8_bytes(s, 256).to_owned())
-                        .unwrap_or_default(),
-                });
-            }
+/// Tri-state authoritative model identifier extracted without trimming,
+/// distinguishing absent/null from valid raw IDs and invalid or non-string values (`DIR-264`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum RawModelField {
+    Absent,
+    Valid(String),
+    Invalid,
+}
+
+fn extract_raw_model_field(obj: &Map<String, Value>, key: &str) -> RawModelField {
+    match obj.get(key) {
+        None | Some(Value::Null) => RawModelField::Absent,
+        Some(Value::String(s)) => match validate_raw_model_id(s) {
+            Some(valid) => RawModelField::Valid(valid),
+            None => RawModelField::Invalid,
+        },
+        Some(_) => RawModelField::Invalid,
+    }
+}
+
+fn resolve_raw_model_fields(fields: &[RawModelField]) -> RawModelField {
+    let mut agreed: Option<&str> = None;
+    for field in fields {
+        match field {
+            RawModelField::Absent => {}
+            RawModelField::Invalid => return RawModelField::Invalid,
+            RawModelField::Valid(id) => match agreed {
+                None => agreed = Some(id.as_str()),
+                Some(prev) if prev == id => {}
+                Some(_) => return RawModelField::Invalid,
+            },
         }
     }
-    let cfg_id = if id.is_empty() {
-        target_cfg_id.unwrap_or("model").to_owned()
-    } else {
-        id.to_owned()
-    };
-    Some((current, models, cfg_id))
+    match agreed {
+        Some(id) => RawModelField::Valid(id.to_owned()),
+        None => RawModelField::Absent,
+    }
 }
 
-struct ExtractedModelMetadata {
-    models_current: Option<String>,
-    config_current: Option<String>,
+fn model_event_from_field(
+    field: RawModelField,
     available_models: Vec<ModelOption>,
-    config_id: Option<String>,
+) -> Option<StructuredEvent> {
+    match field {
+        RawModelField::Invalid => Some(StructuredEvent::ModelInvalidated { available_models }),
+        RawModelField::Valid(valid) => Some(StructuredEvent::ModelChanged {
+            current_model: valid,
+            available_models,
+        }),
+        RawModelField::Absent => (!available_models.is_empty()).then_some(
+            StructuredEvent::ModelChanged {
+                current_model: String::new(),
+                available_models,
+            },
+        ),
+    }
 }
 
-/// Extracts `models` and `configOptions` metadata independently without trimming
-/// raw model identifiers so mixed payloads never discard a fallback config's
-/// authoritative `currentValue` (`DIR-259`).
-fn extract_raw_models_metadata(
-    result: &Value,
+fn extract_config_option_models(
+    options: &[Value],
+    known_ids: &[String],
     target_cfg_id: Option<&str>,
-) -> ExtractedModelMetadata {
-    let mut models_current = None;
-    let mut models_avail = Vec::new();
-    if let Some(models_obj) = result.get("models").and_then(Value::as_object) {
-        models_current = models_obj
-            .get("currentModelId")
-            .or_else(|| models_obj.get("current_model_id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned);
-        if let Some(arr) = models_obj
-            .get("availableModels")
-            .or_else(|| models_obj.get("available_models"))
-            .and_then(Value::as_array)
+) -> Option<(RawModelField, Vec<ModelOption>, String)> {
+    // Fold EVERY matching model config option (any cross-array discovered model
+    // config ID, `target_cfg_id`, `category == "model"`, `id == "model"`, and
+    // `id == "current_model"`) through `resolve_raw_model_fields` so a second
+    // contradictory or invalid entry across or within `configOptions` /
+    // `config_options` is NEVER silently ignored (`DIR-264` Gate-2 P1).
+    let matching: Vec<&Value> = options
+        .iter()
+        .filter(|opt| {
+            let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+            let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
+            target_cfg_id.is_some_and(|t| id == t)
+                || known_ids.iter().any(|k| k == id)
+                || cat == "model"
+                || id == "model"
+                || id == "current_model"
+        })
+        .collect();
+    if matching.is_empty() {
+        return None;
+    }
+    let mut fields = Vec::with_capacity(matching.len());
+    let mut models = Vec::new();
+    let mut picked_id: Option<String> = None;
+    for opt in matching {
+        let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+        if target_cfg_id.is_some_and(|t| id == t) || (picked_id.is_none() && !id.is_empty()) {
+            picked_id = Some(id.to_owned());
+        }
+        let cur = match opt.as_object() {
+            Some(obj) => resolve_raw_model_fields(&[
+                extract_raw_model_field(obj, "currentValue"),
+                extract_raw_model_field(obj, "current_value"),
+            ]),
+            None => RawModelField::Invalid,
+        };
+        fields.push(cur);
+        if models.is_empty()
+            && let Some(arr) = opt.get("options").and_then(Value::as_array)
         {
             for item in arr.iter().take(ACP_MAX_AVAILABLE_MODELS) {
                 if let Some(mid) = item
-                    .get("modelId")
+                    .get("value")
                     .or_else(|| item.get("id"))
                     .and_then(Value::as_str)
                     .and_then(validate_raw_model_id)
                 {
-                    models_avail.push(ModelOption {
+                    models.push(ModelOption {
                         id: mid,
                         name: item
                             .get("name")
@@ -3375,14 +3626,130 @@ fn extract_raw_models_metadata(
             }
         }
     }
-    let (config_current, cfg_avail, config_id) = result
-        .get("configOptions")
-        .or_else(|| result.get("config_options"))
-        .and_then(Value::as_array)
-        .and_then(|arr| extract_config_option_models(arr, target_cfg_id))
-        .map_or((None, Vec::new(), None), |(cur, avail, cid)| {
-            (cur, avail, Some(cid))
-        });
+    let current = resolve_raw_model_fields(&fields);
+    let cfg_id = picked_id.unwrap_or_else(|| target_cfg_id.unwrap_or("model").to_owned());
+    Some((current, models, cfg_id))
+}
+
+/// Inspects BOTH `configOptions` and `config_options` in two passes:
+/// Pass 1 discovers ALL model config IDs across both arrays, and Pass 2 folds
+/// all matching values across both arrays so custom-ID conflicts spanning
+/// `configOptions` and `config_options` are caught fail-closed (`DIR-264` Gate-2 P1).
+fn extract_config_options_merged(
+    obj: &Map<String, Value>,
+    target_cfg_id: Option<&str>,
+) -> (RawModelField, Vec<ModelOption>, Option<String>) {
+    let mut discovered_ids: Vec<String> = Vec::new();
+    if let Some(t) = target_cfg_id
+        && !t.is_empty()
+    {
+        discovered_ids.push(t.to_owned());
+    }
+    for key in ["configOptions", "config_options"] {
+        if let Some(Value::Array(arr)) = obj.get(key) {
+            for opt in arr {
+                let id = opt.get("id").and_then(Value::as_str).unwrap_or("");
+                let cat = opt.get("category").and_then(Value::as_str).unwrap_or("");
+                if !id.is_empty()
+                    && (cat == "model" || id == "model" || id == "current_model")
+                    && !discovered_ids.iter().any(|k| k == id)
+                {
+                    discovered_ids.push(id.to_owned());
+                }
+            }
+        }
+    }
+    let mut fields = Vec::new();
+    let mut avail = Vec::new();
+    let mut cfg_id: Option<String> = None;
+    for key in ["configOptions", "config_options"] {
+        match obj.get(key) {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(arr)) => {
+                if let Some((cur, models, cid)) =
+                    extract_config_option_models(arr, &discovered_ids, target_cfg_id)
+                {
+                    fields.push(cur);
+                    if avail.is_empty() && !models.is_empty() {
+                        avail = models;
+                    }
+                    if target_cfg_id.is_some_and(|t| cid == t) || cfg_id.is_none() {
+                        cfg_id = Some(cid);
+                    }
+                }
+            }
+            Some(_) => fields.push(RawModelField::Invalid),
+        }
+    }
+    (resolve_raw_model_fields(&fields), avail, cfg_id)
+}
+
+struct ExtractedModelMetadata {
+    models_current: RawModelField,
+    config_current: RawModelField,
+    available_models: Vec<ModelOption>,
+    config_id: Option<String>,
+}
+
+/// Extracts `models` and `configOptions`/`config_options` metadata independently
+/// without trimming raw model identifiers so mixed or conflicting payloads never
+/// discard a fallback config's authoritative `currentValue` (`DIR-259`, `DIR-264`).
+fn extract_raw_models_metadata(
+    result: &Value,
+    target_cfg_id: Option<&str>,
+) -> ExtractedModelMetadata {
+    let Some(res_obj) = result.as_object() else {
+        return ExtractedModelMetadata {
+            models_current: RawModelField::Absent,
+            config_current: RawModelField::Absent,
+            available_models: Vec::new(),
+            config_id: None,
+        };
+    };
+    let mut models_current = RawModelField::Absent;
+    let mut models_avail = Vec::new();
+    match res_obj.get("models") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(models_obj)) => {
+            models_current = resolve_raw_model_fields(&[
+                extract_raw_model_field(models_obj, "currentModelId"),
+                extract_raw_model_field(models_obj, "current_model_id"),
+            ]);
+            if let Some(arr) = models_obj
+                .get("availableModels")
+                .or_else(|| models_obj.get("available_models"))
+                .and_then(Value::as_array)
+            {
+                for item in arr.iter().take(ACP_MAX_AVAILABLE_MODELS) {
+                    if let Some(mid) = item
+                        .get("modelId")
+                        .or_else(|| item.get("id"))
+                        .and_then(Value::as_str)
+                        .and_then(validate_raw_model_id)
+                    {
+                        models_avail.push(ModelOption {
+                            id: mid,
+                            name: item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .map(|s| truncate_utf8_bytes(s, 128).to_owned())
+                                .unwrap_or_default(),
+                            description: item
+                                .get("description")
+                                .and_then(Value::as_str)
+                                .map(|s| truncate_utf8_bytes(s, 256).to_owned())
+                                .unwrap_or_default(),
+                        });
+                    }
+                }
+            }
+        }
+        Some(_) => {
+            models_current = RawModelField::Invalid;
+        }
+    }
+    let (config_current, cfg_avail, config_id) =
+        extract_config_options_merged(res_obj, target_cfg_id);
     let available_models = if !models_avail.is_empty() {
         models_avail
     } else {
@@ -3399,15 +3766,13 @@ fn extract_raw_models_metadata(
 fn extract_session_model_metadata(
     result: &Value,
     target_cfg_id: Option<&str>,
-) -> Option<(String, Vec<ModelOption>, Option<String>)> {
+) -> Option<(RawModelField, Vec<ModelOption>, Option<String>)> {
     let meta = extract_raw_models_metadata(result, target_cfg_id);
-    let current = match (meta.models_current, meta.config_current) {
-        (Some(m), Some(c)) if m != c => String::new(),
-        (Some(m), _) => validate_raw_model_id(&m).unwrap_or_default(),
-        (None, Some(c)) => validate_raw_model_id(&c).unwrap_or_default(),
-        (None, None) => String::new(),
-    };
-    if current.is_empty() && meta.available_models.is_empty() && meta.config_id.is_none() {
+    let current = resolve_raw_model_fields(&[meta.models_current, meta.config_current]);
+    if current == RawModelField::Absent
+        && meta.available_models.is_empty()
+        && meta.config_id.is_none()
+    {
         return None;
     }
     Some((current, meta.available_models, meta.config_id))
@@ -3514,47 +3879,36 @@ fn ingest_handshake_capability_update(
             );
         }
         "config_option_update" => {
-            if let Some(arr) = update
-                .get("configOptions")
-                .or_else(|| update.get("config_options"))
-                .and_then(Value::as_array)
-                && let Some((cur_opt, avail, cid)) = extract_config_option_models(arr, None)
-            {
-                if staged_config_ids.len() < ACP_MAX_STAGED_EVENTS {
-                    staged_config_ids.push((notif_sid.to_owned(), cid));
+            if let Some(obj) = update.as_object() {
+                let prev_cfg_id = staged_config_ids
+                    .iter()
+                    .rev()
+                    .find(|(s, _)| s == notif_sid)
+                    .map(|(_, cid)| cid.as_str());
+                let (cur_field, avail, cid) = extract_config_options_merged(obj, prev_cfg_id);
+                if let Some(cid) = cid {
+                    if let Some(existing) =
+                        staged_config_ids.iter_mut().find(|(s, _)| s == notif_sid)
+                    {
+                        existing.1 = cid;
+                    } else if staged_config_ids.len() < ACP_MAX_STAGED_EVENTS {
+                        staged_config_ids.push((notif_sid.to_owned(), cid));
+                    }
                 }
-                let ev = match cur_opt {
-                    None => StructuredEvent::ModelChanged {
-                        current_model: String::new(),
-                        available_models: avail,
-                    },
-                    Some(raw) => match validate_raw_model_id(&raw) {
-                        Some(valid) => StructuredEvent::ModelChanged {
-                            current_model: valid,
-                            available_models: avail,
-                        },
-                        None => StructuredEvent::ModelInvalidated {
-                            available_models: avail,
-                        },
-                    },
-                };
-                sink.emit_for_session(Some(notif_sid), ev);
+                if let Some(ev) = model_event_from_field(cur_field, avail) {
+                    sink.emit_for_session(Some(notif_sid), ev);
+                }
             }
         }
         "current_model_update" => {
-            if let Some(mid) = update
-                .get("modelId")
-                .or_else(|| update.get("currentModelId"))
-                .and_then(Value::as_str)
-                .and_then(validate_raw_model_id)
-            {
-                sink.emit_for_session(
-                    Some(notif_sid),
-                    StructuredEvent::ModelChanged {
-                        current_model: mid,
-                        available_models: Vec::new(),
-                    },
-                );
+            if let Some(obj) = update.as_object() {
+                let cur_field = resolve_raw_model_fields(&[
+                    extract_raw_model_field(obj, "modelId"),
+                    extract_raw_model_field(obj, "currentModelId"),
+                ]);
+                if let Some(ev) = model_event_from_field(cur_field, Vec::new()) {
+                    sink.emit_for_session(Some(notif_sid), ev);
+                }
             }
         }
         _ => {}
@@ -3644,43 +3998,26 @@ fn ingest_session_update(
             });
         }
         "config_option_update" => {
-            if let Some(arr) = update
-                .get("configOptions")
-                .or_else(|| update.get("config_options"))
-                .and_then(Value::as_array)
-                && let Some((cur_opt, avail, cid)) =
-                    extract_config_option_models(arr, model_config_id.as_deref())
-            {
-                *model_config_id = Some(cid);
-                let ev = match cur_opt {
-                    None => StructuredEvent::ModelChanged {
-                        current_model: String::new(),
-                        available_models: avail,
-                    },
-                    Some(raw) => match validate_raw_model_id(&raw) {
-                        Some(valid) => StructuredEvent::ModelChanged {
-                            current_model: valid,
-                            available_models: avail,
-                        },
-                        None => StructuredEvent::ModelInvalidated {
-                            available_models: avail,
-                        },
-                    },
-                };
-                sink.emit(ev);
+            if let Some(obj) = update.as_object() {
+                let (cur_field, avail, cid) =
+                    extract_config_options_merged(obj, model_config_id.as_deref());
+                if let Some(cid) = cid {
+                    *model_config_id = Some(cid);
+                }
+                if let Some(ev) = model_event_from_field(cur_field, avail) {
+                    sink.emit(ev);
+                }
             }
         }
         "current_model_update" => {
-            if let Some(mid) = update
-                .get("modelId")
-                .or_else(|| update.get("currentModelId"))
-                .and_then(Value::as_str)
-                .and_then(validate_raw_model_id)
-            {
-                sink.emit(StructuredEvent::ModelChanged {
-                    current_model: mid,
-                    available_models: Vec::new(),
-                });
+            if let Some(obj) = update.as_object() {
+                let cur_field = resolve_raw_model_fields(&[
+                    extract_raw_model_field(obj, "modelId"),
+                    extract_raw_model_field(obj, "currentModelId"),
+                ]);
+                if let Some(ev) = model_event_from_field(cur_field, Vec::new()) {
+                    sink.emit(ev);
+                }
             }
         }
         "usage_update" => {
@@ -5087,6 +5424,307 @@ for raw in sys.stdin:
             "is_alive() must already be false before set_model timeout resolves"
         );
         assert_eq!(drv.stop_graceful(Duration::from_secs(2)).await, CleanupStatus::Confirmed);
+        Ok(())
+    }
+
+    #[test]
+    fn dir264_conflict_aware_model_extraction_and_monotonic_queue_snapshot()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // 1. Conflicting `modelId` vs `currentModelId` and present non-string fields -> Invalid!
+        let conflict_top: Value =
+            serde_json::from_str(r#"{"modelId":"m-a","currentModelId":"m-b"}"#)?;
+        let conflict_top_obj = conflict_top.as_object().ok_or("expected JSON object")?;
+        assert_eq!(
+            resolve_raw_model_fields(&[
+                extract_raw_model_field(conflict_top_obj, "modelId"),
+                extract_raw_model_field(conflict_top_obj, "currentModelId"),
+            ]),
+            RawModelField::Invalid
+        );
+        let non_string: Value = serde_json::from_str(r#"{"modelId":123}"#)?;
+        let non_string_obj = non_string.as_object().ok_or("expected JSON object")?;
+        assert_eq!(
+            extract_raw_model_field(non_string_obj, "modelId"),
+            RawModelField::Invalid
+        );
+
+        // 2. Conflicting `configOptions` vs `config_options` and `currentValue` vs `current_value` -> Invalid!
+        let conflict_cfg: Value = serde_json::from_str(
+            r#"{
+                "configOptions": [{"category":"model","currentValue":"m-1"}],
+                "config_options": [{"category":"model","current_value":"m-2"}]
+            }"#,
+        )?;
+        assert_eq!(
+            extract_session_model_metadata(&conflict_cfg, None).map(|(f, _, _)| f),
+            Some(RawModelField::Invalid)
+        );
+        let conflict_val: Value = serde_json::from_str(
+            r#"{
+                "configOptions": [{"category":"model","currentValue":"m-1","current_value":"m-2"}]
+            }"#,
+        )?;
+        assert_eq!(
+            extract_session_model_metadata(&conflict_val, None).map(|(f, _, _)| f),
+            Some(RawModelField::Invalid)
+        );
+        let non_str_val: Value = serde_json::from_str(
+            r#"{
+                "configOptions": [{"category":"model","currentValue":42}]
+            }"#,
+        )?;
+        assert_eq!(
+            extract_session_model_metadata(&non_str_val, None).map(|(f, _, _)| f),
+            Some(RawModelField::Invalid)
+        );
+        // Same value on both aliases -> Valid!
+        let agreed: Value = serde_json::from_str(
+            r#"{
+                "models": {"currentModelId":"m-ok","current_model_id":"m-ok"},
+                "configOptions": [{"category":"model","currentValue":"m-ok","current_value":"m-ok"}]
+            }"#,
+        )?;
+        assert_eq!(
+            extract_session_model_metadata(&agreed, None).map(|(f, _, _)| f),
+            Some(RawModelField::Valid("m-ok".to_owned()))
+        );
+
+        // 2b. TWO conflicting model entries inside ONE `configOptions` array -> Invalid (`DIR-264` Gate-2 P1)!
+        let dup_model_entries: Value = serde_json::from_str(
+            r#"{
+                "configOptions": [
+                    {"id":"model","category":"model","currentValue":"m-1"},
+                    {"id":"model_alt","category":"model","currentValue":"m-2"}
+                ]
+            }"#,
+        )?;
+        assert_eq!(
+            extract_session_model_metadata(&dup_model_entries, None).map(|(f, _, _)| f),
+            Some(RawModelField::Invalid)
+        );
+        // 2c. Uncategorized `id:"model"` vs `id:"current_model"` AND learned custom config ID -> Invalid!
+        let alias_conflict: Value = serde_json::from_str(
+            r#"{
+                "configOptions": [
+                    {"id":"model","currentValue":"A"},
+                    {"id":"current_model","currentValue":"B"}
+                ]
+            }"#,
+        )?;
+        assert_eq!(
+            extract_session_model_metadata(&alias_conflict, None).map(|(f, _, _)| f),
+            Some(RawModelField::Invalid)
+        );
+        let learned_conflict: Value = serde_json::from_str(
+            r#"{
+                "configOptions": [
+                    {"id":"llm_slot","currentValue":"A"},
+                    {"id":"model","currentValue":"B"}
+                ]
+            }"#,
+        )?;
+        assert_eq!(
+            extract_session_model_metadata(&learned_conflict, Some("llm_slot")).map(|(f, _, _)| f),
+            Some(RawModelField::Invalid)
+        );
+
+        // 2d. Cross-array custom-ID conflict (`configOptions` discovers `llm_slot` via
+        //     `category:"model"`, `config_options` carries contradictory `llm_slot` without category) -> Invalid!
+        let cross_array_conflict: Value = serde_json::from_str(
+            r#"{
+                "configOptions": [{"id":"llm_slot","category":"model","currentValue":"A"}],
+                "config_options": [{"id":"llm_slot","currentValue":"B"}]
+            }"#,
+        )?;
+        assert_eq!(
+            extract_session_model_metadata(&cross_array_conflict, None).map(|(f, _, _)| f),
+            Some(RawModelField::Invalid)
+        );
+
+        // 3. Staged handshake publication preserves explicit `ModelInvalidated` even
+        //    after saturating the 128-event generic staging buffer AND preserves
+        //    per-session staged models even when a late stale-session model arrives AFTER
+        //    the fresh session's model (`DIR-264` Gate-2 P1)!
+        let tr = Arc::new(AcpTranscript::new());
+        tr.push_model_info("m-prev".to_owned(), Vec::new(), true);
+        let staged = StagedCandidateSink::new();
+        staged.emit_for_session(
+            Some("sid-inv"),
+            StructuredEvent::ModelChanged {
+                current_model: "m-good".to_owned(),
+                available_models: Vec::new(),
+            },
+        );
+        for i in 0..(ACP_MAX_STAGED_EVENTS + 16) {
+            staged.emit_for_session(
+                Some("sid-inv"),
+                StructuredEvent::AvailableCommands {
+                    commands: vec![SlashCommand {
+                        name: format!("c{i}"),
+                        description: String::new(),
+                        input_hint: String::new(),
+                    }],
+                },
+            );
+        }
+        staged.emit_for_session(
+            Some("sid-inv"),
+            StructuredEvent::ModelInvalidated {
+                available_models: Vec::new(),
+            },
+        );
+        staged.publish(Arc::clone(&tr), 2);
+        assert_eq!(
+            tr.current_model(),
+            "",
+            "staged ModelInvalidated must survive 128-event staging saturation and clear current_model"
+        );
+        // Reversed cross-session notification order: fresh session arrives FIRST,
+        // late failed-load session arrives SECOND -> `retain_session_staged` MUST keep fresh!
+        let staged_x = StagedCandidateSink::new();
+        staged_x.emit_for_session(
+            Some("fresh-sid"),
+            StructuredEvent::ModelChanged {
+                current_model: "fresh-model-keep".to_owned(),
+                available_models: Vec::new(),
+            },
+        );
+        staged_x.emit_for_session(
+            Some("failed-load-sid"),
+            StructuredEvent::ModelChanged {
+                current_model: "stale-failed-model".to_owned(),
+                available_models: Vec::new(),
+            },
+        );
+        staged_x.retain_session_staged("fresh-sid");
+        staged_x.publish(Arc::clone(&tr), 3);
+        assert_eq!(
+            tr.current_model(),
+            "fresh-model-keep",
+            "late cross-session model must not clobber fresh session staged model"
+        );
+
+        // 3a. Foreign-session staging overflow (>16 distinct foreign sessions):
+        //     deterministic fail-closed invalidation instead of retaining stale prior-gen model!
+        let staged_ovf = StagedCandidateSink::new();
+        staged_ovf.emit_for_session(
+            Some("selected-sid"),
+            StructuredEvent::ModelChanged {
+                current_model: "evicted-model".to_owned(),
+                available_models: Vec::new(),
+            },
+        );
+        for idx in 0..ACP_MAX_STAGED_MODEL_SESSIONS {
+            staged_ovf.emit_for_session(
+                Some(&format!("foreign-sid-{idx}")),
+                StructuredEvent::ModelChanged {
+                    current_model: format!("foreign-m-{idx}"),
+                    available_models: Vec::new(),
+                },
+            );
+        }
+        staged_ovf.retain_session_staged("selected-sid");
+        staged_ovf.publish(Arc::clone(&tr), 4);
+        assert_eq!(
+            tr.current_model(),
+            "",
+            "staging overflow evicting selected session must fail closed (clear stale model)"
+        );
+
+        // 3b. `recover_from_lag_and_resubscribe` strictly honors `last_seen_seq` AND
+        //     broadcast-only ordinal (private ACK seq allocations MUST NOT inflate omitted count!):
+        let lag_tr = AcpTranscript::new();
+        lag_tr.push_assistant_chunk("t-1", "already-delivered");
+        let (_, cap_v1, v1_seq, _) = lag_tr.snapshot_and_subscribe_with_caps();
+        let _priv_ack_seq = lag_tr.next_private_seq();
+        for i in 0..513usize {
+            lag_tr.push_thought_chunk("t-1", &format!("v2-only-thought-{i}"));
+        }
+        let (rec_v1, wm_v1, ord_v1, omitted_v1, _rx_v1) = lag_tr.recover_from_lag_and_resubscribe(
+            v1_seq,
+            cap_v1.broadcast_ordinal,
+            |ev| !matches!(ev, AcpAttachEvent::ThoughtChunk { .. }),
+        );
+        assert!(
+            rec_v1.is_none(),
+            "must NOT re-deliver already-delivered v1 chunk at seq {v1_seq}"
+        );
+        assert_eq!(omitted_v1, 513, "private seq allocation must not inflate omitted count");
+        let _priv_ack_seq2 = lag_tr.next_private_seq();
+        for i in 0..513usize {
+            lag_tr.push_assistant_chunk("t-1", &format!("vis-{i}"));
+        }
+        let (rec_vis, wm_vis, _ord_vis, omitted_vis, _rx_vis) =
+            lag_tr.recover_from_lag_and_resubscribe(wm_v1, ord_v1, |_| true);
+        assert_eq!(
+            rec_vis.as_ref().map(AcpAttachEvent::seq),
+            Some(wm_vis),
+            "must recover strictly newer tail event"
+        );
+        assert_eq!(
+            omitted_vis, 512,
+            "513 visible chunks after private seq allocation with 1 recovered must account for exact 512 omitted"
+        );
+
+        // 3c. Paired versioned `Status` + `QueueSnapshot` freshness ordering (`DIR-264` Gate-2 P2):
+        //     delayed Busy status at stale version 5 arriving after Idle version 6 drops BOTH!
+        let ord_tr = AcpTranscript::new();
+        let (_, _, _, mut ord_rx) = ord_tr.snapshot_and_subscribe_with_caps();
+        ord_tr.push_versioned_status_and_queue_snapshot(
+            Some((WireInputState::Idle, 0, "sid-ord", "ready fence=open")),
+            6,
+            0,
+            Vec::new(),
+            String::new(),
+            0,
+        );
+        ord_tr.push_versioned_status_and_queue_snapshot(
+            Some((WireInputState::Busy, 1, "sid-ord", "busy fence=open")),
+            5,
+            1,
+            Vec::new(),
+            "h-stale".to_owned(),
+            1,
+        );
+        let mut ord_events = Vec::new();
+        while let Ok(ev) = ord_rx.try_recv() {
+            ord_events.push(ev);
+        }
+        assert_eq!(
+            ord_events.len(),
+            2,
+            "stale version 5 pair must drop BOTH Status and QueueSnapshot: {ord_events:?}"
+        );
+        assert!(matches!(
+            &ord_events[0],
+            AcpAttachEvent::Status {
+                input_state: WireInputState::Idle,
+                queued: 0,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &ord_events[1],
+            AcpAttachEvent::QueueSnapshot {
+                version: 6,
+                total_queued: 0,
+                ..
+            }
+        ));
+
+        // 4. `AcpTranscript::push_queue_snapshot` enforces monotonic versioning (drops stale snapshots!).
+        let (_, _, _, mut rx) = tr.snapshot_and_subscribe_with_caps();
+        tr.push_queue_snapshot(3, 1, Vec::new(), "h-1".to_owned(), 1);
+        tr.push_queue_snapshot(2, 9, Vec::new(), "stale".to_owned(), 9);
+        tr.push_queue_snapshot(3, 9, Vec::new(), "dup".to_owned(), 9);
+        tr.push_queue_snapshot(4, 0, Vec::new(), String::new(), 0);
+        let mut versions = Vec::new();
+        while let Ok(ev) = rx.try_recv() {
+            if let AcpAttachEvent::QueueSnapshot { version, .. } = ev {
+                versions.push(version);
+            }
+        }
+        assert_eq!(versions, vec![3, 4]);
         Ok(())
     }
 }
