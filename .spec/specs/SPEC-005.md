@@ -1,13 +1,13 @@
 # SPEC-005: Two-Tier Interactive Notice Delivery (Out-of-Band Wait + Atomic Tmux Paste-Buffer), Urgent Preemption, and Large-Payload Framing
 
-<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=3 rev_id=rev_s5ubnqrbfmabk3kqvp4i2hpjoi -->
+<!-- axiloom-spec-sync: key=SPEC-005 type=spec state=accepted rev_no=4 rev_id=rev_eweqcfrt3knozzbfh6isbscctu -->
 
-> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r3` (`rev_s5ubnqrbfmabk3kqvp4i2hpjoi`)
+> **Key:** `SPEC-005` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_eweqcfrt3knozzbfh6isbscctu`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-001](./CONF-001.md)
 
 1. Abstract, Scope & Non-Goals
-This specification defines the Two-Tier Interactive Notice Delivery architecture, Priority/Urgent Preemption (--urgent, --interrupt), Large-Payload Runner Framing (16 KiB-32 KiB), and Quiescence/Repeatable WakeHook invariants for Haligward Sanctuary (swarma-session-host / haligward-sanctuary). Non-goals: replacing runner process isolation (AXIOM-001), expanding localipc.MaxFrame past 64 KiB, or mutating unmanaged sibling sessions without explicit operator targeting.
+This specification defines the Two-Tier Interactive Notice Delivery architecture, Priority/Urgent Preemption (--urgent, --interrupt), Large-Payload Runner Framing (16 KiB-32 KiB), and Quiescence/Repeatable WakeHook invariants for Haligward Sanctuary (curator-host / haligward-sanctuary). Non-goals: replacing runner process isolation (AXIOM-001), expanding localipc.MaxFrame past 64 KiB, or mutating unmanaged sibling sessions without explicit operator targeting.
 
 2. Terminology & Numbered Rule Inventory
 - AS-DELIV-001 (state: decided): Tier 1 Out-of-Band Socket Channel. The host MUST expose a blocking Unix-socket control operation ("wait") via `haligward-sanctuary wait --execution <id> [--timeout <dur>] [--format json|text]`. While >=1 live `wait` subscriber is connected to `host.sock`, `FlushInteractiveQueue` MUST deliver queued notices exclusively over `host.sock` and MUST NOT invoke `tmux` (`CapturePane`, `SendKeys`, or `PasteMessage`).

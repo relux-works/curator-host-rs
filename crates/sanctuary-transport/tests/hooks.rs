@@ -161,7 +161,10 @@ async fn repeatable_event_reminder_and_wake_env() -> TestResult {
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
     assert_eq!(text.trim(), "goal_completed goal_completed hooks-ev");
-    let st = status(&host.cfg).await?.state;
+    let st = wait_state(&host.cfg, Duration::from_secs(5), |s| {
+        s.wake_hooks.iter().any(|h| h.id == "h-cmd" && h.fired_count == 1)
+    })
+    .await?;
     assert!(st.wake_hooks.iter().any(|h| h.id == "h-cmd" && h.fired_count == 1));
     stop(host).await?;
     Ok(())

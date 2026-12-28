@@ -18,8 +18,9 @@ curator-host guide
 ```
 
 - Always run `curator-host guide` at session start and follow its output strictly:
-  - If **Agent Self-Goals** are `ENABLED`, use `curator-host goal set --step "<step1>" --step "<step2>"` and `curator-host goal advance` (or `complete`) to drive multi-step work to completion.
-  - `curator-host goal status`, `goal advance`, and `goal complete` return compact goal JSON (`code`, `execution`, `goal`) omitting session `records`; use `status` or `inspect` for the full state envelope.
+  - If **Agent Self-Goals** are `ENABLED`, use `curator-host goal set --step "<step1>" --step "<step2>"`, `curator-host goal pause [--reason "<text>"]` / `goal resume`, and `curator-host goal advance` (or `complete`) to drive multi-step work to completion.
+  - `curator-host goal status`, `goal advance`, `goal complete`, `goal pause`, and `goal resume` return compact goal JSON (`code`, `execution`, `goal`) omitting session `records`; use `status` or `inspect` for the full state envelope.
+  - `goal pause` explicitly suspends automatic goal nudges while preserving the active step, predicate, generation, and remaining nudge budget across restarts and `freeze`/`unfreeze`. Arbitrary `send` never auto-resumes a paused goal, and `goal resume` starts a fresh idle grace period. `exhausted` chains remain terminal (`goal_not_active`).
   - All commands and nested subcommands accept `-h`/`--help` (exit 0) and top-level `--version` prints `curator-host <version>`.
 
 ## 2. Interactive Multiplexing, Delivery Tiers & `exec-loop`
@@ -43,7 +44,7 @@ curator-host rules list | add | test
 ```bash
 curator-host start --execution <id> --mode interactive --interactive-backend native --cmd "zsh" --workspace "$PWD" --detach
 curator-host up <seat> | --all | --tag <tag> [--dry-run] [--fresh] [--restart]
-curator-host goal set|status|advance|complete|clear
+curator-host goal set|status|advance|complete|pause|resume|clear
 curator-host hooks add|subscribe-supervisor|list|remove|clear
 curator-host reminders add --execution <id> --id <id> [--every 4h|--after 15m|--on quiescent] --prompt "<message>"
 curator-host reminders list|remove|clear --execution <id>

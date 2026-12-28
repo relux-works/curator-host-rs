@@ -186,6 +186,37 @@ fn request_shapes_defaults_and_subcommands() -> Result<()> {
         rpc_request("goal", &argv(&["complete"]))?.1.op,
         "goal.advance"
     );
+    let (_, adv_tok) = rpc_request("goal", &argv(&["advance", "--self-token", "tok1"]))?;
+    assert_eq!(adv_tok.op, "goal.advance");
+    assert_eq!(adv_tok.self_token, "tok1");
+    let (_, cmp_tok) = rpc_request("goal", &argv(&["complete", "--self-token", "tok2"]))?;
+    assert_eq!(cmp_tok.op, "goal.advance");
+    assert_eq!(cmp_tok.self_token, "tok2");
+    let (_, pause_req) = rpc_request(
+        "goal",
+        &argv(&["pause", "--reason", "  hold review  ", "--self-token", "tok3"]),
+    )?;
+    assert_eq!(pause_req.op, "goal.pause");
+    assert_eq!(pause_req.reason, "hold review");
+    assert_eq!(pause_req.self_token, "tok3");
+    let (_, resume_req) = rpc_request("goal", &argv(&["resume", "--self-token", "tok4"]))?;
+    assert_eq!(resume_req.op, "goal.resume");
+    assert_eq!(resume_req.self_token, "tok4");
+    assert_eq!(rpc_request("goal", &argv(&["resume"]))?.1.op, "goal.resume");
+    for bad_reason in ["bad\nline", "bad\u{202e}rtl", &"r".repeat(257)] {
+        assert!(
+            rpc_request("goal", &argv(&["pause", "--reason", bad_reason])).is_err(),
+            "{bad_reason:?}"
+        );
+    }
+    assert!(
+        crate::help::render_subcommand_help("goal", Some("pause"), "seat-a")
+            .is_some_and(|h| h.contains("goal pause") && h.contains("--reason"))
+    );
+    assert!(
+        crate::help::render_subcommand_help("goal", Some("resume"), "seat-a")
+            .is_some_and(|h| h.contains("goal resume"))
+    );
     assert!(rpc_request("switch-mode", &argv(&["--mode=bad"])).is_err());
     assert_eq!(
         rpc_request(
@@ -1009,10 +1040,43 @@ fn dir176_compact_goal_response_fallback_guide_and_help_dispatch() {
     assert_eq!(compact["goal"]["current_index"], 1);
     assert_eq!(compact["goal"]["state"], "active");
     assert_eq!(compact["goal"]["completed"], false);
+    assert_eq!(compact["goal"]["paused"], false);
     assert_eq!(compact["goal"]["steps"][1]["objective"], "STEP_2_OBJ");
     let serialized = compact.to_string();
     assert!(!serialized.contains("HUGE_HISTORY_PROMPT_"));
     assert!(serialized.len() < 1024, "compact output too large: {}", serialized.len());
+
+    // Paused GoalStatus surfaces `paused: true`, `paused_at`, `pause_reason` in compact JSON
+    // while `commands::render_guide` displays `(active; paused; step 2/2)` and OMITS raw `pause_reason`.
+    let mut paused_state = state.clone();
+    if let Some(g) = paused_state.goal.as_mut() {
+        g.paused = true;
+        g.paused_at = "2026-12-28T05:00:00Z".into();
+        g.pause_reason = "SENSITIVE_MARKDOWN_[click](https://example.invalid)".into();
+    }
+    let paused_compact = compact_goal_response(
+        &Response {
+            code: "ok".into(),
+            state: paused_state.clone(),
+            ..Response::default()
+        },
+        "fallback",
+    );
+    assert_eq!(paused_compact["goal"]["paused"], true);
+    assert_eq!(paused_compact["goal"]["paused_at"], "2026-12-28T05:00:00Z");
+    assert_eq!(
+        paused_compact["goal"]["pause_reason"],
+        "SENSITIVE_MARKDOWN_[click](https://example.invalid)"
+    );
+    let guide_paused = render_guide(Some(&paused_state), "demo-seat");
+    assert!(
+        guide_paused.contains("Goal: STEP_2_OBJ (active; paused; step 2/2)\n"),
+        "{guide_paused}"
+    );
+    assert!(
+        !guide_paused.contains("SENSITIVE_MARKDOWN"),
+        "render_guide must omit free-form pause_reason: {guide_paused}"
+    );
 
     // Error response / missing goal stays compact and preserves fallback execution.
     let err_compact = compact_goal_response(

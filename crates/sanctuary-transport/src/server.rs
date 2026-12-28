@@ -266,7 +266,7 @@ fn resolve_consumer_auth(
     }))
 }
 
-/// Closed 31-op dispatch for non-streaming requests.
+/// Closed 33-op dispatch for non-streaming requests.
 pub(crate) async fn execute(
     host: &Arc<Host>,
     req: &Request,
@@ -361,9 +361,20 @@ pub(crate) async fn execute(
             Err(err) if err.code() == "acp_cleanup_failed" => Err(err),
             Err(_) => Err(coded("stop_unknown")),
         },
-        ControlOp::GoalSet => host.op_goal_set(req),
-        ControlOp::GoalClear => host.op_goal_clear(req),
-        ControlOp::GoalAdvance => host.op_goal_advance(req).await,
+        ControlOp::GoalSet => host.op_goal_set_at(req, Some((req.execution.as_str(), req.epoch))),
+        ControlOp::GoalClear => {
+            host.op_goal_clear_at(req, Some((req.execution.as_str(), req.epoch)))
+        }
+        ControlOp::GoalAdvance => {
+            host.op_goal_advance_at(req, Some((req.execution.as_str(), req.epoch)))
+                .await
+        }
+        ControlOp::GoalPause => {
+            host.op_goal_pause_at(req, Some((req.execution.as_str(), req.epoch)))
+        }
+        ControlOp::GoalResume => {
+            host.op_goal_resume_at(req, Some((req.execution.as_str(), req.epoch)))
+        }
         ControlOp::SwitchMode => host.op_switch_mode_at(req, Some(req.epoch)).await,
         ControlOp::HookAdd => host.op_hook_add(req),
         ControlOp::HookRemove => host.op_hook_remove(&req.hook_id),
@@ -2074,6 +2085,7 @@ pub(super) async fn ticker(host: Arc<Host>) {
     let mut shutdown = host.shutdown_rx();
     loop {
         tokio::select! {
+            () = host.ticker_wake.notified() => {}
             () = tokio::time::sleep(period) => {}
             () = crate::util::until_true(&mut shutdown) => break,
         }

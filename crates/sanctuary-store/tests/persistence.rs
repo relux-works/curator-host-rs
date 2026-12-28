@@ -807,7 +807,7 @@ fn reject_inconsistent_protocol_and_metadata() -> TestResult {
             invalidated: false,
         },
         sanctuary_wire::InternalNoticeOrigin {
-            kind: "goal_nudge".into(),
+            kind: "goal_step".into(),
             origin_id: "goal-1".into(),
             generation: 1,
             step_index: Some(0),
@@ -833,6 +833,101 @@ fn reject_inconsistent_protocol_and_metadata() -> TestResult {
         }]
         .into();
         code(validate_state(&bad_iq), "state_corrupt");
+    }
+    // `invalidated = true` is accepted on interactive `goal_nudge` & `reminder`
+    // (protected in-flight durability latch) and REJECTED on ALL headless records.
+    let mut inv_nudge_origin = sanctuary_wire::InternalNoticeOrigin::goal_nudge("goal-1", 1, 0);
+    inv_nudge_origin.invalidated = true;
+    let mut iq_invalidated_nudge = fixture();
+    iq_invalidated_nudge.pending_interactive = vec![sanctuary_wire::InteractiveQueueItem {
+        id: "iq-nudge-inv".into(),
+        prompt: "p".into(),
+        internal_origin: Some(inv_nudge_origin.clone()),
+        ..Default::default()
+    }]
+    .into();
+    validate_state(&iq_invalidated_nudge)?;
+    for st in [WireRecordState::Queued, WireRecordState::Applied] {
+        let mut bad_headless_nudge = fixture();
+        bad_headless_nudge.records[0].state = st;
+        bad_headless_nudge.records[0].internal_origin = Some(inv_nudge_origin.clone());
+        code(validate_state(&bad_headless_nudge), "state_corrupt");
+    }
+
+    // `GoalStatus` pause invariants (`HS-RSHELL-020`): valid active paused chain passes,
+    // malformed active/terminal/unpaused pause snapshots fail closed with `state_corrupt`.
+    let valid_paused_goal = || sanctuary_wire::GoalStatus {
+        spec: sanctuary_wire::GoalSpec {
+            id: "goal-p".into(),
+            objective: "wait cleanly".into(),
+            grace_ms: 500,
+            max_nudges: 5,
+            ..Default::default()
+        },
+        steps: vec![sanctuary_wire::GoalStep {
+            id: "step-1".into(),
+            objective: "wait cleanly".into(),
+            state: Some(sanctuary_wire::WireGoalStepState::Active),
+            ..Default::default()
+        }]
+        .into(),
+        current_index: 0,
+        state: sanctuary_wire::WireGoalState::Active,
+        completed: false,
+        nudges_sent: 1,
+        paused: true,
+        paused_at: "2026-12-28T05:00:00Z".into(),
+        pause_reason: "waiting on review".into(),
+        ..Default::default()
+    };
+    let mut paused_ok = fixture();
+    paused_ok.goal = Some(valid_paused_goal());
+    validate_state(&paused_ok)?;
+
+    let bad_goal_cases: [fn(&mut sanctuary_wire::GoalStatus); 18] = [
+        |g| g.state = sanctuary_wire::WireGoalState::Exhausted,
+        |g| g.state = sanctuary_wire::WireGoalState::Completed,
+        |g| g.state = sanctuary_wire::WireGoalState::Satisfied,
+        |g| g.state = sanctuary_wire::WireGoalState::Inactive,
+        |g| g.completed = true,
+        |g| g.steps = Default::default(),
+        |g| g.current_index = -1,
+        |g| g.current_index = 1,
+        |g| g.spec.grace_ms = 0,
+        |g| g.spec.max_nudges = 0,
+        |g| g.nudges_sent = -1,
+        |g| g.nudges_sent = g.spec.max_nudges,
+        |g| g.paused_at = String::new(),
+        |g| g.paused_at = "not-a-timestamp".into(),
+        |g| g.pause_reason = "bad\u{202E}bidi".into(),
+        |g| g.pause_reason = " untrimmed ".into(),
+        |g| g.pause_reason = "bad\x1bseq".into(),
+        |g| g.pause_reason = "r".repeat(sanctuary_wire::MAX_GOAL_PAUSE_REASON_BYTES + 1),
+    ];
+    for mutate in bad_goal_cases {
+        let mut bad_g = valid_paused_goal();
+        mutate(&mut bad_g);
+        let mut st = fixture();
+        st.goal = Some(bad_g);
+        code(validate_state(&st), "state_corrupt");
+    }
+    for bad_unpaused in [
+        {
+            let mut g = valid_paused_goal();
+            g.paused = false;
+            g.pause_reason.clear();
+            g
+        },
+        {
+            let mut g = valid_paused_goal();
+            g.paused = false;
+            g.paused_at.clear();
+            g
+        },
+    ] {
+        let mut st = fixture();
+        st.goal = Some(bad_unpaused);
+        code(validate_state(&st), "state_corrupt");
     }
     let mut iq_invalidated_rem = fixture();
     let mut rem_origin = sanctuary_wire::InternalNoticeOrigin::reminder("rem-1", 2);

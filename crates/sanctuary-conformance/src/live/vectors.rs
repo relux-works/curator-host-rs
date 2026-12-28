@@ -955,3 +955,280 @@ pub(super) fn keyed_coalesce(binary: &Path) -> Result<()> {
     ensure!(rel["code"] == "ok", "consumer.release failed: {rel}");
     idae.stop()
 }
+
+pub fn goal_pause_resume(binary: &Path) -> Result<()> {
+    let fixture = Fixture::new()?;
+    let token = "0123456789abcdef0123456789abcdef";
+    let mut daemon = Daemon::start_with_env(
+        &fixture,
+        binary,
+        "v12-g",
+        &["--poll-interval=50ms"],
+        &[("CURATOR_HOST_SELF_TOKEN", token)],
+    )?;
+    let ep = daemon.status()?["state"]["epoch"]
+        .as_u64()
+        .context("v12 epoch missing")?;
+
+    // 1. Set an operator-owned goal (`grace_ms=600`, `max_nudges=2`) and immediately pause it.
+    let set_resp = rpc(
+        &daemon.socket,
+        &json!({
+            "op": "goal.set",
+            "execution": "v12-g",
+            "epoch": ep,
+            "goal": {
+                "steps": [
+                    {"id": "step-1", "objective": "hold-step-1"},
+                    {"id": "step-2", "objective": "hold-step-2"}
+                ],
+                "grace_ms": 600,
+                "max_nudges": 2
+            }
+        }),
+    )?;
+    ensure!(set_resp["code"] == "ok", "v12 goal.set failed: {set_resp}");
+    let g_id = set_resp["state"]["goal"]["spec"]["id"]
+        .as_str()
+        .context("missing goal id")?
+        .to_owned();
+    let g_gen = set_resp["state"]["goal"]["generation"]
+        .as_u64()
+        .context("missing goal generation")?;
+
+    // Negative: control/bidi reason fails closed with invalid_request.
+    let bad_reason = rpc(
+        &daemon.socket,
+        &json!({"op": "goal.pause", "execution": "v12-g", "epoch": ep, "reason": "bad\u{202e}rtl"}),
+    )?;
+    ensure!(
+        bad_reason["code"] == "invalid_request",
+        "bad pause reason must fail closed: {bad_reason}"
+    );
+
+    // Pause cleanly with reason.
+    let pause_resp = rpc(
+        &daemon.socket,
+        &json!({"op": "goal.pause", "execution": "v12-g", "epoch": ep, "reason": "adjudication hold"}),
+    )?;
+    ensure!(pause_resp["code"] == "ok", "v12 goal.pause failed: {pause_resp}");
+    ensure!(pause_resp["state"]["goal"]["paused"] == true, "goal not paused: {pause_resp}");
+    ensure!(
+        pause_resp["state"]["goal"]["pause_reason"] == "adjudication hold",
+        "pause_reason mismatch: {pause_resp}"
+    );
+
+    // Verify effective `curator-host guide` includes `pause [--reason TEXT]` and `resume`
+    // while strictly omitting the free-form `pause_reason` (`"adjudication hold"`).
+    let guide_out = fixture.execute(
+        binary,
+        &[
+            "guide".into(),
+            "--home".into(),
+            path(&fixture.home),
+            "--execution=v12-g".into(),
+            "--socket".into(),
+            path(&daemon.socket),
+        ],
+        SHORT,
+    )?;
+    let guide_txt = String::from_utf8_lossy(&guide_out.stdout);
+    ensure!(
+        guide_out.status.success()
+            && guide_txt.contains("pause [--reason TEXT]")
+            && guide_txt.contains("resume")
+            && !guide_txt.contains("adjudication hold"),
+        "effective live `guide` missing goal pause/resume controls or leaked pause_reason: {guide_txt}"
+    );
+
+    // F-05 negative: SelfToken MUST be refused on paused operator-owned goal
+    // for pause, resume, AND advance (`access_locked`), including BOTH live CLI
+    // aliases (`goal advance --self-token` & `goal complete --self-token`)!
+    for op in ["goal.pause", "goal.resume", "goal.advance"] {
+        let denied = rpc(
+            &daemon.socket,
+            &json!({"op": op, "execution": "v12-g", "epoch": ep, "self_token": token}),
+        )?;
+        ensure!(
+            denied["code"] == "access_locked",
+            "SelfToken {op} on paused operator goal must return access_locked: {denied}"
+        );
+    }
+    for alias in ["advance", "complete"] {
+        let out = fixture.execute(
+            binary,
+            &[
+                "goal".into(),
+                alias.into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution=v12-g".into(),
+                "--socket".into(),
+                path(&daemon.socket),
+                format!("--self-token={token}"),
+            ],
+            SHORT,
+        )?;
+        ensure!(
+            !out.status.success()
+                && (String::from_utf8_lossy(&out.stderr).contains("access_locked")
+                    || String::from_utf8_lossy(&out.stdout).contains("access_locked")),
+            "CLI `goal {alias} --self-token` on paused operator goal did not fail with access_locked: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // Wait well past grace_ms (700ms > 300ms): zero nudges while paused.
+    thread::sleep(Duration::from_millis(700));
+    let st_paused = daemon.status()?;
+    ensure!(
+        st_paused["state"]["goal"]["nudges_sent"] == 0,
+        "nudged while paused: {st_paused}"
+    );
+
+    // Arbitrary `enqueue`/`send` MUST NOT auto-resume the paused goal.
+    let enq = rpc(
+        &daemon.socket,
+        &json!({"op": "enqueue", "execution": "v12-g", "epoch": ep, "notice": {"id": "v12-msg-1", "prompt": "unrelated ping"}}),
+    )?;
+    ensure!(enq["code"] == "ok", "v12 enqueue failed: {enq}");
+    applied(&daemon, 1)?;
+    thread::sleep(Duration::from_millis(600));
+    let st_after_send = daemon.status()?;
+    ensure!(
+        st_after_send["state"]["goal"]["paused"] == true
+            && st_after_send["state"]["goal"]["nudges_sent"] == 0,
+        "enqueue auto-resumed or nudged paused goal: {st_after_send}"
+    );
+
+    // Restart daemon: pause state, step, generation, and budget MUST persist across restart.
+    daemon.crash();
+    let mut daemon = Daemon::start_with_env(
+        &fixture,
+        binary,
+        "v12-g",
+        &["--poll-interval=50ms"],
+        &[("CURATOR_HOST_SELF_TOKEN", token)],
+    )?;
+    let ep2 = daemon.status()?["state"]["epoch"]
+        .as_u64()
+        .context("v12 restart epoch missing")?;
+    ensure!(ep2 > ep, "epoch did not advance on restart");
+    thread::sleep(Duration::from_millis(700));
+    let st_restarted = daemon.status()?;
+    let rg = &st_restarted["state"]["goal"];
+    ensure!(
+        rg["paused"] == true
+            && rg["pause_reason"] == "adjudication hold"
+            && rg["spec"]["id"] == g_id
+            && rg["generation"] == g_gen
+            && rg["current_index"] == 0
+            && rg["nudges_sent"] == 0,
+        "pause state did not persist cleanly across restart: {st_restarted}"
+    );
+
+    // Explicit `goal.resume` starts a fresh grace period (`grace_ms=600`):
+    // assert a pre-grace negative observation (zero nudges at ~150ms < 600ms)
+    // before awaiting nudge #1 after grace expires!
+    let res_resp = rpc(
+        &daemon.socket,
+        &json!({"op": "goal.resume", "execution": "v12-g", "epoch": ep2}),
+    )?;
+    ensure!(res_resp["code"] == "ok", "v12 goal.resume failed: {res_resp}");
+    ensure!(
+        res_resp["state"]["goal"].get("paused").is_none(),
+        "unpaused goal should omit paused field in state.json: {res_resp}"
+    );
+    thread::sleep(Duration::from_millis(180));
+    let st_pre_grace = daemon.status()?;
+    ensure!(
+        st_pre_grace["state"]["goal"]["nudges_sent"] == 0,
+        "resumed goal nudged prematurely before fresh 600ms grace elapsed: {st_pre_grace}"
+    );
+    eventually(Duration::from_secs(4), || {
+        let st = daemon.status()?;
+        Ok(st["state"]["goal"]["nudges_sent"].as_i64().unwrap_or(0) >= 1)
+    })
+    .context("resumed goal did not nudge after fresh grace")?;
+
+    // Unchanged live `exhausted` semantics: set a dedicated `max_nudges=1, grace_ms=100`
+    // operator goal, await real nudge #1 and real live transition to `state == "exhausted"`
+    // (after the 30s nudge cooldown), then prove `goal.pause`, `goal.resume`, `goal.advance`,
+    // BOTH CLI aliases (`goal advance` & `goal complete`), and `SelfToken` F-05 all fail closed!
+    let ex_set = rpc(
+        &daemon.socket,
+        &json!({
+            "op": "goal.set",
+            "execution": "v12-g",
+            "epoch": ep2,
+            "goal": {
+                "objective": "v12-exhaust-live",
+                "grace_ms": 100,
+                "max_nudges": 1
+            }
+        }),
+    )?;
+    ensure!(ex_set["code"] == "ok", "v12 exhaust goal.set failed: {ex_set}");
+    eventually(Duration::from_secs(4), || {
+        let st = daemon.status()?;
+        Ok(st["state"]["goal"]["nudges_sent"].as_i64().unwrap_or(0) >= 1)
+    })
+    .context("v12 exhaust goal did not send nudge #1")?;
+    eventually(Duration::from_secs(40), || {
+        let st = daemon.status()?;
+        Ok(st["state"]["goal"]["state"] == "exhausted")
+    })
+    .context("v12 exhaust goal did not reach live exhausted state")?;
+    for op in ["goal.pause", "goal.resume", "goal.advance"] {
+        let ex_ref = rpc(
+            &daemon.socket,
+            &json!({"op": op, "execution": "v12-g", "epoch": ep2}),
+        )?;
+        ensure!(
+            ex_ref["code"] == "goal_not_active",
+            "exhausted goal {op} must return goal_not_active: {ex_ref}"
+        );
+    }
+    for (op, expected_code) in [
+        ("goal.pause", "access_locked"),
+        ("goal.resume", "access_locked"),
+        ("goal.clear", "access_locked"),
+        ("goal.advance", "goal_not_active"),
+    ] {
+        let self_ex = rpc(
+            &daemon.socket,
+            &json!({"op": op, "execution": "v12-g", "epoch": ep2, "self_token": token}),
+        )?;
+        ensure!(
+            self_ex["code"] == expected_code,
+            "SelfToken {op} on exhausted operator goal must return {expected_code}: {self_ex}"
+        );
+    }
+    // Live CLI aliases `goal advance` and `goal complete` (both operator and `--self-token`)
+    // refuse `exhausted` with `goal_not_active`.
+    for alias in ["advance", "complete"] {
+        for extra in [Vec::new(), vec![format!("--self-token={token}")]] {
+            let mut argv = vec![
+                "goal".into(),
+                alias.into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution=v12-g".into(),
+                "--socket".into(),
+                path(&daemon.socket),
+            ];
+            argv.extend(extra);
+            let out = fixture.execute(binary, &argv, SHORT)?;
+            ensure!(
+                !out.status.success()
+                    && (String::from_utf8_lossy(&out.stderr).contains("goal_not_active")
+                        || String::from_utf8_lossy(&out.stdout).contains("goal_not_active")),
+                "CLI `goal {alias}` on exhausted goal did not fail with goal_not_active: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+    daemon.stop()
+}

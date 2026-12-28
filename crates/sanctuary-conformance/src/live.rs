@@ -229,6 +229,15 @@ impl<'a> Daemon<'a> {
         execution: &str,
         extra: &[&str],
     ) -> Result<Self> {
+        Self::start_with_env(fixture, binary, execution, extra, &[])
+    }
+    pub fn start_with_env(
+        fixture: &'a Fixture,
+        binary: &Path,
+        execution: &str,
+        extra: &[&str],
+        env: &[(&str, &str)],
+    ) -> Result<Self> {
         let args = fixture.host_args(binary, execution, extra)?;
         let log = fixture.root.path().join(format!("{execution}-host.log"));
         let log = fs::OpenOptions::new()
@@ -237,6 +246,9 @@ impl<'a> Daemon<'a> {
             .mode(0o600)
             .open(log)?;
         let mut command = fixture.command(binary);
+        for (k, v) in env {
+            command.env(k, v);
+        }
         command.args(args).stdout(log.try_clone()?).stderr(log);
         let child = OwnedChild(command.spawn()?);
         let (state, socket) = fixture.paths(execution);
@@ -452,6 +464,7 @@ pub fn run_vector(id: &str, rust: Option<&Path>, go: Option<&Path>) -> Result<()
         "SHELL-V09" => vectors::scars(rust),
         "SHELL-V10" => vectors::interop(rust, go.context("--go-bin required")?),
         "SHELL-V11" => vectors::keyed_coalesce(rust),
+        "SHELL-V12" => vectors::goal_pause_resume(rust),
         _ => bail!("unknown live vector {id}"),
     }
 }

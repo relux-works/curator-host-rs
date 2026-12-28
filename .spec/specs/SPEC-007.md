@@ -1,8 +1,8 @@
 # SPEC-007: Post-Reboot WakeHook Resilience (Bounded Backoff Retry) and Sanctuary Doctor (HS-RES-001..005)
 
-<!-- axiloom-spec-sync: key=SPEC-007 type=spec state=accepted rev_no=2 rev_id=rev_4aqw3fdh4kuglpz4cwnwi2mgmm -->
+<!-- axiloom-spec-sync: key=SPEC-007 type=spec state=accepted rev_no=5 rev_id=rev_xnmvymfm4fmjwucl52mxtdm7wm -->
 
-> **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r2` (`rev_4aqw3fdh4kuglpz4cwnwi2mgmm`)
+> **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_xnmvymfm4fmjwucl52mxtdm7wm`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 
 ## 1. Abstract, Scope & Non-Goals
@@ -38,5 +38,5 @@ Keywords MUST, MUST NOT, REQUIRED, SHALL, SHOULD, MAY follow RFC 2119 / RFC 8174
 - Never commit `.axiloom.json`, credentials, personal paths, or external employer/client names to public repositories.
 
 ## 6. Conformance Matrix, Vector Suites & Mutation/Race Gates
-- Verified via `internal/sessionhost/wakehooks_test.go` and `internal/sessionhost/doctor_test.go` under `go test -race -count=1 ./...` on `work-mac`, cross-host binary SHA-256 parity, and live `doctor` execution.
+- Verified via `internal/sessionhost/wakehooks_test.go` and `internal/sessionhost/doctor_test.go` under `go test -race -count=1 ./...` on a secondary build host, cross-host binary SHA-256 parity, and live `doctor` execution.
 - Maturity: `live-verified`.

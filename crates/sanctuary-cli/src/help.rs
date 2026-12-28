@@ -73,7 +73,8 @@ pub(crate) fn try_command_help(command: &str, args: &[String], execution: &str) 
 fn grouped_value_flags(command: &str, sub: &str) -> Option<&'static str> {
     match (command, sub) {
         ("goal", "set") => Some("home execution session socket timeout self-token objective check-cmd axiloom-story step grace-ms max-nudges"),
-        ("goal", "status" | "advance" | "complete" | "clear") => Some("home execution session socket timeout self-token"),
+        ("goal", "pause") => Some("home execution session socket timeout self-token reason"),
+        ("goal", "status" | "advance" | "complete" | "resume" | "clear") => Some("home execution session socket timeout self-token"),
         ("hooks", "add" | "subscribe-supervisor") => Some("home execution session socket timeout id on notify-execution notify-socket target-socket tmux command prompt"),
         ("hooks", "remove") => Some("home execution session socket timeout id"),
         ("hooks", "list" | "clear") => Some(COMMON_FLAGS),
@@ -125,6 +126,8 @@ pub(crate) fn render_subcommand_help(
              status    Show compact goal state for --execution {execution}\n  \
              advance   Advance active GoalChain step (or complete final step)\n  \
              complete  Alias for `goal advance`\n  \
+             pause     Suspend automatic GoalChain supervision (preserves step, predicate, generation, budget)\n  \
+             resume    Resume automatic GoalChain supervision with a fresh idle grace period\n  \
              clear     Clear the active goal\n\n\
              Run `curator-host goal <subcommand> --help` for flags.\n"
         ),
@@ -147,6 +150,15 @@ pub(crate) fn render_subcommand_help(
         ("goal", Some("advance" | "complete")) => format!(
             "Usage: curator-host goal advance|complete --execution {execution} [--self-token TOKEN] [--timeout 5s]\n\n\
              Advances the active GoalChain step (or completes the goal) and returns compact JSON (`code`, `execution`, `goal`).\n"
+        ),
+        ("goal", Some("pause")) => format!(
+            "Usage: curator-host goal pause --execution {execution} [--reason TEXT] [--self-token TOKEN] [--timeout 5s]\n\n\
+             Suspends automatic GoalChain supervision on the active goal while preserving step, predicate, generation, and remaining nudge budget.\n\
+             Returns compact JSON (`code`, `execution`, `goal`). Persists across restarts; arbitrary `send` does not auto-resume.\n"
+        ),
+        ("goal", Some("resume")) => format!(
+            "Usage: curator-host goal resume --execution {execution} [--self-token TOKEN] [--timeout 5s]\n\n\
+             Resumes automatic GoalChain supervision with a fresh idle grace period and returns compact JSON (`code`, `execution`, `goal`).\n"
         ),
         ("goal", Some("clear")) => format!(
             "Usage: curator-host goal clear --execution {execution} [--self-token TOKEN] [--timeout 5s]\n\n\

@@ -1183,6 +1183,34 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
             return Err(StoreError::StateCorrupt);
         }
     }
+    if let Some(goal) = state.goal.as_ref() {
+        if goal.paused {
+            let steps_ok = !goal.steps.is_empty() && u32::try_from(goal.steps.len()).is_ok();
+            let index_ok = u32::try_from(goal.current_index)
+                .ok()
+                .and_then(|idx| usize::try_from(idx).ok())
+                .is_some_and(|idx| idx < goal.steps.len());
+            let max_nudges_ok =
+                goal.spec.max_nudges > 0 && u32::try_from(goal.spec.max_nudges).is_ok();
+            let nudges_ok = goal.nudges_sent >= 0
+                && goal.nudges_sent < goal.spec.max_nudges
+                && u32::try_from(goal.nudges_sent).is_ok();
+            if goal.state != sanctuary_wire::WireGoalState::Active
+                || goal.completed
+                || !steps_ok
+                || !index_ok
+                || goal.spec.grace_ms <= 0
+                || !max_nudges_ok
+                || !nudges_ok
+                || !sanctuary_wire::is_valid_goal_pause_timestamp(&goal.paused_at)
+                || !sanctuary_wire::validate_stored_goal_pause_reason(&goal.pause_reason)
+            {
+                return Err(StoreError::StateCorrupt);
+            }
+        } else if !goal.paused_at.is_empty() || !goal.pause_reason.is_empty() {
+            return Err(StoreError::StateCorrupt);
+        }
+    }
     if let Some(consumer) = state.exclusive_consumer.as_ref()
         && (state.session_id.is_empty()
             || !sanctuary_wire::is_scalar(&state.session_id)

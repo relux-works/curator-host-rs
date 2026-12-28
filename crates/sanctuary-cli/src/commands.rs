@@ -472,7 +472,7 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
     if access == WireAccessMode::Locked {
         text.push_str("External attach, prompts, and goals are locked; use the injected self-token for authorized self goals.\n");
     }
-    text.push_str("\nCommands: start serve up list doctor guide status inspect features wait drain exec-loop enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach tls-fingerprint version\nRemote: --remote HOST:PORT --identity KEY pins the host key via --server-key KEY|FILE or known_hosts (`tls-fingerprint` prints it).\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
+    text.push_str("\nCommands: start serve up list doctor guide status inspect features wait drain exec-loop enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach tls-fingerprint version\nRemote: --remote HOST:PORT --identity KEY pins the host key via --server-key KEY|FILE or known_hosts (`tls-fingerprint` prints it).\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, pause [--reason TEXT], resume, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
     if let Some(goal) = &s.goal {
         let total = goal.steps.len().max(1);
         let step_num = usize::try_from(goal.current_index)
@@ -483,6 +483,11 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
         if goal.completed {
             text.push_str(&format!(
                 "\nGoal: {} ({}; completed; step {}/{})\n",
+                objective, goal.state, step_num, total
+            ));
+        } else if goal.paused {
+            text.push_str(&format!(
+                "\nGoal: {} ({}; paused; step {}/{})\n",
                 objective, goal.state, step_num, total
             ));
         } else {
@@ -1129,6 +1134,8 @@ pub(crate) fn rpc_request_with_stdin(
         ),
         ("goal", "status") => ("self-token", "", "goal.status"),
         ("goal", "advance" | "complete") => ("self-token", "", "goal.advance"),
+        ("goal", "pause") => ("self-token reason", "", "goal.pause"),
+        ("goal", "resume") => ("self-token", "", "goal.resume"),
         ("goal", "clear") => ("self-token", "", "goal.clear"),
         ("hooks", "add" | "subscribe-supervisor") => (
             "id on notify-execution notify-socket target-socket tmux command prompt",
@@ -1258,6 +1265,10 @@ pub(crate) fn rpc_request_with_stdin(
                 ..Default::default()
             });
         }
+        "goal.pause" => {
+            req.reason = sanctuary_wire::normalize_goal_pause_reason(&f.string("reason"))
+                .map_err(CliError::args)?;
+        }
         "hook.add" => {
             let mut id = f.string("id");
             if id.is_empty() && sub == "subscribe-supervisor" {
@@ -1367,7 +1378,10 @@ async fn rpc(command: &str, args: &[String]) -> Result<u8> {
     if response.code == "ok" && matches!(req.op.as_str(), "status" | "observe") {
         verify_requested_execution(&f, &response.state)?;
     }
-    if matches!(req.op.as_str(), "goal.status" | "goal.advance") {
+    if matches!(
+        req.op.as_str(),
+        "goal.status" | "goal.advance" | "goal.pause" | "goal.resume"
+    ) {
         emit(&compact_goal_response(&response, &req.execution))?;
     } else {
         emit(&response)?;
@@ -1384,6 +1398,7 @@ pub(crate) fn compact_goal_response(response: &Response, fallback_execution: &st
         let mut value = serde_json::to_value(g).unwrap_or(Value::Null);
         if let Some(obj) = value.as_object_mut() {
             obj.insert("completed".to_owned(), Value::Bool(g.completed));
+            obj.insert("paused".to_owned(), Value::Bool(g.paused));
         }
         value
     });

@@ -142,31 +142,75 @@ pub(crate) fn parse_linux_proc_stat_row(stat: &str) -> Option<(char, i64, i64)> 
     parse_linux_proc_stat_row_bytes(stat.as_bytes())
 }
 
+pub(crate) struct ProcessTableSnapshot {
+    pub(crate) rows: Vec<(i64, i64, i64)>,
+    /// True if any live process or directory entry encountered a material
+    /// observation error distinct from confirmed disappearance or zombies.
+    pub(crate) partial_error: bool,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MacosPidOutcome {
+    Row(i64, i64, i64),
+    GoneOrZombie,
+    ProbeFailed,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn collect_macos_proc_rows<I, F>(pids: I, mut probe: F) -> ProcessTableSnapshot
+where
+    I: IntoIterator<Item = i32>,
+    F: FnMut(i32) -> MacosPidOutcome,
+{
+    let mut rows = Vec::new();
+    let mut partial_error = false;
+    for raw_pid in pids {
+        if raw_pid <= 0 {
+            continue;
+        }
+        match probe(raw_pid) {
+            MacosPidOutcome::Row(pid, ppid, pgid) => rows.push((pid, ppid, pgid)),
+            MacosPidOutcome::GoneOrZombie => {}
+            MacosPidOutcome::ProbeFailed => partial_error = true,
+        }
+    }
+    ProcessTableSnapshot { rows, partial_error }
+}
+
 #[cfg(target_os = "macos")]
-fn macos_proc_row(raw_pid: i32) -> Option<(i64, i64, i64)> {
+fn macos_probe_pid(raw_pid: i32) -> MacosPidOutcome {
     use libproc::{bsd_info::BSDInfo, proc_pid};
     if raw_pid <= 0 {
-        return None;
+        return MacosPidOutcome::GoneOrZombie;
     }
     if let Ok(info) = proc_pid::pidinfo::<BSDInfo>(raw_pid, 0) {
         if i32::try_from(info.pbi_status).ok() == Some(DARWIN_SZOMB) {
-            return None;
+            return MacosPidOutcome::GoneOrZombie;
         }
-        return Some((
+        return MacosPidOutcome::Row(
             i64::from(info.pbi_pid),
             i64::from(info.pbi_ppid),
             i64::from(info.pbi_pgid),
-        ));
+        );
     }
-    let info = proc_pid::kproc_info(raw_pid).ok()?;
-    if info.status == DARWIN_SZOMB {
-        return None;
+    if let Ok(info) = proc_pid::kproc_info(raw_pid) {
+        if info.status == DARWIN_SZOMB {
+            return MacosPidOutcome::GoneOrZombie;
+        }
+        return MacosPidOutcome::Row(
+            i64::from(info.pid),
+            i64::from(info.ppid),
+            i64::from(info.pgid),
+        );
     }
-    Some((
-        i64::from(info.pid),
-        i64::from(info.ppid),
-        i64::from(info.pgid),
-    ))
+    // Both `pidinfo` and `kproc_info` failed: distinguish confirmed exit
+    // (`ESRCH`) and foreign-UID system daemons (`EPERM`) from an inconclusive
+    // failure on a live same-UID process (`Ok(())` or other error).
+    match nix::sys::signal::kill(nix::unistd::Pid::from_raw(raw_pid), None) {
+        Err(nix::errno::Errno::ESRCH | nix::errno::Errno::EPERM) => MacosPidOutcome::GoneOrZombie,
+        Ok(()) | Err(_) => MacosPidOutcome::ProbeFailed,
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -184,28 +228,39 @@ fn macos_parent_pid(raw_pid: i32) -> Option<i64> {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
+pub(crate) fn process_table_snapshot_detailed() -> Result<ProcessTableSnapshot, String> {
     use libproc::processes::{ProcFilter, pids_by_type};
     let pids = pids_by_type(ProcFilter::All)
         .map_err(|e| format!("libproc_listpids_failed:{e}"))?;
-    let mut rows = Vec::with_capacity(pids.len());
-    for raw in pids {
-        let Ok(pid) = i32::try_from(raw) else {
-            continue;
-        };
-        if let Some(row) = macos_proc_row(pid) {
-            rows.push(row);
-        }
-    }
-    Ok(rows)
+    Ok(collect_macos_proc_rows(
+        pids.into_iter().filter_map(|raw| i32::try_from(raw).ok()),
+        macos_probe_pid,
+    ))
 }
 
-#[cfg(target_os = "linux")]
-pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
-    let entries = std::fs::read_dir("/proc").map_err(|e| format!("proc_read_dir_failed:{e}"))?;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_vanished_proc_error(err: &std::io::Error) -> bool {
+    // ENOENT (NotFound) or ESRCH (3) when a task exits concurrently mid-scan.
+    err.kind() == std::io::ErrorKind::NotFound || err.raw_os_error() == Some(3)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn collect_linux_proc_rows<I, F>(entries: I, mut read_stat: F) -> ProcessTableSnapshot
+where
+    I: IntoIterator<Item = Result<(std::ffi::OsString, std::path::PathBuf), std::io::Error>>,
+    F: FnMut(&std::path::Path) -> Result<Vec<u8>, std::io::Error>,
+{
     let mut rows = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name();
+    let mut partial_error = false;
+    for entry_res in entries {
+        let (name, path) = match entry_res {
+            Ok(pair) => pair,
+            Err(e) if is_vanished_proc_error(&e) => continue,
+            Err(_) => {
+                partial_error = true;
+                continue;
+            }
+        };
         let Some(text) = name.to_str() else {
             continue;
         };
@@ -218,10 +273,16 @@ pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
         if pid <= 0 {
             continue;
         }
-        let Ok(stat) = std::fs::read(entry.path().join("stat")) else {
-            continue;
+        let stat = match read_stat(&path.join("stat")) {
+            Ok(bytes) => bytes,
+            Err(e) if is_vanished_proc_error(&e) => continue,
+            Err(_) => {
+                partial_error = true;
+                continue;
+            }
         };
         let Some((state, ppid, pgid)) = parse_linux_proc_stat_row_bytes(&stat) else {
+            partial_error = true;
             continue;
         };
         if matches!(state, 'Z' | 'z' | 'X' | 'x') {
@@ -229,12 +290,24 @@ pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
         }
         rows.push((pid, ppid, pgid));
     }
-    Ok(rows)
+    ProcessTableSnapshot { rows, partial_error }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn process_table_snapshot_detailed() -> Result<ProcessTableSnapshot, String> {
+    let entries = std::fs::read_dir("/proc")
+        .map_err(|e| format!("proc_read_dir_failed:{e}"))?
+        .map(|res| res.map(|entry| (entry.file_name(), entry.path())));
+    Ok(collect_linux_proc_rows(entries, |path| std::fs::read(path)))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
+pub(crate) fn process_table_snapshot_detailed() -> Result<ProcessTableSnapshot, String> {
     Err("unsupported_platform_proc_probe".to_owned())
+}
+
+pub(crate) fn process_table_snapshot() -> Result<Vec<(i64, i64, i64)>, String> {
+    Ok(process_table_snapshot_detailed()?.rows)
 }
 
 fn collect_descendants_from_rows(root: i64, rows: &[(i64, i64, i64)]) -> Vec<(i64, i64)> {
@@ -835,7 +908,36 @@ pub(crate) async fn caller_and_ancestor_pids_async()
         .map_err(|e| format!("ancestry_task_failed:{e}"))?
 }
 
-/// Synchronous native zero-fork descendant PIDs of `root` (zombies excluded).
+/// Synchronous native zero-fork descendant PIDs of `root` (zombies excluded),
+/// returning `Err(())` when the process-table snapshot fails OR hits any
+/// material per-row observation error (`HS-RSHELL-020`).
+pub(crate) fn try_descendant_pids_sync(root: i64) -> Result<Vec<i64>, ()> {
+    if root <= 1 {
+        return Ok(Vec::new());
+    }
+    let snap = process_table_snapshot_detailed().map_err(|_| ())?;
+    if snap.partial_error {
+        return Err(());
+    }
+    Ok(collect_descendants_from_rows(root, &snap.rows)
+        .into_iter()
+        .map(|(pid, _)| pid)
+        .collect())
+}
+
+/// Native zero-fork descendant PIDs of `root` (zombies excluded) on the
+/// blocking pool, preserving both top-level and partial observation errors fail-closed.
+pub(crate) async fn try_descendant_pids(root: i64) -> Result<Vec<i64>, ()> {
+    if root <= 1 {
+        return Ok(Vec::new());
+    }
+    tokio::task::spawn_blocking(move || try_descendant_pids_sync(root))
+        .await
+        .map_err(|_| ())?
+}
+
+/// Best-effort synchronous descendant PIDs of `root` (zombies excluded),
+/// retaining all readable descendants even if an unrelated row failed.
 pub(crate) fn descendant_pids_sync(root: i64) -> Vec<i64> {
     if root <= 1 {
         return Vec::new();
@@ -849,7 +951,8 @@ pub(crate) fn descendant_pids_sync(root: i64) -> Vec<i64> {
         .collect()
 }
 
-/// Native zero-fork descendant PIDs of `root` (zombies excluded) on the blocking pool.
+/// Best-effort descendant PIDs of `root` on the blocking pool (retaining all
+/// readable descendants even when an unrelated row fails observation).
 pub(crate) async fn descendant_pids(root: i64) -> Vec<i64> {
     if root <= 1 {
         return Vec::new();
@@ -1113,6 +1216,90 @@ mod tests {
         assert_eq!(parse_linux_proc_stat_bytes(&raw_stat), Some(('S', 98765)));
         raw_stat.clear();
         assert_eq!(parse_linux_proc_stat_row_bytes(&raw_stat), None);
+
+        // Linux & macOS partial-observation semantics:
+        // - Vanished tasks (ENOENT/ESRCH) & zombies are skipped cleanly (`partial_error == false`).
+        // - Unrelated unreadable `/proc` rows, readdir errors, malformed stat rows, and
+        //   live macOS `ProbeFailed` rows set `partial_error == true` (failing closed in
+        //   strict `try_descendant_pids`) WHILE preserving all readable live descendants
+        //   in `rows` (so best-effort callers never fail open by dropping readable children!).
+        let live_row = b"200 (sleep) S 100 200 200 0 -1 0".to_vec();
+        let zombie_row = b"201 (dead) Z 100 201 201 0 -1 0".to_vec();
+        let vanished_snap = collect_linux_proc_rows(
+            vec![
+                Ok((std::ffi::OsString::from("self"), std::path::PathBuf::from("/proc/self"))),
+                Ok((std::ffi::OsString::from("200"), std::path::PathBuf::from("/proc/200"))),
+                Ok((std::ffi::OsString::from("201"), std::path::PathBuf::from("/proc/201"))),
+                Ok((std::ffi::OsString::from("202"), std::path::PathBuf::from("/proc/202"))),
+                Ok((std::ffi::OsString::from("203"), std::path::PathBuf::from("/proc/203"))),
+            ],
+            |p| match p.to_str().unwrap_or("") {
+                "/proc/200/stat" => Ok(live_row.clone()),
+                "/proc/201/stat" => Ok(zombie_row.clone()),
+                "/proc/202/stat" => Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+                "/proc/203/stat" => Err(std::io::Error::from_raw_os_error(3)),
+                other => Err(std::io::Error::other(format!("unexpected:{other}"))),
+            },
+        );
+        assert!(!vanished_snap.partial_error);
+        assert_eq!(vanished_snap.rows, vec![(200, 100, 200)]);
+
+        // Unrelated unreadable row alongside a readable live descendant:
+        // preserves live descendant `(200, 100, 200)` AND marks `partial_error == true`!
+        let mixed_linux = collect_linux_proc_rows(
+            vec![
+                Ok((std::ffi::OsString::from("199"), std::path::PathBuf::from("/proc/199"))),
+                Ok((std::ffi::OsString::from("200"), std::path::PathBuf::from("/proc/200"))),
+            ],
+            |p| match p.to_str().unwrap_or("") {
+                "/proc/199/stat" => Err(std::io::Error::other("EIO")),
+                "/proc/200/stat" => Ok(live_row.clone()),
+                other => Err(std::io::Error::other(format!("unexpected:{other}"))),
+            },
+        );
+        assert!(mixed_linux.partial_error, "material per-row /proc read error must set partial_error");
+        assert_eq!(
+            collect_descendants_from_rows(100, &mixed_linux.rows),
+            vec![(200, 200)],
+            "unrelated /proc error must not drop readable live descendant"
+        );
+
+        let readdir_snap = collect_linux_proc_rows(
+            vec![
+                Err(std::io::Error::other("EIO")),
+                Ok((std::ffi::OsString::from("200"), std::path::PathBuf::from("/proc/200"))),
+            ],
+            |_| Ok(live_row.clone()),
+        );
+        assert!(readdir_snap.partial_error, "readdir error must set partial_error");
+        assert_eq!(readdir_snap.rows, vec![(200, 100, 200)]);
+
+        let malformed_snap = collect_linux_proc_rows(
+            vec![Ok((
+                std::ffi::OsString::from("200"),
+                std::path::PathBuf::from("/proc/200"),
+            ))],
+            |_| Ok(b"corrupted-row".to_vec()),
+        );
+        assert!(malformed_snap.partial_error, "malformed stat row must set partial_error");
+        assert!(malformed_snap.rows.is_empty());
+
+        // macOS strict probe parity: `GoneOrZombie` stays clean, `ProbeFailed` marks
+        // `partial_error == true` while preserving readable live rows!
+        let mac_clean = collect_macos_proc_rows([200, 201], |pid| match pid {
+            200 => MacosPidOutcome::Row(200, 100, 200),
+            _ => MacosPidOutcome::GoneOrZombie,
+        });
+        assert!(!mac_clean.partial_error);
+        assert_eq!(mac_clean.rows, vec![(200, 100, 200)]);
+
+        let mac_failed = collect_macos_proc_rows([199, 200], |pid| match pid {
+            199 => MacosPidOutcome::ProbeFailed,
+            200 => MacosPidOutcome::Row(200, 100, 200),
+            _ => MacosPidOutcome::GoneOrZombie,
+        });
+        assert!(mac_failed.partial_error, "live macOS probe failure must set partial_error");
+        assert_eq!(mac_failed.rows, vec![(200, 100, 200)]);
         Ok(())
     }
 }

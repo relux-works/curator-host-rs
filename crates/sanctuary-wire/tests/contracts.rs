@@ -36,7 +36,7 @@ fn constants_and_closed_enums() -> TestResult {
         ),
         (69_633, 32_768, 262_144)
     );
-    assert_eq!(ControlOp::ALL.len(), 31);
+    assert_eq!(ControlOp::ALL.len(), 33);
     let expected = [
         "status",
         "observe",
@@ -48,6 +48,8 @@ fn constants_and_closed_enums() -> TestResult {
         "goal.clear",
         "goal.status",
         "goal.advance",
+        "goal.pause",
+        "goal.resume",
         "switch_mode",
         "wait",
         "drain",
@@ -288,6 +290,87 @@ fn goal_timestamps_include_go_zero_time() -> TestResult {
         serde_json::from_str::<GoalStatus>(&to_go_json(&goal)?)?,
         goal
     );
+    // Unpaused GoalStatus omits pause metadata for byte-exact legacy compatibility.
+    let unpaused_json = to_go_json(&goal)?;
+    assert!(!unpaused_json.contains("paused"));
+    assert!(!unpaused_json.contains("paused_at"));
+    assert!(!unpaused_json.contains("pause_reason"));
+    let paused = GoalStatus {
+        state: WireGoalState::Active,
+        paused: true,
+        paused_at: "2026-12-28T05:00:00Z".into(),
+        pause_reason: "waiting on adjudication".into(),
+        ..goal
+    };
+    let paused_json = to_go_json(&paused)?;
+    assert!(paused_json.contains(r#""paused":true"#));
+    assert!(paused_json.contains(r#""paused_at":"2026-12-28T05:00:00Z""#));
+    assert!(paused_json.contains(r#""pause_reason":"waiting on adjudication""#));
+    assert_eq!(serde_json::from_str::<GoalStatus>(&paused_json)?, paused);
+
+    // SessionSummary omits `goal_paused` when false and preserves when true.
+    let s_unpaused = SessionSummary::default();
+    assert!(!to_go_json(&s_unpaused)?.contains("goal_paused"));
+    let s_paused = SessionSummary {
+        goal_paused: true,
+        ..SessionSummary::default()
+    };
+    assert!(to_go_json(&s_paused)?.contains(r#""goal_paused":true"#));
+    assert_eq!(
+        serde_json::from_str::<SessionSummary>(&to_go_json(&s_paused)?)?,
+        s_paused
+    );
+
+    // InternalNoticeOrigin::is_valid allows durable `invalidated` on goal_nudge, rejects on goal_step.
+    let mut inv_nudge = InternalNoticeOrigin::goal_nudge("g1", 1, 0);
+    inv_nudge.invalidated = true;
+    assert!(inv_nudge.is_valid());
+    let mut inv_step = InternalNoticeOrigin::goal_step("g1", 1, 0);
+    inv_step.invalidated = true;
+    assert!(!inv_step.is_valid());
+
+    // Raw-before-trim goal pause reason & timestamp boundary checks.
+    assert_eq!(normalize_goal_pause_reason("  hold for review  "), Ok("hold for review".into()));
+    assert_eq!(normalize_goal_pause_reason(""), Ok(String::new()));
+    assert_eq!(normalize_goal_pause_reason(&"a".repeat(MAX_GOAL_PAUSE_REASON_BYTES)), Ok("a".repeat(MAX_GOAL_PAUSE_REASON_BYTES)));
+    assert_eq!(normalize_goal_pause_reason(&"a".repeat(MAX_GOAL_PAUSE_REASON_BYTES + 1)), Err("invalid_request"));
+    for bad in [
+        "\nleading newline",
+        "trailing\r",
+        "mid\x1b[31mred",
+        "null\0byte",
+        "\u{0085}c1",
+        "sep\u{2028}line",
+        "para\u{2029}sep",
+        "bidi\u{202E}rtl",
+        "iso\u{2066}lri",
+        "alm\u{061C}x",
+        "lrm\u{200E}x",
+    ] {
+        assert_eq!(normalize_goal_pause_reason(bad), Err("invalid_request"), "{bad:?}");
+        assert!(!validate_stored_goal_pause_reason(bad), "{bad:?}");
+    }
+    assert!(!validate_stored_goal_pause_reason(" untrimmed "));
+    assert!(validate_stored_goal_pause_reason("clean reason"));
+
+    assert!(is_valid_goal_pause_timestamp("2026-12-28T05:00:00Z"));
+    assert!(is_valid_goal_pause_timestamp("2024-02-29T23:59:59.123456789+03:00"));
+    for bad_ts in [
+        "",
+        "0000-01-01T00:00:00Z",
+        "2025-02-29T00:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "2026-12-32T00:00:00Z",
+        "2026-12-28T24:00:00Z",
+        "2026-12-28T00:60:00Z",
+        "2026-12-28T00:00:60Z",
+        "2026-12-28T00:00:00.Z",
+        "2026-12-28T00:00:00Z\n",
+        " 2026-12-28T00:00:00Z",
+        "2026-12-28T00:00:00+25:00",
+    ] {
+        assert!(!is_valid_goal_pause_timestamp(bad_ts), "{bad_ts:?}");
+    }
     Ok(())
 }
 

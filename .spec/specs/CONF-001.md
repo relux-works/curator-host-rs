@@ -1,8 +1,8 @@
 # CONF-001: SPEC-005 Two-Tier Delivery, Preemption, Large-Payload Framing & WakeHook Conformance Suite
 
-<!-- axiloom-spec-sync: key=CONF-001 type=conformance state=accepted rev_no=4 rev_id=rev_2oegcqq33d6bgkmjpeg37a23sm -->
+<!-- axiloom-spec-sync: key=CONF-001 type=conformance state=accepted rev_no=5 rev_id=rev_bluk4duu3svfukekgpxrcdwqw4 -->
 
-> **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r4` (`rev_2oegcqq33d6bgkmjpeg37a23sm`)
+> **Key:** `CONF-001` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_bluk4duu3svfukekgpxrcdwqw4`)
 > **Grounded On:** [SPEC-005](./SPEC-005.md)
 
 Executable Conformance Vector Suite for SPEC-005 (Two-Tier Interactive Notice Delivery, Urgent Preemption, Large-Payload Framing, and Quiescence/WakeHooks).

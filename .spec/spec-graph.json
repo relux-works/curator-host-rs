@@ -1,5 +1,5 @@
 {
-  "board_seq": 919,
+  "board_seq": 1039,
   "edges": [
     {
       "kind": "supports",
@@ -113,8 +113,18 @@
     },
     {
       "kind": "supports",
+      "source": "SPEC-011",
+      "target": "SPEC-013"
+    },
+    {
+      "kind": "supports",
       "source": "SPEC-012",
       "target": "CONF-008"
+    },
+    {
+      "kind": "supports",
+      "source": "SPEC-013",
+      "target": "CONF-009"
     }
   ],
   "nodes": [
@@ -129,6 +139,30 @@
       "support_state": "supported",
       "title": "AXIOM-001: Independent Session Host and Runner Process Boundary",
       "type": "axiom"
+    },
+    {
+      "depth": 1,
+      "entity_id": "ent_2m2gbshtvys4yqhc2cuuqi44na",
+      "file": "specs/FSPEC-001.md",
+      "key": "FSPEC-001",
+      "rev_id": "rev_pdd4opqipyni46fump4bvcybqq",
+      "rev_no": 9,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "FSPEC-001: Formally Verified Sanctuary Pure Protocol Core (crates/sanctuary-core)",
+      "type": "fspec"
+    },
+    {
+      "depth": 2,
+      "entity_id": "ent_jg63k3k345yfphv4g4k5hq33a4",
+      "file": "specs/PROOF-001.md",
+      "key": "PROOF-001",
+      "rev_id": "rev_ekvu2f5kji74mqerjw6df3l4t4",
+      "rev_no": 5,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "PROOF-001: Lean 4.36.0 Formal Proof Suite for `sanctuary-core` (`FSPEC-001`)",
+      "type": "proof"
     },
     {
       "depth": 1,
@@ -147,8 +181,8 @@
       "entity_id": "ent_rrhsnzi77y7hn6td4je6wwc57u",
       "file": "specs/SPEC-003.md",
       "key": "SPEC-003",
-      "rev_id": "rev_eoqqrggnmy2yu2wps5bogepwem",
-      "rev_no": 13,
+      "rev_id": "rev_qpabryzagmbhkp5yzkz2thes24",
+      "rev_no": 21,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-003: Quiescence-Aware GoalChains, Hot-Reloadable Auto-Unstuck, Reminders, Dual-Mode Switch, Freeze/Unfreeze & 3-Mode Access Control",
@@ -171,8 +205,8 @@
       "entity_id": "ent_zyk3sfnssjc3q3hqkxzszc2ipm",
       "file": "specs/SPEC-005.md",
       "key": "SPEC-005",
-      "rev_id": "rev_s5ubnqrbfmabk3kqvp4i2hpjoi",
-      "rev_no": 3,
+      "rev_id": "rev_eweqcfrt3knozzbfh6isbscctu",
+      "rev_no": 4,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-005: Two-Tier Interactive Notice Delivery (Out-of-Band Wait + Atomic Tmux Paste-Buffer), Urgent Preemption, and Large-Payload Framing",
@@ -195,8 +229,8 @@
       "entity_id": "ent_wtpqhw72mdozkj5w3ryek6gcxa",
       "file": "specs/SPEC-007.md",
       "key": "SPEC-007",
-      "rev_id": "rev_4aqw3fdh4kuglpz4cwnwi2mgmm",
-      "rev_no": 2,
+      "rev_id": "rev_xnmvymfm4fmjwucl52mxtdm7wm",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-007: Post-Reboot WakeHook Resilience (Bounded Backoff Retry) and Sanctuary Doctor (HS-RES-001..005)",
@@ -243,8 +277,8 @@
       "entity_id": "ent_e3lvv3o6vfq5bhbsv347j56xmu",
       "file": "specs/SPEC-011.md",
       "key": "SPEC-011",
-      "rev_id": "rev_ypjsmef2by7sm2chtjabsaieq4",
-      "rev_no": 8,
+      "rev_id": "rev_7a23adm54u6teyktqfrdmultii",
+      "rev_no": 9,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-011: Thin Rust Shell (`sanctuary-{wire,store,transport,cli,conformance}`), Wire Parity, Zero FD-Leak `--detach` & Delivery-Liveness Safety",
@@ -263,12 +297,24 @@
       "type": "spec"
     },
     {
+      "depth": 3,
+      "entity_id": "ent_rsqnqy7nlvbpmxykcbqpevv444",
+      "file": "specs/SPEC-013.md",
+      "key": "SPEC-013",
+      "rev_id": "rev_wlvvv5deb25xtqaqvugb4h34zm",
+      "rev_no": 5,
+      "state": "accepted",
+      "support_state": "supported",
+      "title": "SPEC-013: Zero-Cognition ACP Interactive Backend (interactive_backend = \"acp\") and Host-Owned Split-Input Attach TUI",
+      "type": "spec"
+    },
+    {
       "depth": 1,
       "entity_id": "ent_z2hwknqsw2tns6fl53onzs5lii",
       "file": "specs/REG-001.md",
       "key": "REG-001",
-      "rev_id": "rev_3mbqelozapyfkxxcu3tmgbbi74",
-      "rev_no": 7,
+      "rev_id": "rev_vpshecvso33gtloshar5b3rni4",
+      "rev_no": 10,
       "state": "accepted",
       "support_state": "supported",
       "title": "REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry",
@@ -279,8 +325,8 @@
       "entity_id": "ent_rmwrtmnvgiijgwylaxj2oruuvm",
       "file": "specs/CONF-001.md",
       "key": "CONF-001",
-      "rev_id": "rev_2oegcqq33d6bgkmjpeg37a23sm",
-      "rev_no": 4,
+      "rev_id": "rev_bluk4duu3svfukekgpxrcdwqw4",
+      "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-001: SPEC-005 Two-Tier Delivery, Preemption, Large-Payload Framing & WakeHook Conformance Suite",
@@ -351,8 +397,8 @@
       "entity_id": "ent_ygman4mmes3e36h3jarqo4uoti",
       "file": "specs/CONF-007.md",
       "key": "CONF-007",
-      "rev_id": "rev_hqnfrgxvxwlydsppk7c6b34vgy",
-      "rev_no": 7,
+      "rev_id": "rev_4rep5v2wua747zjuf7zppoayji",
+      "rev_no": 8,
       "state": "accepted",
       "support_state": "supported",
       "title": "CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011)",
@@ -371,47 +417,35 @@
       "type": "conformance"
     },
     {
-      "depth": 1,
-      "entity_id": "ent_2m2gbshtvys4yqhc2cuuqi44na",
-      "file": "specs/FSPEC-001.md",
-      "key": "FSPEC-001",
-      "rev_id": "rev_pdd4opqipyni46fump4bvcybqq",
-      "rev_no": 9,
-      "state": "accepted",
-      "support_state": "supported",
-      "title": "FSPEC-001: Formally Verified Sanctuary Pure Protocol Core (crates/sanctuary-core)",
-      "type": "fspec"
-    },
-    {
-      "depth": 2,
-      "entity_id": "ent_jg63k3k345yfphv4g4k5hq33a4",
-      "file": "specs/PROOF-001.md",
-      "key": "PROOF-001",
-      "rev_id": "rev_ekvu2f5kji74mqerjw6df3l4t4",
+      "depth": 4,
+      "entity_id": "ent_d4josueh2hmdyeb3c5wgaxjmry",
+      "file": "specs/CONF-009.md",
+      "key": "CONF-009",
+      "rev_id": "rev_odn65b2hcsptq4jswaqmiwg7qy",
       "rev_no": 5,
       "state": "accepted",
       "support_state": "supported",
-      "title": "PROOF-001: Lean 4.36.0 Formal Proof Suite for `sanctuary-core` (`FSPEC-001`)",
-      "type": "proof"
+      "title": "CONF-009: Zero-Cognition ACP Interactive Backend & Split-Input Attach TUI Conformance Suite (SPEC-013)",
+      "type": "conformance"
     }
   ],
   "project_id": "proj_pg3qxlk52nvedglyx4mlqix3di",
-  "project_name": "Haligward Sanctuary",
-  "project_slug": "haligward-sanctuary",
+  "project_name": "Curator Host",
+  "project_slug": "curator-host",
   "schema": "axiloom-spec-graph/v2",
   "stats": {
     "by_state": {
-      "accepted": 23
+      "accepted": 25
     },
     "by_type": {
       "axiom": 1,
-      "conformance": 8,
+      "conformance": 9,
       "fspec": 1,
       "proof": 1,
       "registry": 1,
-      "spec": 11
+      "spec": 12
     },
-    "support_edges": 23,
-    "total_nodes": 23
+    "support_edges": 25,
+    "total_nodes": 25
   }
 }

@@ -147,17 +147,18 @@ impl InternalNoticeOrigin {
 
     /// Strict structural validation for persisted `internal_origin` metadata:
     /// requires a recognized kind, non-empty `origin_id`, non-negative
-    /// `step_index` (and `!invalidated`) for goal origins, and `step_index == None`
-    /// for reminder origins.
+    /// `step_index` for goal origins (`!invalidated` for `"goal_step"`, while
+    /// `"goal_nudge"` permits durable `invalidated` on interactive items;
+    /// headless records continue rejecting `invalidated` in `validate_state`),
+    /// and `step_index == None` for reminder origins.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         if self.origin_id.is_empty() {
             return false;
         }
         match self.kind.as_str() {
-            "goal_nudge" | "goal_step" => {
-                self.step_index.is_some_and(|idx| idx >= 0) && !self.invalidated
-            }
+            "goal_nudge" => self.step_index.is_some_and(|idx| idx >= 0),
+            "goal_step" => self.step_index.is_some_and(|idx| idx >= 0) && !self.invalidated,
             "reminder" => self.step_index.is_none(),
             _ => false,
         }
@@ -696,6 +697,8 @@ pub struct SessionSummary {
     pub bg_children: i64,
     #[serde(with = "crate::codec::empty_enum")]
     pub goal_status: Option<WireGoalState>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub goal_paused: bool,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub goal_objective: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -770,6 +773,123 @@ pub struct GoalStatus {
     pub last_nudge_at: String,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub generation: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub paused_at: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub pause_reason: String,
+}
+
+/// Maximum UTF-8 byte length of a persisted `GoalStatus.pause_reason` (`REG-001`, `HS-RSHELL-020`).
+pub const MAX_GOAL_PAUSE_REASON_BYTES: usize = 256;
+
+/// Returns `true` iff `c` is disallowed in a `goal.pause` reason: any Unicode
+/// control character (C0/C1), Unicode line/paragraph separator (`U+2028`/`U+2029`),
+/// or Unicode bidirectional formatting control (`U+061C`, `U+200E..=U+200F`,
+/// `U+202A..=U+202E`, `U+2066..=U+2069`).
+#[must_use]
+pub const fn is_disallowed_goal_pause_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{200E}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+/// Validates raw `goal.pause` reason BEFORE trimming (so surrounding control,
+/// bidi, or line-separator bytes are rejected fail-closed), then trims
+/// surrounding whitespace and enforces `<= MAX_GOAL_PAUSE_REASON_BYTES`.
+pub fn normalize_goal_pause_reason(raw: &str) -> Result<String, &'static str> {
+    if raw.chars().any(is_disallowed_goal_pause_char) {
+        return Err("invalid_request");
+    }
+    let trimmed = raw.trim();
+    if trimmed.len() > MAX_GOAL_PAUSE_REASON_BYTES {
+        return Err("invalid_request");
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Validates a persisted `GoalStatus.pause_reason` (already trimmed, bounded,
+/// and free of control, line-separator, and bidi formatting characters).
+#[must_use]
+pub fn validate_stored_goal_pause_reason(stored: &str) -> bool {
+    !stored.chars().any(is_disallowed_goal_pause_char)
+        && stored.trim() == stored
+        && stored.len() <= MAX_GOAL_PAUSE_REASON_BYTES
+}
+
+/// Strict RFC 3339 timestamp validator (`YYYY-MM-DDTHH:MM:SS(.frac)?(Z|[+-]HH:MM)`)
+/// with calendar and clock bounds and zero control/whitespace characters.
+#[must_use]
+pub fn is_valid_goal_pause_timestamp(ts: &str) -> bool {
+    let b = ts.as_bytes();
+    if b.len() < 20 || b.len() > 64 || !b.is_ascii() {
+        return false;
+    }
+    let parse_u32 = |slice: &[u8]| -> Option<u32> {
+        let mut acc = 0u32;
+        for &byte in slice {
+            if !byte.is_ascii_digit() {
+                return None;
+            }
+            acc = acc.checked_mul(10)?.checked_add(u32::from(byte - b'0'))?;
+        }
+        Some(acc)
+    };
+    if b[4] != b'-' || b[7] != b'-' || b[10] != b'T' || b[13] != b':' || b[16] != b':' {
+        return false;
+    }
+    let Some(year) = parse_u32(&b[0..4]) else { return false };
+    let Some(month) = parse_u32(&b[5..7]) else { return false };
+    let Some(day) = parse_u32(&b[8..10]) else { return false };
+    let Some(hour) = parse_u32(&b[11..13]) else { return false };
+    let Some(min) = parse_u32(&b[14..16]) else { return false };
+    let Some(sec) = parse_u32(&b[17..19]) else { return false };
+    if year == 0 || !(1..=12).contains(&month) || hour > 23 || min > 59 || sec > 59 {
+        return false;
+    }
+    let leap = (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400);
+    let max_day = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return false,
+    };
+    if day == 0 || day > max_day {
+        return false;
+    }
+    let mut pos = 19;
+    if b.get(pos) == Some(&b'.') {
+        pos += 1;
+        let frac_start = pos;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            pos += 1;
+        }
+        let frac_len = pos - frac_start;
+        if frac_len == 0 || frac_len > 9 {
+            return false;
+        }
+    }
+    match b.get(pos) {
+        Some(b'Z') => pos + 1 == b.len(),
+        Some(b'+' | b'-') => {
+            if pos + 6 != b.len() || b[pos + 3] != b':' {
+                return false;
+            }
+            let Some(oh) = parse_u32(&b[pos + 1..pos + 3]) else { return false };
+            let Some(om) = parse_u32(&b[pos + 4..pos + 6]) else { return false };
+            oh <= 23 && om <= 59
+        }
+        _ => false,
+    }
 }
 
 impl GoalStatus {

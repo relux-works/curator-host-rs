@@ -135,7 +135,9 @@ async fn f01_f04_f05_self_token_check_cmd_env_scrub_and_model_locked() -> TestRe
     );
     assert!(!marker.exists(), "self_token check_cmd executed marker");
 
-    // Positive control: self_token goal without check_cmd succeeds.
+    // Positive control: self_token goal without check_cmd succeeds, and
+    // self_token can pause & resume its OWN self_goal even in locked mode,
+    // while external caller without self_token fails closed (`access_locked`).
     let safe_self = GoalControl {
         objective: "safe self goal".into(),
         ..Default::default()
@@ -147,6 +149,27 @@ async fn f01_f04_f05_self_token_check_cmd_env_scrub_and_model_locked() -> TestRe
     .await?;
     assert_eq!(ok.code, "ok");
     assert!(ok.state.goal.as_ref().is_some_and(|g| g.spec.self_goal));
+    assert_eq!(
+        call(&c_locked, "goal.pause", |_| {}).await?.code,
+        "access_locked"
+    );
+    assert_eq!(
+        call(&c_locked, "goal.resume", |_| {}).await?.code,
+        "access_locked"
+    );
+    let self_paused = call(&c_locked, "goal.pause", |r| {
+        r.self_token = token.into();
+        r.reason = "self pause".into();
+    })
+    .await?;
+    assert_eq!(self_paused.code, "ok");
+    assert!(self_paused.state.goal.as_ref().is_some_and(|g| g.paused));
+    let self_resumed = call(&c_locked, "goal.resume", |r| {
+        r.self_token = token.into();
+    })
+    .await?;
+    assert_eq!(self_resumed.code, "ok");
+    assert!(self_resumed.state.goal.as_ref().is_some_and(|g| !g.paused));
 
     // F-04: model.set and model.revert refused in locked mode.
     let mctrl = ModelSwitchControl {
@@ -221,9 +244,27 @@ async fn f01_f04_f05_self_token_check_cmd_env_scrub_and_model_locked() -> TestRe
     assert_eq!(set_op.code, "ok");
     assert!(set_op.state.goal.as_ref().is_some_and(|g| !g.spec.self_goal));
 
-    // F-05 negative: self_token cannot clear or overwrite active external goal.
+    // F-05 negative: self_token cannot clear, overwrite, pause, or resume
+    // active external goal — AND when the operator pauses an external goal,
+    // self_token cannot invoke `goal.advance` (neither running `check_cmd`
+    // nor advancing/clearing the hold indirectly!).
     assert_eq!(
         call(&c_local, "goal.clear", |r| r.self_token = token.into())
+            .await?
+            .code,
+        "access_locked"
+    );
+    assert_eq!(
+        call(&c_local, "goal.pause", |r| {
+            r.self_token = token.into();
+            r.reason = "unauthorized".into();
+        })
+        .await?
+        .code,
+        "access_locked"
+    );
+    assert_eq!(
+        call(&c_local, "goal.resume", |r| r.self_token = token.into())
             .await?
             .code,
         "access_locked"
@@ -240,6 +281,31 @@ async fn f01_f04_f05_self_token_check_cmd_env_scrub_and_model_locked() -> TestRe
         .code,
         "access_locked"
     );
+    // Operator pauses external goal -> self_token `goal.advance` MUST fail closed
+    // with `access_locked` BEFORE executing `check_cmd`.
+    assert_eq!(
+        call(&c_local, "goal.pause", |r| r.reason = "operator hold".into())
+            .await?
+            .code,
+        "ok"
+    );
+    assert_eq!(
+        call(&c_local, "goal.advance", |r| r.self_token = token.into())
+            .await?
+            .code,
+        "access_locked"
+    );
+    assert!(
+        !check_env_out.exists(),
+        "self_token advance on paused operator goal must not run check_cmd"
+    );
+    assert_eq!(
+        call(&c_local, "goal.resume", |r| r.self_token = token.into())
+            .await?
+            .code,
+        "access_locked"
+    );
+    assert_eq!(call(&c_local, "goal.resume", |_| {}).await?.code, "ok");
     assert_eq!(
         status(&c_local)
             .await?

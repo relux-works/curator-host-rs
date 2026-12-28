@@ -190,6 +190,7 @@ fn summary(p: &SessionProbe, runner_alive: bool) -> Option<SessionSummary> {
         epoch: s.epoch,
         bg_children: s.background_work,
         goal_status: s.goal.as_ref().map(|g| g.state),
+        goal_paused: s.goal.as_ref().is_some_and(|g| g.paused),
         goal_objective: s
             .goal
             .as_ref()
@@ -1984,6 +1985,7 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
         b.push_str("- Tier 1: `curator-host wait` receives queued prompts out-of-band over `host.sock` with atomic ACK.\n");
         b.push_str("- Tier 2: in `interactive` mode, reminders, WakeHooks and nudges wait in `PendingInteractive` until the input box is empty.\n");
         b.push_str("- Preemption: `curator-host enqueue --urgent [--interrupt]` prioritizes urgent notices.\n");
+        b.push_str("- Goal: `curator-host goal set|status|pause [--reason TEXT]|resume|advance|complete|clear`.\n");
         return b;
     };
     let f = s.features.clone().unwrap_or_default();
@@ -2035,6 +2037,11 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
                 "- **Goal**: `{}` (completed, step {}/{}): {}\n",
                 goal.state, step_num, total, objective
             ));
+        } else if goal.paused {
+            b.push_str(&format!(
+                "- **Goal**: `{}` (paused, step {}/{}): {}\n",
+                goal.state, step_num, total, objective
+            ));
         } else {
             b.push_str(&format!(
                 "- **Goal**: `{}` step {}/{}: {}\n",
@@ -2054,6 +2061,7 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
         b.push_str("- Tier 2: in `interactive` mode, reminders, WakeHooks and nudges wait in `PendingInteractive` until the input box is empty.\n");
     }
     b.push_str("- Preemption: `curator-host enqueue --urgent [--interrupt]` prioritizes urgent notices.\n");
+    b.push_str("- Goal: `curator-host goal set|status|pause [--reason TEXT]|resume|advance|complete|clear`.\n");
     b.push_str("- Headless: notices are delivered through the runner in monotonic sequence order.\n");
     b
 }
@@ -3308,6 +3316,22 @@ mod tests {
         let g_done = render_guide(Some(&make_state(2, WireGoalState::Satisfied, true)), Path::new("/tmp"), "seat-a");
         assert!(g_done.contains("- **Goal**: `satisfied` (completed, step 3/3): GAMMA_STEP_THREE\n"), "{g_done}");
         assert!(!g_done.contains("ALPHA_STEP_ONE"), "completed must not print stale step 1: {g_done}");
+
+        let mut paused_st = make_state(1, WireGoalState::Active, false);
+        if let Some(g) = paused_st.goal.as_mut() {
+            g.paused = true;
+            g.paused_at = "2026-12-28T05:00:00Z".into();
+            g.pause_reason = "INJECTED_REASON_SHOULD_NOT_RENDER".into();
+        }
+        let g_paused = render_guide(Some(&paused_st), Path::new("/tmp"), "seat-a");
+        assert!(
+            g_paused.contains("- **Goal**: `active` (paused, step 2/3): BETA_STEP_TWO\n"),
+            "{g_paused}"
+        );
+        assert!(
+            !g_paused.contains("INJECTED_REASON_SHOULD_NOT_RENDER"),
+            "ops::render_guide must omit raw pause_reason: {g_paused}"
+        );
 
         // Negative / edge control: empty steps and out-of-bounds active index fall back cleanly without panic.
         let empty_steps = State {

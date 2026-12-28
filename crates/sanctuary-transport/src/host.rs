@@ -187,6 +187,15 @@ struct ActiveDeliveryClaim {
 /// The unique right to settle or release an active delivery claim.
 pub(crate) struct DeliveryClaimToken(u64);
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredGoalStalled {
+    goal_id: String,
+    generation: u64,
+    reminders_dispatched: bool,
+}
+
+type GoalStalledDispatched = (String, u64, HashSet<(String, u64)>);
+
 #[derive(Clone, Copy)]
 enum GoalAuthority {
     SelfToken,
@@ -267,7 +276,12 @@ pub(crate) struct Inner {
     last_starvation_persist: Option<Instant>,
     starvation_escalation_inflight: Option<String>,
     starvation_sat_nonce: u64,
-    hooks_inflight: HashSet<String>,
+    hooks_inflight: HashMap<String, u64>,
+    hook_inflight_seq: u64,
+    /// In-flight goal-event hook deliveries (`inflight_token -> (hook_id, trigger_key)`)
+    /// retained across `goal.clear` / replacement until hook settlement or
+    /// cancellation so ACP restart budget stays reserved (`HS-RSHELL-020`).
+    goal_event_hooks_inflight: HashMap<u64, (String, String)>,
     /// Monotonic per-id hook generation, bumped by every external
     /// `hook.add` / removed by `hook.remove` / `hook.clear`. An in-flight
     /// delivery settles only the generation it was fired for, so a hook
@@ -279,11 +293,22 @@ pub(crate) struct Inner {
     background: i64,
     last_descendant_poll: Option<Instant>,
     last_descendant_pid: i64,
+    descendant_obs_gen: u64,
+    descendant_sample: Option<(u64, u64, i64)>,
     idle_since: Option<Instant>,
+    goal_idle_since: Option<Instant>,
+    goal_idle_episode: u64,
+    goal_supervision_epoch: u64,
     last_nudge: Option<Instant>,
+    deferred_goal_stalled: Option<DeferredGoalStalled>,
+    /// Per-`(goal_id, generation)` set of `(hook_id, hook_gen)` destinations
+    /// already dispatched for `goal_stalled`, preventing infinite retries on
+    /// permanent failure and duplicate delivery on multi-event hooks while
+    /// permitting retry strictly for occupied or freeze-interrupted hooks.
+    goal_stalled_dispatched: Option<GoalStalledDispatched>,
     runner_writes: i64,
     check_running: bool,
-    check_result: Option<(GoalTag, bool, String)>,
+    check_result: Option<(GoalTag, u64, u64, u64, bool, String)>,
     pub attach_active: bool,
     program_status: Option<sanctuary_wire::ProgramStatus>,
     program_status_from_child: bool,
@@ -551,6 +576,115 @@ struct UnstuckBinding {
 const UNSTUCK_SOURCE_PREFIX: &str = "unstuck:";
 
 impl Inner {
+    fn clear_goal_idle_baseline(&mut self) {
+        self.goal_idle_since = None;
+        self.check_result = None;
+        self.goal_idle_episode = self.goal_idle_episode.saturating_add(1);
+    }
+
+    fn invalidate_descendant_sample(&mut self) {
+        self.descendant_obs_gen = self.descendant_obs_gen.saturating_add(1);
+        self.descendant_sample = None;
+        self.last_descendant_poll = None;
+        self.last_descendant_pid = 0;
+    }
+
+    fn reserve_hook_inflight(
+        &mut self,
+        hook_id: &str,
+        event: &str,
+        trigger_key: &str,
+    ) -> Option<u64> {
+        if self.hooks_inflight.contains_key(hook_id) {
+            return None;
+        }
+        let mut next = self.hook_inflight_seq.wrapping_add(1);
+        if next == 0 {
+            next = 1;
+        }
+        self.hook_inflight_seq = next;
+        self.hooks_inflight.insert(hook_id.to_owned(), next);
+        if matches!(event, "goal_step" | "goal_completed" | "goal_stalled") {
+            self.goal_event_hooks_inflight
+                .insert(next, (hook_id.to_owned(), trigger_key.to_owned()));
+        }
+        Some(next)
+    }
+
+    fn release_hook_inflight(&mut self, hook_id: &str, token: u64) {
+        if self.hooks_inflight.get(hook_id).copied() == Some(token) {
+            self.hooks_inflight.remove(hook_id);
+        }
+        self.goal_event_hooks_inflight.remove(&token);
+    }
+
+    fn is_goal_stalled_dispatched(
+        &self,
+        goal_id: &str,
+        goal_gen: u64,
+        hook_id: &str,
+        hook_gen: u64,
+    ) -> bool {
+        self.goal_stalled_dispatched
+            .as_ref()
+            .is_some_and(|(gid, ggen, set)| {
+                gid == goal_id
+                    && *ggen == goal_gen
+                    && set.contains(&(hook_id.to_owned(), hook_gen))
+            })
+    }
+
+    fn record_goal_stalled_dispatched(
+        &mut self,
+        goal_id: &str,
+        goal_gen: u64,
+        hook_id: &str,
+        hook_gen: u64,
+    ) {
+        let same = self
+            .goal_stalled_dispatched
+            .as_ref()
+            .is_some_and(|(gid, ggen, _)| gid == goal_id && *ggen == goal_gen);
+        if !same {
+            self.goal_stalled_dispatched = Some((goal_id.to_owned(), goal_gen, HashSet::new()));
+        }
+        if let Some((_, _, set)) = self.goal_stalled_dispatched.as_mut() {
+            set.insert((hook_id.to_owned(), hook_gen));
+        }
+    }
+
+    fn clear_goal_stalled_dispatched_hook(
+        &mut self,
+        goal_id: &str,
+        goal_gen: u64,
+        hook_id: &str,
+        hook_gen: u64,
+    ) {
+        if let Some((gid, ggen, set)) = self.goal_stalled_dispatched.as_mut()
+            && gid == goal_id
+            && *ggen == goal_gen
+        {
+            set.remove(&(hook_id.to_owned(), hook_gen));
+        }
+    }
+
+    fn reconstruct_restart_last_nudge(&mut self, now_mono: Instant, _now_wall_ms: u64) {
+        let Some(goal) = self.state.goal.as_ref() else {
+            return;
+        };
+        if goal.state != WireGoalState::Active
+            || goal.last_nudge_at.is_empty()
+            || goal.last_nudge_at == GO_ZERO_TIME
+        {
+            return;
+        }
+        // Wall-clock timestamps cannot reliably establish monotonic elapsed
+        // time across restarts (slow pre-rename writes, whole-second truncation,
+        // or NTP forward clock jumps). Always restore a full monotonic cooldown
+        // interval whenever a prior nudge was recorded (`HS-RSHELL-020`).
+        self.last_nudge = Some(now_mono);
+    }
+
     fn unstuck_counters(&self) -> UnstuckCounters {
         UnstuckCounters {
             workload_epoch: self.workload_epoch,
@@ -863,6 +997,7 @@ impl Inner {
             }
             self.prune_tracking();
         }
+        self.reconstruct_restart_last_nudge(now_mono, now_wall_ms);
         Ok(())
     }
 
@@ -979,6 +1114,11 @@ pub(crate) struct Host {
     runner_exited: Mutex<Option<watch::Receiver<bool>>>,
     interactive_gen_tx: watch::Sender<u64>,
     pub wake: Notify,
+    pub ticker_wake: Notify,
+    /// Synchronous mutex serializing goal mutations and automatic goal nudges
+    /// strictly outside `inner -> store` (NEVER held across `.await`, NEVER
+    /// re-entered; total order `goal_op_lock -> inner -> store`).
+    goal_op_lock: Mutex<()>,
     shutdown_tx: watch::Sender<bool>,
     unstuck: Mutex<Engine>,
     input_guard: Mutex<unstuck::InputGuardEngine>,
@@ -1027,6 +1167,14 @@ pub(crate) struct Host {
     /// `SessionStore::write` call site inside `commit_transition`.
     #[cfg(test)]
     inject_next_write_error: Mutex<Option<StoreError>>,
+    /// Test-only deterministic descendant scan failure injector checked at the
+    /// exact `try_descendant_pids` site inside `tick`.
+    #[cfg(test)]
+    inject_next_descendant_scan_error: std::sync::atomic::AtomicBool,
+    /// Optional test barrier invoked inside `Host::tick` after the descendant
+    /// scan completes and BEFORE acquiring `self.lock()` to publish the sample.
+    #[cfg(test)]
+    descendant_scan_barrier: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
 }
 
 struct FreezeIntentGuard<'a> {
@@ -1396,12 +1544,137 @@ fn goal_origin_is_obsolete(goal: Option<&GoalStatus>, origin: &InternalNoticeOri
     {
         return true;
     }
+    if origin.kind == "goal_nudge" && (origin.invalidated || goal.paused) {
+        return true;
+    }
     if goal.spec.id != origin.origin_id || goal.generation != origin.generation {
         return true;
     }
     origin
         .step_index
         .is_some_and(|idx| idx != goal.current_index)
+}
+
+fn item_has_durable_submit_uncertain_marker(s: &State, item: &InteractiveQueueItem) -> bool {
+    s.pending_pty_submit
+        .iter()
+        .chain(s.pending_pty_submits.iter())
+        .any(|sub| {
+            sub.phase.is_submit_uncertain()
+                && sub
+                    .items
+                    .iter()
+                    .any(|entry| pending_submit_item_matches(entry, item))
+        })
+}
+
+fn item_has_durable_pasted_marker(s: &State, item: &InteractiveQueueItem) -> bool {
+    s.pending_pty_submit
+        .iter()
+        .chain(s.pending_pty_submits.iter())
+        .any(|sub| {
+            sub.phase.is_pasted()
+                && sub
+                    .items
+                    .iter()
+                    .any(|entry| pending_submit_item_matches(entry, item))
+        })
+}
+
+/// Returns `true` iff `item` is an obsolete `"goal_nudge"` with a proven
+/// paste-only (`PendingSubmitPhase::Pasted`) marker, ZERO `Submit`/`LegacyOmitted`
+/// durable markers, ZERO active claim, ZERO `acp_inflight`, ZERO
+/// `exclusive_consumer.active_turn_id`, and NOT in `submit_uncertain`.
+fn is_proven_paste_only_obsolete_nudge(
+    s: &State,
+    item: &InteractiveQueueItem,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    submit_uncertain: &HashSet<String>,
+) -> bool {
+    let Some(origin) = item.internal_origin.as_ref() else {
+        return false;
+    };
+    if origin.kind != "goal_nudge" || !goal_origin_is_obsolete(s.goal.as_ref(), origin) {
+        return false;
+    }
+    if submit_uncertain.contains(&item.id)
+        || active_claim.is_some_and(|claim| {
+            claim
+                .items
+                .iter()
+                .any(|(id, rev)| id == &item.id && (*rev == 0 || *rev == item.rev))
+        })
+        || s.acp_inflight.as_ref().is_some_and(|t| {
+            t.item_id == item.id && t.item_rev == item.rev && t.source == item.source
+        })
+        || s.exclusive_consumer.as_ref().is_some_and(|ec| {
+            !ec.active_turn_id.is_empty()
+                && ec.active_turn_id == item.id
+                && (ec.active_turn_rev == 0 || ec.active_turn_rev == item.rev)
+        })
+    {
+        return false;
+    }
+    item_has_durable_pasted_marker(s, item) && !item_has_durable_submit_uncertain_marker(s, item)
+}
+
+/// Removes proven paste-only obsolete `"goal_nudge"` items (whose Enter was
+/// definitely never committed and whose claim has ended) from `pending_interactive`
+/// and from matching `Pasted` marker item lists, strictly preserving any
+/// co-batched unrelated `Pasted` items and all `Submit`/`LegacyOmitted` markers.
+fn cleanup_proven_paste_only_obsolete_nudges(
+    s: &mut State,
+    active_claim: Option<&ActiveDeliveryClaim>,
+    submit_uncertain: &HashSet<String>,
+    first_pending_origin: &HashMap<String, (Instant, u64)>,
+    now_mono: Instant,
+    now_wall_ms: u64,
+) -> usize {
+    let victims: Vec<InteractiveQueueItem> = s
+        .pending_interactive
+        .iter()
+        .filter(|item| is_proven_paste_only_obsolete_nudge(s, item, active_claim, submit_uncertain))
+        .cloned()
+        .collect();
+    if victims.is_empty() {
+        return 0;
+    }
+    let victim_keys: HashSet<(String, u64)> = victims
+        .iter()
+        .map(|item| (item.id.clone(), item.rev))
+        .collect();
+    s.pending_interactive
+        .make_mut()
+        .retain(|item| !victim_keys.contains(&(item.id.clone(), item.rev)));
+    let strip_marker = |sub: &mut PendingPtySubmit| {
+        if sub.phase.is_pasted() {
+            sub.items.retain(|entry| {
+                !victims
+                    .iter()
+                    .any(|victim| pending_submit_item_matches(entry, victim))
+            });
+        }
+    };
+    if let Some(legacy) = s.pending_pty_submit.as_mut() {
+        strip_marker(legacy);
+        if legacy.phase.is_pasted() && legacy.items.is_empty() {
+            s.pending_pty_submit = None;
+        }
+    }
+    for sub in &mut s.pending_pty_submits {
+        strip_marker(sub);
+    }
+    s.pending_pty_submits
+        .retain(|sub| !(sub.phase.is_pasted() && sub.items.is_empty()));
+    prune_stale_pending_submits(s);
+    reconcile_starvation_after_interactive_prune(
+        s,
+        active_claim,
+        first_pending_origin,
+        now_mono,
+        now_wall_ms,
+    );
+    victims.len()
 }
 
 fn internal_origin_is_obsolete_in_state(
@@ -1436,6 +1709,7 @@ fn internal_origin_is_obsolete_for_enqueue(s: &State, origin: &InternalNoticeOri
 /// when surviving items remain starved.
 fn reconcile_starvation_after_interactive_prune(
     s: &mut State,
+    active_claim: Option<&ActiveDeliveryClaim>,
     first_pending_origin: &HashMap<String, (Instant, u64)>,
     now_mono: Instant,
     now_wall_ms: u64,
@@ -1444,16 +1718,25 @@ fn reconcile_starvation_after_interactive_prune(
         s.starvation = None;
         return;
     }
+    let active_acp = active_claim
+        .is_some_and(|c| c.kind == ClaimKind::Acp)
+        .then_some(s.acp_inflight.as_ref())
+        .flatten()
+        .map(|t| (t.item_id.as_str(), t.item_rev));
     let needs_rebind = s.starvation.as_ref().is_some_and(|finding| {
-        !s.pending_interactive
-            .iter()
-            .any(|i| i.id == finding.oldest_item_id)
+        !s.pending_interactive.iter().any(|i| {
+            i.id == finding.oldest_item_id
+                && !active_acp.is_some_and(|(id, rev)| id == i.id && rev == i.rev)
+        })
     });
     if !needs_rebind {
         return;
     }
     let mut best: Option<(String, u64)> = None;
     for item in s.pending_interactive.iter() {
+        if active_acp.is_some_and(|(id, rev)| id == item.id && rev == item.rev) {
+            continue;
+        }
         let age = if let Some((anchor, prior_ms)) = first_pending_origin.get(&item.id) {
             let delta = u64::try_from(now_mono.saturating_duration_since(*anchor).as_millis())
                 .unwrap_or(u64::MAX);
@@ -1514,6 +1797,7 @@ fn suppress_obsolete_interactive_with_claim(
         prune_stale_pending_submits(s);
         reconcile_starvation_after_interactive_prune(
             s,
+            active_claim,
             first_pending_origin,
             now_mono,
             now_wall_ms,
@@ -1591,9 +1875,18 @@ fn suppress_obsolete_queued(
 
 fn suppress_obsolete_goal_notices(inner: &Inner, s: &mut State) -> Result<usize, TransportError> {
     let goal = s.goal.clone();
-    suppress_obsolete_queued(inner, s, |origin| {
+    let suppressed = suppress_obsolete_queued(inner, s, |origin| {
         goal_origin_is_obsolete(goal.as_ref(), origin)
-    })
+    })?;
+    let cleaned_pasted = cleanup_proven_paste_only_obsolete_nudges(
+        s,
+        inner.active_claim.as_ref(),
+        &inner.submit_uncertain_items,
+        &inner.first_pending_origin,
+        Instant::now(),
+        util::now_ms(),
+    );
+    Ok(suppressed + cleaned_pasted)
 }
 
 fn suppress_obsolete_reminder_notices(
@@ -1774,6 +2067,14 @@ fn reconcile_unprotected_interactive_in_state(
         now_wall_ms,
         |origin| internal_origin_is_obsolete_in_state(goal.as_ref(), origin),
     );
+    let cleaned_pasted = cleanup_proven_paste_only_obsolete_nudges(
+        s,
+        active_claim,
+        submit_uncertain,
+        first_pending_origin,
+        now_mono,
+        now_wall_ms,
+    );
     let merged_keyed =
         reconcile_keyed_duplicates_in_state(s, active_claim, uncertain, submit_uncertain, out_merged);
     let merged_rem = reconcile_interactive_reminder_duplicates_in_state(
@@ -1783,7 +2084,7 @@ fn reconcile_unprotected_interactive_in_state(
         submit_uncertain,
         out_merged,
     );
-    removed > 0 || merged_keyed || merged_rem
+    removed > 0 || cleaned_pasted > 0 || merged_keyed || merged_rem
 }
 
 fn settle_reminder_in_state(
@@ -2031,6 +2332,7 @@ fn starvation_notice_id(execution: &str, episode_id: u64, discriminator: &str) -
 
 enum HookAttemptError {
     Cancelled,
+    LocalFrozen,
     Failed(String),
 }
 
@@ -2040,6 +2342,10 @@ enum CommitKind {
     Mandatory,
     /// Admission transition enforcing prospective ACP dual-SID budget + promotion reservation.
     Admission,
+    /// Goal mutation transition (`goal.pause`, `goal.advance`, failed-predicate
+    /// persistence) enforcing prospective ACP restart budget on ACP seats even
+    /// when raw serialized size shrinks due to pruned starvation findings (`HS-RSHELL-020`).
+    GoalAdmission,
     /// ACP immediate-promotion transition consuming an already-reserved promotion
     /// slot without double-reserving a second human promotion (`DIR-264` Gate-2 P1).
     AcpPromote,
@@ -2663,6 +2969,7 @@ impl Host {
         {
             let mut inner = self.lock();
             inner.acp_retiring = true;
+            inner.clear_goal_idle_baseline();
             for n in inner.waiters.values() {
                 n.notify_one();
             }
@@ -3245,6 +3552,8 @@ impl Host {
         {
             let mut inner = self.lock();
             inner.workload_epoch = inner.workload_epoch.wrapping_add(1);
+            inner.invalidate_descendant_sample();
+            inner.clear_goal_idle_baseline();
             inner.last_unstuck = None;
             inner.last_prompt = None;
             inner.revoke_pty_claim();
@@ -3322,6 +3631,11 @@ fn hook_matches_starvation_event(hook: &WakeHook) -> bool {
     (hook_state(hook).event_mask & event_bit("intervention_needed")) != 0
 }
 
+fn hook_matches_goal_event(hook: &WakeHook) -> bool {
+    let mask = hook_state(hook).event_mask;
+    (mask & (event_bit("goal_step") | event_bit("goal_completed") | event_bit("goal_stalled"))) != 0
+}
+
 fn interactive_queue_accounting_bytes(q: &[InteractiveQueueItem]) -> usize {
     q.iter()
         .fold(0usize, |acc, e| {
@@ -3334,6 +3648,26 @@ fn acp_prospective_fits_admission_budget_inner(
     next: &State,
     project_starvation: bool,
     reserve_promotion: bool,
+) -> bool {
+    acp_prospective_fits_admission_budget_with_hooks(
+        next,
+        project_starvation,
+        reserve_promotion,
+        reserve_promotion,
+        false,
+        None,
+        None,
+    )
+}
+
+fn acp_prospective_fits_admission_budget_with_hooks(
+    next: &State,
+    project_starvation: bool,
+    reserve_promotion: bool,
+    reserve_goal_hooks: bool,
+    reserve_terminal_goal_hooks: bool,
+    inflight_goal_hooks: Option<&HashMap<u64, (String, String)>>,
+    deferred_goal_stalled: Option<&DeferredGoalStalled>,
 ) -> bool {
     if reserve_promotion
         && interactive_queue_accounting_bytes(&next.pending_interactive) > MAX_PENDING_BYTES
@@ -3472,6 +3806,74 @@ fn acp_prospective_fits_admission_budget_inner(
     } else if let Some(finding) = prospective.starvation.as_mut() {
         finding.oldest_age_ms = u64::MAX;
     }
+    if project_starvation
+        && reserve_promotion
+        && let Some(g) = prospective
+            .goal
+            .as_mut()
+            .filter(|g| g.state == WireGoalState::Active && !g.completed)
+    {
+        // Reserve worst-case `GoalStatus` growth for active goals transitioning
+        // to terminal states (`CompleteGoal` -> `satisfied` + `"completed":true`
+        // [skip_serializing_if = is_zero], `EmitStalled` `Mandatory` -> `exhausted`),
+        // keeping `"false"` (5 B > `"true"` 4 B) for always-serialized
+        // `predicate_satisfied` so neither completion nor mandatory stall exhaustion
+        // can overflow restart headroom on an ACP seat (`HS-RSHELL-020`).
+        g.state = WireGoalState::Satisfied;
+        g.completed = true;
+        g.predicate_satisfied = false;
+        g.nudges_sent = g.nudges_sent.max(g.spec.max_nudges);
+        g.current_index = g
+            .current_index
+            .max(i64::try_from(g.steps.len()).unwrap_or(i64::MAX));
+        keep_longer_go_json(&mut g.last_nudge_at, "2026-12-27T00:00:00.000000000Z");
+        for step in g.steps.make_mut().iter_mut() {
+            step.state = Some(WireGoalStepState::Satisfied);
+        }
+    }
+    if project_starvation && reserve_goal_hooks && features(&prospective).wake_hooks {
+        let worst_ts = "2026-12-27T00:00:00.000000000Z";
+        let worst_err = "e".repeat(ACP_MAX_ESCALATION_ERROR_JSON_BYTES);
+        let goal_needs_hook_reserve = next.goal.as_ref().and_then(|g| {
+            let active = g.state == WireGoalState::Active && !g.completed;
+            let deferred_stalled = deferred_goal_stalled
+                .is_some_and(|d| d.goal_id == g.spec.id && d.generation == g.generation);
+            (active || reserve_terminal_goal_hooks || deferred_stalled).then(|| g.spec.id.clone())
+        });
+        if let Some(goal_id) = goal_needs_hook_reserve {
+            let worst_goal_key = [
+                format!("goal_completed:{goal_id}"),
+                format!("goal_stalled:{goal_id}"),
+                format!("goal_step:{goal_id}:{}", u64::MAX),
+            ]
+            .into_iter()
+            .max_by_key(|k| go_json_encoded_len(k))
+            .unwrap_or_default();
+            for h in prospective.wake_hooks.make_mut().iter_mut() {
+                if hook_matches_goal_event(h) {
+                    h.fired_count = i64::MAX;
+                    keep_longer_go_json(&mut h.last_fired_at, worst_ts);
+                    keep_longer_go_json(&mut h.last_trigger_key, &worst_goal_key);
+                    keep_longer_go_json(&mut h.last_delivery_error, &worst_err);
+                }
+            }
+        }
+        // Retain worst-case receipt reservations for any goal-event hook
+        // delivery still in flight even after `goal.clear` / replacement until
+        // hook settlement or cancellation (`HS-RSHELL-020`).
+        if let Some(inflight) = inflight_goal_hooks {
+            for (hook_id, trigger_key) in inflight.values() {
+                for h in prospective.wake_hooks.make_mut().iter_mut() {
+                    if h.id == *hook_id {
+                        h.fired_count = i64::MAX;
+                        keep_longer_go_json(&mut h.last_fired_at, worst_ts);
+                        keep_longer_go_json(&mut h.last_trigger_key, trigger_key);
+                        keep_longer_go_json(&mut h.last_delivery_error, &worst_err);
+                    }
+                }
+            }
+        }
+    }
     prospective.acp_inflight = Some(AcpInflightTurn {
         item_id: worst_id,
         item_rev: u64::MAX,
@@ -3484,6 +3886,7 @@ fn acp_prospective_fits_admission_budget_inner(
 }
 
 impl Host {
+    #[cfg(test)]
     fn acp_prospective_fits_admission_budget(next: &State) -> bool {
         acp_prospective_fits_admission_budget_inner(next, true, true)
     }
@@ -3556,18 +3959,48 @@ impl Host {
                 next.background_work = 0;
                 next.program_status = None;
                 let fits = compact_applied_to_fit(&mut next);
-                if matches!(kind, CommitKind::Admission | CommitKind::AcpPromote) {
+                if matches!(
+                    kind,
+                    CommitKind::Admission | CommitKind::GoalAdmission | CommitKind::AcpPromote
+                ) {
                     if !fits {
                         return Err(StoreError::StateCapacityExceeded.into());
                     }
                     // Exact serialized preflight for durable `State.acp_session_id`
-                    // + `State.acp_inflight` metadata. `CommitKind::Admission` reserves
-                    // 47 B for a future promotion; `CommitKind::AcpPromote` consumes an
-                    // existing reservation without double-reserving (`DIR-264` Gate-2 P1).
-                    let fits_budget = if kind == CommitKind::Admission {
-                        Self::acp_prospective_fits_admission_budget(&next)
+                    // + `State.acp_inflight` metadata. `CommitKind::Admission` and
+                    // `CommitKind::GoalAdmission` reserve 47 B for a future promotion
+                    // (plus goal-event hook receipts when `goal.is_some()`);
+                    // `CommitKind::AcpPromote` consumes an existing reservation
+                    // without double-reserving (`HS-RSHELL-020`).
+                    let transitioning_terminal_goal = inner
+                        .state
+                        .goal
+                        .as_ref()
+                        .is_some_and(|g| g.state == WireGoalState::Active && !g.completed)
+                        && next
+                            .goal
+                            .as_ref()
+                            .is_some_and(|g| g.completed || g.state != WireGoalState::Active);
+                    let fits_budget = if matches!(kind, CommitKind::Admission | CommitKind::GoalAdmission) {
+                        acp_prospective_fits_admission_budget_with_hooks(
+                            &next,
+                            true,
+                            true,
+                            true,
+                            transitioning_terminal_goal,
+                            Some(&inner.goal_event_hooks_inflight),
+                            inner.deferred_goal_stalled.as_ref(),
+                        )
                     } else {
-                        acp_prospective_fits_admission_budget_inner(&next, true, false)
+                        acp_prospective_fits_admission_budget_with_hooks(
+                            &next,
+                            true,
+                            false,
+                            true,
+                            transitioning_terminal_goal,
+                            Some(&inner.goal_event_hooks_inflight),
+                            inner.deferred_goal_stalled.as_ref(),
+                        )
                     };
                     if next.mode == Some(WireMode::Interactive)
                         && next.interactive_backend == Some(WireInteractiveBackend::Acp)
@@ -3639,7 +4072,25 @@ impl Host {
                                 inner.bump_native_input_epoch_locked();
                             }
                         }
+                        let was_frozen = inner.state.frozen;
                         inner.state = next;
+                        // Atomically invalidate automatic goal quiescence
+                        // baseline & bump `goal_idle_episode` inside the exact
+                        // publication lock whenever busy work, queued records/
+                        // items, freeze, or unfreeze commits (`HS-RSHELL-020`).
+                        let breaks_goal_quiescence = inner.state.input_state
+                            != Some(WireInputState::Idle)
+                            || !inner.state.pending_interactive.is_empty()
+                            || inner
+                                .state
+                                .records
+                                .iter()
+                                .any(|r| r.state != WireRecordState::Applied)
+                            || inner.state.frozen
+                            || was_frozen != inner.state.frozen;
+                        if breaks_goal_quiescence {
+                            inner.clear_goal_idle_baseline();
+                        }
                         publish(&mut inner, &out);
                         let claim_changed = inner
                             .active_claim
@@ -3739,6 +4190,25 @@ impl Host {
         cfg: HostConfig,
         store: SessionStore,
         prior: Option<State>,
+    ) -> Result<Arc<Self>, TransportError> {
+        Self::new_inner(cfg, store, prior, self_token_from_env())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_self_token(
+        cfg: HostConfig,
+        store: SessionStore,
+        prior: Option<State>,
+        self_token: Option<String>,
+    ) -> Result<Arc<Self>, TransportError> {
+        Self::new_inner(cfg, store, prior, self_token.map(Zeroizing::new))
+    }
+
+    fn new_inner(
+        cfg: HostConfig,
+        store: SessionStore,
+        prior: Option<State>,
+        self_token: Option<Zeroizing<String>>,
     ) -> Result<Arc<Self>, TransportError> {
         let global = sanctuary_store::load_global_config(&cfg.home_dir)?;
         let notice_mode = match cfg.notice_mode.as_str() {
@@ -3922,6 +4392,8 @@ impl Host {
             runner_exited: Mutex::new(None),
             interactive_gen_tx,
             wake: Notify::new(),
+            ticker_wake: Notify::new(),
+            goal_op_lock: Mutex::new(()),
             shutdown_tx,
             unstuck: Mutex::new(unstuck),
             input_guard: Mutex::new(input_guard),
@@ -3930,7 +4402,7 @@ impl Host {
             ingress_mgr: tokio::sync::Mutex::new(None),
             quarantine_io: tokio::sync::Mutex::new(()),
             mode_freeze_lock: tokio::sync::Mutex::new(()),
-            self_token: self_token_from_env(),
+            self_token,
             tls_host_public_key: std::sync::OnceLock::new(),
             keyed_id_seq: std::sync::atomic::AtomicU64::new(0),
             acp_transcript: Arc::new(AcpTranscript::new()),
@@ -3943,6 +4415,10 @@ impl Host {
             acp_human_seq: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
             inject_next_write_error: Mutex::new(None),
+            #[cfg(test)]
+            inject_next_descendant_scan_error: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            descendant_scan_barrier: std::sync::Mutex::new(None),
             cfg,
         }))
     }
@@ -4119,7 +4595,11 @@ impl Host {
         let supervisor_hook = self.supervisor_hook();
         let startup_unknown = self.commit_transition(
             CommitKind::Startup,
-            |_, s| {
+            |inner, s| {
+                // Suppress obsolete `Queued` headless records & unprotected
+                // interactive notices before serving any RPCs (`HS-RSHELL-020`),
+                // strictly preserving in-flight `Unknown` records.
+                let _ = suppress_obsolete_goal_notices(inner, s)?;
                 let mut g = guard_of(s);
                 let unknown_headless = unknown_in_flight(s);
                 let unknown_total =
@@ -5066,7 +5546,7 @@ impl Host {
 
     /// Final teardown: stop workloads, release the runner, remove sockets.
     pub(crate) async fn close(&self) {
-        self.lock().acp_retiring = true;
+        self.trigger_shutdown();
         self.drain_acp_lifecycle().await;
         self.stop_ingress().await;
         if let Some(Interactive::Native(session)) = self.interactive() {
@@ -5289,7 +5769,7 @@ impl Host {
         // still active so the next queued notice is not piped prematurely into
         // a blocked stdin and timed out into `fence: unknown` (BUG-006).
         if let Some(runner_pid) = self.external_runner_pid()
-            && !util::descendant_pids(runner_pid).await.is_empty()
+            && !matches!(util::try_descendant_pids(runner_pid).await, Ok(pids) if pids.is_empty())
         {
             return Ok(false);
         }
@@ -5699,37 +6179,91 @@ impl Host {
         !self.lock().waiters.is_empty()
     }
 
-    /// Routes a host-originated prompt with exact internal origin metadata:
-    /// interactive/wait queue when active, headless record otherwise.
-    fn route_with_origin(
+    /// Atomically appends a host-originated goal notice (`goal_step` or
+    /// `goal_nudge`) into the interactive queue or headless mailbox INSIDE an
+    /// active `commit_transition` closure so goal state mutation and required
+    /// notice admission succeed or roll back together (`HS-RSHELL-020`).
+    #[allow(clippy::too_many_arguments)]
+    fn admit_goal_notice_in_state(
         &self,
-        source: &str,
-        notice: Notice,
-        urgent: bool,
-        internal_origin: Option<InternalNoticeOrigin>,
-    ) -> Result<(), TransportError> {
-        if self.interactive_active() || self.has_waiters() {
-            let prompt = if notice.prompt.is_empty() {
-                notice.reference.clone()
-            } else {
-                notice.prompt.clone()
+        inner: &Inner,
+        s: &mut State,
+        adapter: &str,
+        headless_kind: &str,
+        prompt: String,
+        origin: InternalNoticeOrigin,
+        now_rfc3339: &str,
+    ) -> Result<Option<(String, u64)>, TransportError> {
+        let route_interactive = s.mode == Some(WireMode::Interactive)
+            || inner.interactive.is_some()
+            || !inner.waiters.is_empty();
+        if route_interactive {
+            let mut id = format!("iq-{}", util::now_nanos());
+            while s.pending_interactive.iter().any(|e| e.id == id) {
+                let seq = self
+                    .keyed_id_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    .wrapping_add(1);
+                id = format!("iq-{}-{seq}", util::now_nanos());
+            }
+            let rev = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
+            s.item_rev_seq = rev;
+            let item = InteractiveQueueItem {
+                id: id.clone(),
+                source: "goal".to_owned(),
+                prompt,
+                created_at: now_rfc3339.to_owned(),
+                urgent: false,
+                interrupt: false,
+                first_pending_at: now_rfc3339.to_owned(),
+                rev,
+                coalesce_key: String::new(),
+                coalesced_count: 0,
+                internal_origin: Some(origin),
             };
-            let _ = self.enqueue_interactive_inner(
-                None,
-                source,
-                &prompt,
-                urgent,
-                false,
-                false,
-                "",
-                false,
-                internal_origin,
-                None,
-            )?;
-            Ok(())
+            let q = s.pending_interactive.make_mut();
+            q.push(item);
+            let bytes = interactive_queue_accounting_bytes(q);
+            if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
+                return Err(coded("queue_capacity_exceeded"));
+            }
+            prune_stale_pending_submits(s);
+            Ok(Some((id, rev)))
         } else {
-            self.enqueue_record_with_origin(notice, internal_origin)
-                .map(|_| ())
+            let mut notice = internal_notice(headless_kind, &prompt);
+            if s.records.iter().any(|r| r.notice.id == notice.id) {
+                let base_id = notice.id.clone();
+                while s.records.iter().any(|r| r.notice.id == notice.id) {
+                    let seq = self
+                        .keyed_id_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .wrapping_add(1);
+                    notice.id = format!("{base_id}-{seq}");
+                }
+                notice.reference = notice.id.clone();
+            }
+            validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
+            encode_adapter(adapter, &notice, &s.selection)?;
+            let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
+            let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
+            let records = s.records.make_mut();
+            for _ in 0..outcome.evicted_applied {
+                if records.first().map(|r| r.state) == Some(WireRecordState::Applied) {
+                    records.remove(0);
+                } else {
+                    return Err(coded("queue_capacity_exceeded"));
+                }
+            }
+            records.push(Record {
+                notice,
+                digest,
+                sequence: outcome.assigned_sequence,
+                state: WireRecordState::Queued,
+                internal_origin: Some(origin),
+                ..Record::default()
+            });
+            s.sequence = outcome.state.sequence;
+            Ok(None)
         }
     }
 
@@ -6734,6 +7268,11 @@ impl Host {
             .iter()
             .filter(|item| {
                 !inner.submit_uncertain_items.contains(&item.id)
+                    && !item_has_durable_submit_uncertain_marker(&inner.state, item)
+                    && !item.internal_origin.as_ref().is_some_and(|origin| {
+                        origin.kind == "goal_nudge"
+                            && goal_origin_is_obsolete(inner.state.goal.as_ref(), origin)
+                    })
                     && ((!inner.safety_poisoned && !is_acp_backend)
                         || !item.source.starts_with(UNSTUCK_SOURCE_PREFIX))
             })
@@ -6970,13 +7509,23 @@ impl Host {
             .commit_transition(
                 CommitKind::Mandatory,
                 |inner, s| {
-                    let owns = inner
+                    let released_kind = inner
                         .active_claim
                         .as_ref()
-                        .is_some_and(|claim| claim.token == token);
-                    if !owns {
-                        return Ok((false, Vec::new()));
+                        .filter(|claim| claim.token == token)
+                        .map(|claim| claim.kind);
+                    if released_kind.is_none() {
+                        return Ok((None, Vec::new()));
                     }
+                    let now_wall_ms = util::now_ms();
+                    let _ = cleanup_proven_paste_only_obsolete_nudges(
+                        s,
+                        None,
+                        &inner.submit_uncertain_items,
+                        &inner.first_pending_origin,
+                        now_mono,
+                        now_wall_ms,
+                    );
                     let mut merged = Vec::new();
                     let _ = reconcile_unprotected_interactive_in_state(
                         s,
@@ -6985,14 +7534,26 @@ impl Host {
                         &inner.submit_uncertain_items,
                         &inner.first_pending_origin,
                         now_mono,
-                        util::now_ms(),
+                        now_wall_ms,
                         &mut merged,
                     );
-                    Ok((true, merged))
+                    Ok((released_kind, merged))
                 },
-                |inner, (owns, merged)| {
-                    if *owns {
+                |inner, (released_kind, merged)| {
+                    if let Some(kind) = *released_kind {
                         inner.active_claim = None;
+                        if kind == ClaimKind::Pty {
+                            // Reconstruct durable PTY uncertainty on cancellation
+                            // before `flush_interactive` could populate in-memory sets.
+                            for item in inner.state.pending_interactive.iter() {
+                                if item_has_durable_submit_uncertain_marker(&inner.state, item) {
+                                    inner.uncertain_items.insert(item.id.clone());
+                                    inner.submit_uncertain_items.insert(item.id.clone());
+                                } else if item_has_durable_pasted_marker(&inner.state, item) {
+                                    inner.uncertain_items.insert(item.id.clone());
+                                }
+                            }
+                        }
                         if !merged.is_empty() {
                             apply_reconciled_tracking(inner, merged, now_mono);
                         }
@@ -7004,13 +7565,23 @@ impl Host {
         {
             let mut inner = self.lock();
             let mut cleared = false;
-            if inner
-                .active_claim
-                .as_ref()
-                .is_some_and(|claim| claim.token == token)
+            if let Some(claim) = inner.active_claim.as_ref()
+                && claim.token == token
             {
+                let was_pty = claim.kind == ClaimKind::Pty;
                 inner.active_claim = None;
                 cleared = true;
+                if was_pty {
+                    let inner_ref = &mut *inner;
+                    for item in inner_ref.state.pending_interactive.iter() {
+                        if item_has_durable_submit_uncertain_marker(&inner_ref.state, item) {
+                            inner_ref.uncertain_items.insert(item.id.clone());
+                            inner_ref.submit_uncertain_items.insert(item.id.clone());
+                        } else if item_has_durable_pasted_marker(&inner_ref.state, item) {
+                            inner_ref.uncertain_items.insert(item.id.clone());
+                        }
+                    }
+                }
             }
             inner.poisoned = true;
             if cleared {
@@ -7320,6 +7891,13 @@ impl Host {
                     .iter()
                     .filter(|i| {
                         !inner.uncertain_items.contains(&i.id)
+                            && !inner.submit_uncertain_items.contains(&i.id)
+                            && !item_has_durable_submit_uncertain_marker(s, i)
+                            && !item_has_durable_pasted_marker(s, i)
+                            && !i.internal_origin.as_ref().is_some_and(|origin| {
+                                origin.kind == "goal_nudge"
+                                    && goal_origin_is_obsolete(s.goal.as_ref(), origin)
+                            })
                             && (!i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
                                 || inner.unstuck_binding_current(&i.id).is_some())
                     })
@@ -7575,6 +8153,16 @@ impl Host {
                 && claimed_items.iter().all(|i| {
                     !i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
                         || inner.unstuck_binding_current(&i.id).is_some()
+                })
+                && !claimed_revs.iter().any(|(id, rev)| {
+                    s.pending_interactive
+                        .iter()
+                        .find(|item| item.id == *id && item.rev == *rev)
+                        .and_then(|item| item.internal_origin.as_ref())
+                        .is_some_and(|origin| {
+                            origin.kind == "goal_nudge"
+                                && goal_origin_is_obsolete(s.goal.as_ref(), origin)
+                        })
                 });
             if !ok {
                 for (id, _) in &claimed_revs {
@@ -7798,6 +8386,10 @@ impl Host {
                 if core::admit_delivery(guard_of(s)).is_err() {
                     return Ok(None);
                 }
+                // Irreversible ACP boundary (`HS-RSHELL-020`): suppress obsolete
+                // goal nudges BEFORE selecting the next item and committing
+                // `acp_inflight` + `input_state = Busy`.
+                let _ = suppress_obsolete_goal_notices(inner, s)?;
                 let Some(item) = s
                     .pending_interactive
                     .iter()
@@ -8014,6 +8606,7 @@ impl Host {
                 );
                 reconcile_starvation_after_interactive_prune(
                     s,
+                    None,
                     &inner.first_pending_origin,
                     now_mono,
                     now_wall,
@@ -8584,6 +9177,7 @@ impl Host {
                         apply_guard(s, g);
                         reconcile_starvation_after_interactive_prune(
                             s,
+                            None,
                             &inner.first_pending_origin,
                             now_mono,
                             now_wall,
@@ -8828,69 +9422,125 @@ impl Host {
         Ok(result)
     }
 
-    fn goal_auth(&self, token: &str) -> Result<GoalAuthority, TransportError> {
+    fn goal_auth_in_state(&self, s: &State, token: &str) -> Result<GoalAuthority, TransportError> {
         let is_self = self.verify_self(token);
-        let s = self.snapshot();
-        let f = features(&s);
+        let f = features(s);
         if is_self && f.agent_self_goals {
             return Ok(GoalAuthority::SelfToken);
         }
-        self.check_external(&s, f.external_goals)?;
+        self.check_external(s, f.external_goals)?;
         Ok(GoalAuthority::External)
     }
 
+    fn check_goal_session(
+        &self,
+        s: &State,
+        expected_session: Option<(&str, u64)>,
+    ) -> Result<(), TransportError> {
+        if self.is_shutting_down() {
+            return Err(coded("host_unavailable"));
+        }
+        if let Some((exec, epoch)) = expected_session
+            && (s.execution != exec || s.epoch != epoch)
+        {
+            return Err(coded("stale_session"));
+        }
+        Ok(())
+    }
+
+    fn sanitize_persisted_goal_reason(raw: &str) -> String {
+        let cleaned: String = raw
+            .chars()
+            .filter(|c| !sanctuary_wire::is_disallowed_goal_pause_char(*c))
+            .collect();
+        let trimmed = cleaned.trim();
+        let mut end = trimmed.len().min(sanctuary_wire::MAX_GOAL_PAUSE_REASON_BYTES);
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].trim_end().to_owned()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn op_goal_set(&self, req: &Request) -> Result<(), TransportError> {
-        let s = self.snapshot();
-        check_not_stopped(&s)?;
-        let authority = self.goal_auth(&req.self_token)?;
+        self.op_goal_set_at(req, None)
+    }
+
+    pub(crate) fn op_goal_set_at(
+        &self,
+        req: &Request,
+        expected_session: Option<(&str, u64)>,
+    ) -> Result<(), TransportError> {
         let Some(goal) = req.goal.as_ref() else {
             return Err(coded("invalid_goal_objective"));
         };
-        if !features(&s).goal_chain {
-            return Err(coded("goal_chain_disabled"));
-        }
-        let mut status = build_goal(goal, authority)?;
+        let _goal_guard = lock(&self.goal_op_lock);
         self.commit_admission_then(
             |inner, s| {
+                self.check_goal_session(s, expected_session)?;
                 check_not_stopped(s)?;
+                let authority = self.goal_auth_in_state(s, &req.self_token)?;
                 if !features(s).goal_chain {
                     return Err(coded("goal_chain_disabled"));
                 }
+                let mut status = build_goal(goal, authority)?;
                 if matches!(authority, GoalAuthority::SelfToken)
                     && s.goal.as_ref().is_some_and(|g| {
                         !g.completed
-                            && g.state != WireGoalState::Completed
+                            && !matches!(
+                                g.state,
+                                WireGoalState::Completed | WireGoalState::Satisfied
+                            )
                             && !g.spec.self_goal
                     })
                 {
                     return Err(coded("access_locked"));
                 }
                 status.generation = next_internal_gen(s)?;
-                s.goal = Some(status.clone());
+                s.goal = Some(status);
                 let _ = suppress_obsolete_goal_notices(inner, s)?;
                 Ok(())
             },
             |inner, ()| {
-                inner.check_result = None;
+                inner.clear_goal_idle_baseline();
+                inner.invalidate_descendant_sample();
                 inner.last_nudge = None;
+                inner.deferred_goal_stalled = None;
+                inner.goal_stalled_dispatched = None;
+                inner.goal_supervision_epoch = inner.goal_supervision_epoch.saturating_add(1);
                 inner.prune_tracking();
             },
         )?;
+        drop(_goal_guard);
         self.wake.notify_one();
+        self.ticker_wake.notify_one();
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn op_goal_clear(&self, req: &Request) -> Result<(), TransportError> {
-        check_not_stopped(&self.snapshot())?;
-        let authority = self.goal_auth(&req.self_token)?;
+        self.op_goal_clear_at(req, None)
+    }
+
+    pub(crate) fn op_goal_clear_at(
+        &self,
+        req: &Request,
+        expected_session: Option<(&str, u64)>,
+    ) -> Result<(), TransportError> {
+        let _goal_guard = lock(&self.goal_op_lock);
         self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
+                self.check_goal_session(s, expected_session)?;
                 check_not_stopped(s)?;
+                let authority = self.goal_auth_in_state(s, &req.self_token)?;
                 if matches!(authority, GoalAuthority::SelfToken)
                     && s.goal.as_ref().is_some_and(|g| {
                         !g.completed
-                            && g.state != WireGoalState::Completed
+                            && !matches!(
+                                g.state,
+                                WireGoalState::Completed | WireGoalState::Satisfied
+                            )
                             && !g.spec.self_goal
                     })
                 {
@@ -8901,22 +9551,199 @@ impl Host {
                 Ok(())
             },
             |inner, ()| {
-                inner.check_result = None;
+                inner.clear_goal_idle_baseline();
                 inner.last_nudge = None;
+                inner.deferred_goal_stalled = None;
+                inner.goal_stalled_dispatched = None;
+                inner.goal_supervision_epoch = inner.goal_supervision_epoch.saturating_add(1);
                 inner.prune_tracking();
             },
         )
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn op_goal_pause(&self, req: &Request) -> Result<(), TransportError> {
+        self.op_goal_pause_at(req, None)
+    }
+
+    pub(crate) fn op_goal_pause_at(
+        &self,
+        req: &Request,
+        expected_session: Option<(&str, u64)>,
+    ) -> Result<(), TransportError> {
+        let clean_reason = sanctuary_wire::normalize_goal_pause_reason(&req.reason)
+            .map_err(coded)?;
+        let _goal_guard = lock(&self.goal_op_lock);
+        self.commit_transition(
+            CommitKind::GoalAdmission,
+            |inner, s| {
+                self.check_goal_session(s, expected_session)?;
+                check_not_stopped(s)?;
+                let authority = self.goal_auth_in_state(s, &req.self_token)?;
+                let Some(goal) = s.goal.as_mut() else {
+                    return Err(coded("goal_not_active"));
+                };
+                if matches!(authority, GoalAuthority::SelfToken)
+                    && !goal.completed
+                    && !matches!(
+                        goal.state,
+                        WireGoalState::Completed | WireGoalState::Satisfied
+                    )
+                    && !goal.spec.self_goal
+                {
+                    return Err(coded("access_locked"));
+                }
+                core::check_goal_active(goal.state.into()).map_err(core_err)?;
+                if goal.completed {
+                    return Err(coded("goal_not_active"));
+                }
+                let was_paused = goal.paused;
+                if !was_paused {
+                    goal.paused = true;
+                    goal.paused_at = util::now_rfc3339();
+                    goal.pause_reason = clean_reason.clone();
+                } else if !clean_reason.is_empty() {
+                    goal.pause_reason = clean_reason.clone();
+                }
+                let suppressed = suppress_obsolete_goal_notices(inner, s)?;
+                let mut latched = 0usize;
+                for item in s.pending_interactive.make_mut().iter_mut() {
+                    if let Some(origin) = item.internal_origin.as_mut()
+                        && origin.kind == "goal_nudge"
+                        && !origin.invalidated
+                    {
+                        origin.invalidated = true;
+                        latched += 1;
+                    }
+                }
+                // Compute PTY claim revocation decision WITHOUT mutating `inner`
+                // until persistence succeeds in `publish` (`HS-RSHELL-020`).
+                let revoke_pty_token = inner.active_claim.as_ref().and_then(|claim| {
+                    if claim.kind != ClaimKind::Pty || claim.revoked {
+                        return None;
+                    }
+                    let has_obsolete_nudge = claim.items.iter().any(|(id, rev)| {
+                        s.pending_interactive
+                            .iter()
+                            .find(|item| item.id == *id && (*rev == 0 || item.rev == *rev))
+                            .and_then(|item| item.internal_origin.as_ref())
+                            .is_some_and(|origin| origin.kind == "goal_nudge")
+                    });
+                    has_obsolete_nudge.then_some(claim.token)
+                });
+                Ok((!was_paused || suppressed > 0 || latched > 0, revoke_pty_token))
+            },
+            |inner, (changed_or_pruned, revoke_pty_token)| {
+                let mut revoked = false;
+                if let Some(tok) = *revoke_pty_token
+                    && let Some(claim) = inner.active_claim.as_mut()
+                    && claim.token == tok
+                    && claim.kind == ClaimKind::Pty
+                    && !claim.revoked
+                {
+                    claim.revoked = true;
+                    revoked = true;
+                }
+                if *changed_or_pruned || revoked {
+                    inner.clear_goal_idle_baseline();
+                    inner.goal_supervision_epoch =
+                        inner.goal_supervision_epoch.saturating_add(1);
+                    inner.prune_tracking();
+                }
+            },
+        )?;
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn op_goal_resume(&self, req: &Request) -> Result<(), TransportError> {
+        self.op_goal_resume_at(req, None)
+    }
+
+    pub(crate) fn op_goal_resume_at(
+        &self,
+        req: &Request,
+        expected_session: Option<(&str, u64)>,
+    ) -> Result<(), TransportError> {
+        let _goal_guard = lock(&self.goal_op_lock);
+        let was_paused = self.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                self.check_goal_session(s, expected_session)?;
+                check_not_stopped(s)?;
+                let authority = self.goal_auth_in_state(s, &req.self_token)?;
+                let Some(goal) = s.goal.as_mut() else {
+                    return Err(coded("goal_not_active"));
+                };
+                if matches!(authority, GoalAuthority::SelfToken)
+                    && !goal.completed
+                    && !matches!(
+                        goal.state,
+                        WireGoalState::Completed | WireGoalState::Satisfied
+                    )
+                    && !goal.spec.self_goal
+                {
+                    return Err(coded("access_locked"));
+                }
+                core::check_goal_active(goal.state.into()).map_err(core_err)?;
+                if goal.completed {
+                    return Err(coded("goal_not_active"));
+                }
+                if !goal.paused {
+                    return Ok(false);
+                }
+                goal.paused = false;
+                goal.paused_at.clear();
+                goal.pause_reason.clear();
+                Ok(true)
+            },
+            |inner, was_paused| {
+                if *was_paused {
+                    // Fresh goal-specific grace baseline + fresh descendant
+                    // sample on actual `paused -> running` transition ONLY.
+                    // Preserves `inner.last_nudge` (`NUDGE_MIN_INTERVAL`) and
+                    // session-level `inner.idle_since` (`quiescent` WakeHook).
+                    inner.clear_goal_idle_baseline();
+                    inner.invalidate_descendant_sample();
+                    inner.goal_supervision_epoch =
+                        inner.goal_supervision_epoch.saturating_add(1);
+                }
+            },
+        )?;
+        drop(_goal_guard);
+        if was_paused {
+            self.ticker_wake.notify_one();
+        }
+        Ok(())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn op_goal_advance(&self, req: &Request) -> Result<(), TransportError> {
-        check_not_stopped(&self.snapshot())?;
-        self.goal_auth(&req.self_token)?;
+        self.op_goal_advance_at(req, None).await
+    }
+
+    pub(crate) async fn op_goal_advance_at(
+        &self,
+        req: &Request,
+        expected_session: Option<(&str, u64)>,
+    ) -> Result<(), TransportError> {
         let (check, tag) = {
             let s = &self.lock().state;
+            self.check_goal_session(s, expected_session)?;
             check_not_stopped(s)?;
+            let authority = self.goal_auth_in_state(s, &req.self_token)?;
             core::check_not_frozen(guard_of(s)).map_err(core_err)?;
             let goal = s.goal.as_ref().ok_or_else(|| coded("goal_not_active"))?;
+            if matches!(authority, GoalAuthority::SelfToken)
+                && goal.paused
+                && !goal.spec.self_goal
+            {
+                return Err(coded("access_locked"));
+            }
             core::check_goal_active(goal.state.into()).map_err(core_err)?;
+            if goal.completed {
+                return Err(coded("goal_not_active"));
+            }
             let idx = usize::try_from(goal.current_index).unwrap_or(usize::MAX);
             let step = goal.steps.get(idx).ok_or_else(|| coded("goal_not_active"))?;
             (step.check_cmd.clone(), GoalTag::of(goal))
@@ -8926,18 +9753,74 @@ impl Host {
         } else {
             run_check(&check, &self.cfg.workspace).await
         };
-        self.advance_goal(&tag, ok, &reason)
+        self.advance_goal_inner(
+            &tag,
+            None,
+            Some((req.self_token.as_str(), expected_session)),
+            ok,
+            &reason,
+        )
     }
 
     /// Applies the core `goal_advance` verdict and its follow-up effects,
     /// only to the exact goal step `tag` was evaluated for (a goal replaced
     /// or advanced meanwhile refuses with `goal_not_active`).
+    #[cfg(test)]
     fn advance_goal(&self, tag: &GoalTag, ok: bool, reason: &str) -> Result<(), TransportError> {
+        self.advance_goal_inner(tag, None, None, ok, reason)
+    }
+
+    fn advance_goal_inner(
+        &self,
+        tag: &GoalTag,
+        automatic: Option<(u64, u64, u64)>,
+        manual_ctx: Option<(&str, Option<(&str, u64)>)>,
+        ok: bool,
+        reason: &str,
+    ) -> Result<(), TransportError> {
+        let persisted_reason = Self::sanitize_persisted_goal_reason(reason);
+        let goal_guard = lock(&self.goal_op_lock);
+        let now_mono = Instant::now();
+        let adapter = self.cfg.adapter.clone();
+        let now_rfc3339 = util::now_rfc3339();
+        let mut reserved_hooks: Vec<(WakeHook, u64, u64)> = Vec::new();
+        let mut hook_event_meta: Option<(&'static str, String, String)> = None;
         let outcome = self.commit_transition(
-            CommitKind::Mandatory,
+            CommitKind::GoalAdmission,
             |inner, s| {
-                check_not_stopped(s)?;
-                core::check_not_frozen(guard_of(s)).map_err(core_err)?;
+                if let Some((token, expected_session)) = manual_ctx {
+                    self.check_goal_session(s, expected_session)?;
+                    check_not_stopped(s)?;
+                    let authority = self.goal_auth_in_state(s, token)?;
+                    core::check_not_frozen(guard_of(s)).map_err(core_err)?;
+                    let Some(goal) = s.goal.as_ref() else {
+                        return Err(coded("goal_not_active"));
+                    };
+                    if matches!(authority, GoalAuthority::SelfToken)
+                        && goal.paused
+                        && !goal.spec.self_goal
+                    {
+                        return Err(coded("access_locked"));
+                    }
+                } else if let Some((sup_epoch, workload_epoch, idle_ep)) = automatic {
+                    if self
+                        .auto_goal_supervision_eligible(
+                            inner,
+                            s,
+                            tag,
+                            sup_epoch,
+                            workload_epoch,
+                            Some(idle_ep),
+                            now_mono,
+                        )
+                        .is_none()
+                    {
+                        return Err(coded("goal_not_active"));
+                    }
+                } else {
+                    check_not_stopped(s)?;
+                    core::check_not_frozen(guard_of(s)).map_err(core_err)?;
+                }
                 let Some(goal) = s.goal.as_mut() else {
                     return Err(coded("goal_not_active"));
                 };
@@ -8948,7 +9831,7 @@ impl Host {
                     Ok(out) => out,
                     Err(core::CoreError::GoalPredicateUnmet) => {
                         goal.predicate_satisfied = false;
-                        goal.last_reason = reason.to_owned();
+                        goal.last_reason = persisted_reason.clone();
                         return Ok(Err(TransportError::coded(
                             "goal_predicate_unmet",
                             format!("goal_predicate_unmet:{reason}"),
@@ -8957,41 +9840,139 @@ impl Host {
                     Err(e) => return Err(core_err(e)),
                 };
                 apply_chain(goal, out.state);
+                if goal.completed || goal.state != WireGoalState::Active {
+                    goal.paused = false;
+                    goal.paused_at.clear();
+                    goal.pause_reason.clear();
+                }
                 goal.predicate_satisfied = true;
                 goal.last_reason = String::new();
                 let updated = goal.clone();
                 let _ = suppress_obsolete_goal_notices(inner, s)?;
-                Ok(Ok((out.action, updated)))
+                // Admit step-transition notice atomically inside the SAME
+                // transaction so capacity refusals never advance the goal
+                // without delivering the next step (`HS-RSHELL-020`).
+                let iq_meta = if out.action == GoalAction::AdvanceStep {
+                    let origin = InternalNoticeOrigin::goal_step(
+                        &updated.spec.id,
+                        updated.generation,
+                        updated.current_index,
+                    );
+                    self.admit_goal_notice_in_state(
+                        inner,
+                        s,
+                        &adapter,
+                        "goal",
+                        step_prompt(&updated),
+                        origin,
+                        &now_rfc3339,
+                    )?
+                } else {
+                    None
+                };
+                Ok(Ok((out.action, updated, iq_meta)))
             },
-            |inner, _| {
+            |inner, res| {
+                if let Ok((action, updated, iq_meta)) = res {
+                    if let Some((item_id, item_rev)) = iq_meta {
+                        let pub_now = Instant::now();
+                        inner.item_rev_next = inner.item_rev_next.max(*item_rev);
+                        inner.item_revs.insert(item_id.clone(), *item_rev);
+                        inner
+                            .first_pending_origin
+                            .insert(item_id.clone(), (pub_now, 0));
+                        if inner.burst_first_at.is_none() {
+                            inner.burst_first_at = Some(pub_now);
+                        }
+                        inner.burst_last_at = Some(pub_now);
+                    }
+                    inner.clear_goal_idle_baseline();
+                    inner.goal_supervision_epoch =
+                        inner.goal_supervision_epoch.saturating_add(1);
+                    // Atomically reserve eligible goal-event hooks INSIDE the exact
+                    // publication lock so no concurrent `goal.clear` + `enqueue` can
+                    // observe an unreserved gap between completion and hook spawn!
+                    let total = updated.steps.len();
+                    let ev_meta = match action {
+                        GoalAction::AdvanceStep => Some((
+                            "goal_step",
+                            format!("goal_step:{}:{}", updated.spec.id, updated.current_index),
+                            format!("advanced to step {}/{total}", updated.current_index + 1),
+                        )),
+                        GoalAction::CompleteGoal => Some((
+                            "goal_completed",
+                            format!("goal_completed:{}", updated.spec.id),
+                            "goal chain completed".to_owned(),
+                        )),
+                        _ => None,
+                    };
+                    if let Some((ev, key, detail)) = ev_meta {
+                        if check_not_stopped(&inner.state).is_ok() {
+                            let bit = event_bit(ev);
+                            let fp = util::trigger_fingerprint(&key);
+                            let frozen = inner.state.frozen;
+                            let feats = features(&inner.state);
+                            let candidates: Vec<(WakeHook, u64)> = inner
+                                .state
+                                .wake_hooks
+                                .iter()
+                                .filter(|h| {
+                                    core::evaluate_wake_hook(
+                                        hook_state(h),
+                                        bit,
+                                        fp,
+                                        frozen,
+                                        feats.wake_hooks,
+                                    ) == WakeDecision::Fire
+                                })
+                                .map(|h| {
+                                    (
+                                        h.clone(),
+                                        inner.hook_gen.get(&h.id).copied().unwrap_or(0),
+                                    )
+                                })
+                                .collect();
+                            for (hook, generation) in candidates {
+                                if let Some(tok) = inner.reserve_hook_inflight(&hook.id, ev, &key) {
+                                    reserved_hooks.push((hook, generation, tok));
+                                }
+                            }
+                        }
+                        hook_event_meta = Some((ev, key, detail));
+                    }
+                }
                 inner.prune_tracking();
             },
         )?;
-        let (action, goal) = outcome?;
-        self.lock().check_result = None;
-        let total = goal.steps.len();
-        match action {
-            GoalAction::AdvanceStep => {
-                let origin = InternalNoticeOrigin::goal_step(
-                    &goal.spec.id,
-                    goal.generation,
-                    goal.current_index,
-                );
-                self.route_with_origin(
-                    "goal",
-                    internal_notice("goal", &step_prompt(&goal)),
-                    false,
-                    Some(origin),
-                )?;
-                let key = format!("goal_step:{}:{}", goal.spec.id, goal.current_index);
-                let detail = format!("advanced to step {}/{total}", goal.current_index + 1);
-                self.fire_event("goal_step", &key, &detail);
+        let (action, _goal, _) = match outcome {
+            Ok(v) => v,
+            Err(e) => {
+                drop(goal_guard);
+                return Err(e);
             }
-            GoalAction::CompleteGoal => {
-                let key = format!("goal_completed:{}", goal.spec.id);
-                self.fire_event("goal_completed", &key, "goal chain completed");
+        };
+        drop(goal_guard);
+        if action == GoalAction::AdvanceStep {
+            self.notify_waiters();
+            self.wake.notify_one();
+        }
+        if let Some((ev, key, detail)) = hook_event_meta {
+            if let Some(arc) = self.self_ref.upgrade() {
+                for (hook, generation, inflight_tok) in reserved_hooks {
+                    let host = arc.clone();
+                    let (ev, key, detail) = (ev.to_owned(), key.clone(), detail.clone());
+                    tokio::spawn(async move {
+                        host.deliver_hook(hook, generation, inflight_tok, &ev, &key, &detail)
+                            .await;
+                    });
+                }
+            } else if !reserved_hooks.is_empty() {
+                let mut inner = self.lock();
+                for (hook, _, inflight_tok) in reserved_hooks {
+                    inner.release_hook_inflight(&hook.id, inflight_tok);
+                }
             }
-            _ => {}
+            self.fire_event_reminders_and_revert(ev);
         }
         Ok(())
     }
@@ -9559,23 +10540,26 @@ impl Host {
             return Err(coded("invalid_model_selection"));
         }
         let adapter = self.cfg.adapter.clone();
-        self.commit(|_, s| {
-            check_not_stopped(s)?;
-            self.check_external(s, true)?;
-            if !features(s).model_switch {
-                return Err(coded("model_switch_disabled"));
-            }
-            if !revert.is_empty() {
-                if s.saved_selection.is_none() {
-                    s.saved_selection = Some(s.selection.clone());
+        self.commit_admission_then(
+            |_, s| {
+                check_not_stopped(s)?;
+                self.check_external(s, true)?;
+                if !features(s).model_switch {
+                    return Err(coded("model_switch_disabled"));
                 }
-            } else {
-                s.saved_selection = None;
-            }
-            s.revert_on_event = revert;
-            set_selection(&adapter, s, selection.clone())?;
-            Ok(())
-        })?;
+                if !revert.is_empty() {
+                    if s.saved_selection.is_none() {
+                        s.saved_selection = Some(s.selection.clone());
+                    }
+                } else {
+                    s.saved_selection = None;
+                }
+                s.revert_on_event = revert;
+                set_selection(&adapter, s, selection.clone())?;
+                Ok(())
+            },
+            |_, ()| {},
+        )?;
         let _ = sanctuary_store::write_selection_env(&self.cfg.state_dir, &selection);
         Ok(())
     }
@@ -10110,7 +11094,10 @@ impl Host {
         let mut pids = Vec::new();
         if root > 1 && root != me {
             pids.push(root);
-            pids.extend(util::descendant_pids(root).await);
+            let descendants = util::try_descendant_pids(root)
+                .await
+                .map_err(|()| coded("process_discovery_failed"))?;
+            pids.extend(descendants);
         }
         pids.retain(|p| *p > 1 && *p != me);
         pids.sort_unstable();
@@ -10202,7 +11189,9 @@ impl Host {
                                 s.frozen_pids = GoSlice::default();
                                 Ok(())
                             },
-                            |_, _| {},
+                            |inner, _| {
+                                inner.idle_since = None;
+                            },
                         ) {
                             if is_uncertain_store_error(&err)
                                 || !matches!(acp.pause_group(), Ok(true))
@@ -10214,7 +11203,6 @@ impl Host {
                             }
                             return Err(err);
                         }
-                        self.lock().idle_since = None;
                         drop(lifecycle);
                         drop(spawn_guard);
                         let items = self.lock().state.pending_interactive.as_slice().to_vec();
@@ -10222,6 +11210,7 @@ impl Host {
                         self.push_acp_status_snapshot(None);
                         self.notify_waiters();
                         self.wake.notify_one();
+                        self.try_dispatch_deferred_goal_stalled();
                         return Ok(());
                     }
                     drop(lifecycle);
@@ -10426,6 +11415,7 @@ impl Host {
                         self.acp_published_this_lifetime
                             .store(true, std::sync::atomic::Ordering::Release);
                         inner.idle_since = None;
+                        inner.clear_goal_idle_baseline();
                     },
                 )
             } else {
@@ -10461,6 +11451,7 @@ impl Host {
             self.push_acp_status_snapshot(None);
             self.notify_waiters();
             self.wake.notify_one();
+            self.try_dispatch_deferred_goal_stalled();
             return Ok(());
         }
         let _lifecycle = self.mode_freeze_lock.lock().await;
@@ -10470,35 +11461,164 @@ impl Host {
         {
             return Err(coded("stale_session"));
         }
-        let pids = self.commit(|_, s| {
-            if let Some(exp) = expected_epoch
-                && s.epoch != exp
-            {
-                return Err(coded("stale_session"));
-            }
-            let g = core::unfreeze_session(guard_of(s)).map_err(core_err)?;
-            apply_guard(s, g);
-            let pids = s.frozen_pids.as_slice().to_vec();
-            s.frozen_at = String::new();
-            s.freeze_reason = String::new();
-            s.frozen_pids = GoSlice::default();
-            Ok(pids)
-        })?;
+        let pids = self.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                if let Some(exp) = expected_epoch
+                    && s.epoch != exp
+                {
+                    return Err(coded("stale_session"));
+                }
+                let g = core::unfreeze_session(guard_of(s)).map_err(core_err)?;
+                apply_guard(s, g);
+                let pids = s.frozen_pids.as_slice().to_vec();
+                s.frozen_at = String::new();
+                s.freeze_reason = String::new();
+                s.frozen_pids = GoSlice::default();
+                Ok(pids)
+            },
+            |inner, _| {
+                inner.idle_since = None;
+            },
+        )?;
         for pid in pids {
             if util::pid_alive(pid) {
                 signal(pid, nix::sys::signal::Signal::SIGCONT);
             }
         }
-        self.lock().idle_since = None;
         self.publish_acp_queue_snapshot();
         self.notify_waiters();
         self.wake.notify_one();
+        self.try_dispatch_deferred_goal_stalled();
         Ok(())
     }
 
     // -----------------------------------------------------------------------
     // Events: WakeHooks + event reminders
     // -----------------------------------------------------------------------
+
+    /// Dispatches a freeze-safe deferred `goal_stalled` event strictly outside
+    /// `goal_op_lock`, dropping `inner` BEFORE spawning hooks, firing reminders,
+    /// or reverting model selection (`HS-RSHELL-020`).
+    fn try_dispatch_deferred_goal_stalled(&self) {
+        let arc = self.self_ref.upgrade();
+        let bit = event_bit("goal_stalled");
+        if bit == 0 {
+            return;
+        }
+        // Single scoped lock: validate identity, reserve eligible hooks in
+        // `hooks_inflight`, capture owned reminders & revert flag, and DROP
+        // `inner` before any dispatch/commit call!
+        let plan = {
+            let mut inner = self.lock();
+            let Some(deferred) = inner.deferred_goal_stalled.clone() else {
+                return;
+            };
+            let stopped = check_not_stopped(&inner.state).is_err();
+            let goal_matches = inner.state.goal.as_ref().is_some_and(|g| {
+                g.spec.id == deferred.goal_id
+                    && g.generation == deferred.generation
+                    && g.state == WireGoalState::Exhausted
+            });
+            if stopped || !goal_matches {
+                inner.deferred_goal_stalled = None;
+                return;
+            }
+            if inner.state.frozen {
+                return;
+            }
+            let key = format!("goal_stalled:{}", deferred.goal_id);
+            let fp = util::trigger_fingerprint(&key);
+            let feats = features(&inner.state);
+            let mut hooks_to_spawn = Vec::new();
+            let mut any_occupied = false;
+            if arc.is_some() {
+                let candidates: Vec<(WakeHook, u64)> = inner
+                    .state
+                    .wake_hooks
+                    .iter()
+                    .map(|h| (h.clone(), inner.hook_gen.get(&h.id).copied().unwrap_or(0)))
+                    .collect();
+                for (hook, generation) in candidates {
+                    if inner.is_goal_stalled_dispatched(
+                        &deferred.goal_id,
+                        deferred.generation,
+                        &hook.id,
+                        generation,
+                    ) {
+                        continue;
+                    }
+                    if core::evaluate_wake_hook(hook_state(&hook), bit, fp, false, feats.wake_hooks)
+                        != WakeDecision::Fire
+                    {
+                        continue;
+                    }
+                    if let Some(inflight_tok) =
+                        inner.reserve_hook_inflight(&hook.id, "goal_stalled", &key)
+                    {
+                        inner.record_goal_stalled_dispatched(
+                            &deferred.goal_id,
+                            deferred.generation,
+                            &hook.id,
+                            generation,
+                        );
+                        hooks_to_spawn.push((hook, generation, inflight_tok));
+                    } else {
+                        any_occupied = true;
+                    }
+                }
+            }
+            let reminders_to_fire: Vec<Reminder> = if !deferred.reminders_dispatched {
+                inner
+                    .state
+                    .reminders
+                    .iter()
+                    .filter(|r| {
+                        core::evaluate_reminder_event(reminder_state(r), bit, false, feats.reminders)
+                            == ReminderDecision::Fire
+                    })
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let revert_model = !deferred.reminders_dispatched
+                && inner.state.revert_on_event == "goal_stalled";
+            if any_occupied {
+                inner.deferred_goal_stalled = Some(DeferredGoalStalled {
+                    reminders_dispatched: true,
+                    ..deferred
+                });
+            } else {
+                inner.deferred_goal_stalled = None;
+            }
+            (key, hooks_to_spawn, reminders_to_fire, revert_model)
+        };
+        let (key, hooks_to_spawn, reminders_to_fire, revert_model) = plan;
+        if let Some(arc) = arc {
+            for (hook, generation, inflight_tok) in hooks_to_spawn {
+                let host = arc.clone();
+                let key = key.clone();
+                tokio::spawn(async move {
+                    host.deliver_hook(
+                        hook,
+                        generation,
+                        inflight_tok,
+                        "goal_stalled",
+                        &key,
+                        "goal chain stalled",
+                    )
+                    .await;
+                });
+            }
+        }
+        for r in reminders_to_fire {
+            self.fire_reminder(&r);
+        }
+        if revert_model {
+            let _ = self.revert_model_on_event();
+        }
+    }
 
     /// Fires `event` for every hook whose core verdict is `Fire`; delivery
     /// runs in bounded per-hook tasks so callers never block on retries.
@@ -10546,14 +11666,18 @@ impl Host {
                 {
                     continue;
                 }
-                if !self.lock().hooks_inflight.insert(hook.id.clone()) {
+                let Some(inflight_tok) = self
+                    .lock()
+                    .reserve_hook_inflight(&hook.id, event, key)
+                else {
                     continue;
-                }
+                };
                 spawned += 1;
                 let host = arc.clone();
                 let (event, key, detail) = (event.to_owned(), key.to_owned(), detail.to_owned());
                 tokio::spawn(async move {
-                    host.deliver_hook(hook, generation, &event, &key, &detail).await;
+                    host.deliver_hook(hook, generation, inflight_tok, &event, &key, &detail)
+                        .await;
                 });
             }
         }
@@ -10570,6 +11694,35 @@ impl Host {
         spawned
     }
 
+    fn fire_event_reminders_and_revert(&self, event: &str) {
+        let bit = event_bit(event);
+        if bit == 0 {
+            return;
+        }
+        let (reminders, frozen, stopped, feats) = {
+            let inner = self.lock();
+            (
+                inner.state.reminders.as_slice().to_vec(),
+                inner.state.frozen,
+                check_not_stopped(&inner.state).is_err(),
+                features(&inner.state),
+            )
+        };
+        if stopped {
+            return;
+        }
+        for r in reminders {
+            if core::evaluate_reminder_event(reminder_state(&r), bit, frozen, feats.reminders)
+                == ReminderDecision::Fire
+            {
+                self.fire_reminder(&r);
+            }
+        }
+        if self.lock().state.revert_on_event == event {
+            let _ = self.revert_model_on_event();
+        }
+    }
+
     fn starvation_episode_active(&self, key: &str) -> bool {
         let inner = self.lock();
         inner
@@ -10583,6 +11736,7 @@ impl Host {
         self: Arc<Self>,
         hook: WakeHook,
         generation: u64,
+        inflight_tok: u64,
         event: &str,
         key: &str,
         detail: &str,
@@ -10590,6 +11744,7 @@ impl Host {
         let execution = self.cfg.execution.clone();
         let is_starvation = key.starts_with("queue_starvation:");
         let mut persist_err: Option<String> = None;
+        let mut cancelled = false;
         let (message, starvation_notice_id) = if is_starvation {
             // Persist the final rendered starvation outbound message per hook
             // destination and capture the canonical episode notice ID BEFORE
@@ -10619,12 +11774,8 @@ impl Host {
             }) {
                 Ok(Some((msg, nid))) => (msg, Some(nid)),
                 Ok(None) => {
-                    let mut inner = self.lock();
-                    inner.hooks_inflight.remove(&hook.id);
-                    if inner.starvation_escalation_inflight.as_deref() == Some(key) {
-                        inner.starvation_escalation_inflight = None;
-                    }
-                    return;
+                    cancelled = true;
+                    (fallback, None)
                 }
                 Err(err) => {
                     persist_err = Some(err.code().to_owned());
@@ -10638,140 +11789,186 @@ impl Host {
         let mut last_error = String::new();
         let mut shutdown = self.shutdown_rx();
         let mut delivered = false;
-        let mut cancelled = false;
-        if let Some(err) = persist_err {
-            last_error = err;
-        } else if let Err(err) = self.check_input_guard(&format!("wake_hook:{}", hook.id), &message) {
-            last_error = err.to_string();
-        } else {
-            for delay in std::iter::once(0).chain(HOOK_BACKOFF_MS) {
-                if delay > 0 {
-                    tokio::select! {
-                        () = tokio::time::sleep(Duration::from_millis(delay)) => {}
-                        () = util::until_true(&mut shutdown) => break,
+        let mut interrupted_by_local_freeze = false;
+        if !cancelled {
+            if let Some(err) = persist_err {
+                last_error = err;
+            } else if let Err(err) =
+                self.check_input_guard(&format!("wake_hook:{}", hook.id), &message)
+            {
+                last_error = err.to_string();
+            } else {
+                for delay in std::iter::once(0).chain(HOOK_BACKOFF_MS) {
+                    if delay > 0 {
+                        tokio::select! {
+                            () = tokio::time::sleep(Duration::from_millis(delay)) => {}
+                            () = util::until_true(&mut shutdown) => break,
+                        }
                     }
-                }
-                if is_starvation && !self.starvation_episode_active(key) {
-                    cancelled = true;
-                    break;
-                }
-                {
-                    let inner = self.lock();
-                    let g = guard_of(&inner.state);
-                    if core::check_not_security_stopped(g).is_err() {
-                        last_error = "security_stopped".to_owned();
-                        break;
-                    }
-                    if core::check_not_stop_requested(g).is_err() {
-                        last_error = "session_stopped".to_owned();
-                        break;
-                    }
-                    if core::check_not_frozen(g).is_err() {
-                        last_error = "session_frozen".to_owned();
-                        break;
-                    }
-                }
-                attempts += 1;
-                match self
-                    .try_deliver_hook(&hook, event, key, starvation_notice_id.as_deref(), &message)
-                    .await
-                {
-                    Ok(()) => {
-                        delivered = true;
-                        break;
-                    }
-                    Err(HookAttemptError::Cancelled) => {
+                    if is_starvation && !self.starvation_episode_active(key) {
                         cancelled = true;
                         break;
                     }
-                    Err(HookAttemptError::Failed(code)) => {
-                        if is_starvation && !self.starvation_episode_active(key) {
+                    {
+                        let inner = self.lock();
+                        let g = guard_of(&inner.state);
+                        if core::check_not_security_stopped(g).is_err() {
+                            last_error = "security_stopped".to_owned();
+                            break;
+                        }
+                        if core::check_not_stop_requested(g).is_err() {
+                            last_error = "session_stopped".to_owned();
+                            break;
+                        }
+                        if core::check_not_frozen(g).is_err() {
+                            interrupted_by_local_freeze = true;
+                            last_error = "session_frozen".to_owned();
+                            break;
+                        }
+                    }
+                    attempts += 1;
+                    match self
+                        .try_deliver_hook(
+                            &hook,
+                            event,
+                            key,
+                            starvation_notice_id.as_deref(),
+                            &message,
+                        )
+                        .await
+                    {
+                        Ok(()) => {
+                            delivered = true;
+                            break;
+                        }
+                        Err(HookAttemptError::Cancelled) => {
                             cancelled = true;
                             break;
                         }
-                        let transient = HOOK_TRANSIENT.iter().any(|t| code.starts_with(t))
-                            || code.contains("EOF");
-                        last_error = code;
-                        if !transient {
+                        Err(HookAttemptError::LocalFrozen) => {
+                            interrupted_by_local_freeze = true;
+                            last_error = "session_frozen".to_owned();
                             break;
+                        }
+                        Err(HookAttemptError::Failed(code)) => {
+                            if is_starvation && !self.starvation_episode_active(key) {
+                                cancelled = true;
+                                break;
+                            }
+                            let transient = HOOK_TRANSIENT.iter().any(|t| code.starts_with(t))
+                                || code.contains("EOF");
+                            last_error = code;
+                            if !transient {
+                                break;
+                            }
                         }
                     }
                 }
             }
         }
-        if cancelled {
-            let mut inner = self.lock();
-            inner.hooks_inflight.remove(&hook.id);
-            if inner.starvation_escalation_inflight.as_deref() == Some(key) {
-                inner.starvation_escalation_inflight = None;
-            }
-            return;
-        }
-        let outcome = if delivered {
-            DeliveryOutcome::Delivered
-        } else {
-            DeliveryOutcome::Failed
-        };
-        let fp = util::trigger_fingerprint(key);
-        let _ = self.commit(|inner, s| {
-            inner.hooks_inflight.remove(&hook.id);
-            // Settle only the hook generation this delivery was fired for.
-            if inner.hook_gen.get(&hook.id).copied().unwrap_or(0) != generation {
-                return Ok(());
-            }
-            let hooks = s.wake_hooks.make_mut();
-            let Some(idx) = hooks.iter().position(|h| h.id == hook.id) else {
-                return Ok(());
-            };
-            let is_acp_seat = s.interactive_backend == Some(WireInteractiveBackend::Acp);
-            let delivery_err_text = || {
-                let raw = format!("{last_error} after {attempts} attempts");
-                if is_acp_seat {
-                    truncate_go_json_content_bytes(&raw, ACP_MAX_ESCALATION_ERROR_JSON_BYTES)
-                } else {
-                    raw
-                }
-            };
-            let settled = core::settle_wake_hook(hook_state(&hooks[idx]), fp, outcome);
-            if settled.remove {
-                hooks.remove(idx);
+        if !cancelled {
+            let outcome = if delivered {
+                DeliveryOutcome::Delivered
             } else {
-                let h = &mut hooks[idx];
-                if delivered {
-                    h.fired_count = i64::from(settled.state.fired_count);
-                    h.last_fired_at = util::now_rfc3339();
-                    h.last_trigger_key = key.to_owned();
-                    h.last_delivery_error = String::new();
+                DeliveryOutcome::Failed
+            };
+            let fp = util::trigger_fingerprint(key);
+            if let Err(err) = self.commit(|inner, s| {
+                // Settle only the hook generation this delivery was fired for.
+                // Ownership (`hooks_inflight` / `goal_event_hooks_inflight`) is
+                // released ONCE in the centralized post-commit block below.
+                if inner.hook_gen.get(&hook.id).copied().unwrap_or(0) != generation {
+                    return Ok(());
+                }
+                let hooks = s.wake_hooks.make_mut();
+                let Some(idx) = hooks.iter().position(|h| h.id == hook.id) else {
+                    return Ok(());
+                };
+                let is_acp_seat = s.interactive_backend == Some(WireInteractiveBackend::Acp);
+                let delivery_err_text = || {
+                    let raw = format!("{last_error} after {attempts} attempts");
+                    if is_acp_seat {
+                        truncate_go_json_content_bytes(&raw, ACP_MAX_ESCALATION_ERROR_JSON_BYTES)
+                    } else {
+                        raw
+                    }
+                };
+                let settled = core::settle_wake_hook(hook_state(&hooks[idx]), fp, outcome);
+                if settled.remove {
+                    hooks.remove(idx);
                 } else {
-                    h.last_delivery_error = delivery_err_text();
+                    let h = &mut hooks[idx];
+                    if delivered {
+                        h.fired_count = i64::from(settled.state.fired_count);
+                        h.last_fired_at = util::now_rfc3339();
+                        h.last_trigger_key = key.to_owned();
+                        h.last_delivery_error = String::new();
+                    } else {
+                        h.last_delivery_error = delivery_err_text();
+                    }
                 }
+                // Commit starvation delivery receipt atomically in the exact same
+                // transaction as one-shot hook removal or steady-state hook update.
+                if is_starvation
+                    && let Some(st) = s.starvation.as_mut()
+                    && st.escalation_key == key
+                {
+                    if delivered {
+                        st.escalated = true;
+                        st.escalation_status = "delivered".to_owned();
+                        st.last_escalation_error = String::new();
+                    } else if !st.escalated {
+                        st.escalation_status = "failed".to_owned();
+                        st.last_escalation_error = delivery_err_text();
+                    }
+                    if inner.starvation_escalation_inflight.as_deref() == Some(key) {
+                        inner.starvation_escalation_inflight = None;
+                    }
+                }
+                Ok(())
+            }) {
+                self.append_host_log(&format!(
+                    "hook event=settle_failed id={} err={}",
+                    hook.id,
+                    err.code()
+                ));
             }
-            // Commit starvation delivery receipt atomically in the exact same
-            // transaction as one-shot hook removal or steady-state hook update.
-            if is_starvation
-                && let Some(st) = s.starvation.as_mut()
-                && st.escalation_key == key
-            {
-                if delivered {
-                    st.escalated = true;
-                    st.escalation_status = "delivered".to_owned();
-                    st.last_escalation_error = String::new();
-                } else if !st.escalated {
-                    st.escalation_status = "failed".to_owned();
-                    st.last_escalation_error = delivery_err_text();
-                }
-                if inner.starvation_escalation_inflight.as_deref() == Some(key) {
-                    inner.starvation_escalation_inflight = None;
-                }
-            }
-            Ok(())
-        });
-        {
+        }
+        // Centralized single-release ownership cleanup + deferred `goal_stalled`
+        // retry across EVERY settlement and cancellation path (`HS-RSHELL-020`).
+        let retry_deferred_stalled = {
             let mut inner = self.lock();
-            inner.hooks_inflight.remove(&hook.id);
+            inner.release_hook_inflight(&hook.id, inflight_tok);
             if is_starvation && inner.starvation_escalation_inflight.as_deref() == Some(key) {
                 inner.starvation_escalation_inflight = None;
             }
+            if !cancelled && !delivered && event == "goal_stalled" && interrupted_by_local_freeze {
+                let goal_id = key.strip_prefix("goal_stalled:").unwrap_or_default();
+                if let Some((gid, ggen)) = inner
+                    .state
+                    .goal
+                    .as_ref()
+                    .filter(|g| g.spec.id == goal_id && g.state == WireGoalState::Exhausted)
+                    .map(|g| (g.spec.id.clone(), g.generation))
+                {
+                    let rem_done = inner
+                        .deferred_goal_stalled
+                        .as_ref()
+                        .is_none_or(|d| d.reminders_dispatched);
+                    inner.clear_goal_stalled_dispatched_hook(&gid, ggen, &hook.id, generation);
+                    inner.deferred_goal_stalled = Some(DeferredGoalStalled {
+                        goal_id: gid,
+                        generation: ggen,
+                        reminders_dispatched: rem_done,
+                    });
+                }
+            }
+            inner.deferred_goal_stalled.is_some()
+                && !inner.state.frozen
+                && check_not_stopped(&inner.state).is_ok()
+        };
+        if retry_deferred_stalled {
+            self.try_dispatch_deferred_goal_stalled();
         }
     }
 
@@ -10837,6 +12034,22 @@ impl Host {
                 && status.state.execution != hook.target_execution
             {
                 return Err(HookAttemptError::Failed("execution_mismatch".to_owned()));
+            }
+            // Revalidate local stop/freeze state right after target discovery &
+            // `status` and IMMEDIATELY before outbound `enqueue`, so a local
+            // freeze arriving during target `status` cannot send while frozen.
+            {
+                let inner = self.lock();
+                let g = guard_of(&inner.state);
+                if core::check_not_security_stopped(g).is_err() {
+                    return Err(HookAttemptError::Failed("security_stopped".to_owned()));
+                }
+                if core::check_not_stop_requested(g).is_err() {
+                    return Err(HookAttemptError::Failed("session_stopped".to_owned()));
+                }
+                if core::check_not_frozen(g).is_err() {
+                    return Err(HookAttemptError::LocalFrozen);
+                }
             }
             let client = ControlClient::unix(socket, Duration::from_secs(3));
             let id = if is_starvation {
@@ -11231,6 +12444,9 @@ impl Host {
             };
 
             let inhibit = inhibit || matches!(target_input, Some(InputState::Busy));
+            if inhibit {
+                inner.clear_goal_idle_baseline();
+            }
             Ok((wake_needed, inhibit, hook_fire))
         });
 
@@ -11774,46 +12990,111 @@ impl Host {
                 }
             }
         }
-        // Background descendant work (HS-SUP-001). Never inspect descendants of
-        // the host's own PID (in-process nop runner sets runner_pid == self).
-        // Decoupled from the 50ms ticker: poll at >=1000ms active, >=2000ms idle.
-        let runner_pid = self.workload_pid();
+        // Background descendant work (HS-SUP-001, HS-RSHELL-020). Never inspect
+        // descendants of the host's own PID (in-process nop runner sets runner_pid == self).
+        // Decoupled from the 50ms ticker (1000ms active / 2000ms idle), AND
+        // forced fresh right at the automatic goal action boundary or whenever
+        // `descendant_obs_gen` was invalidated (resume / goal.set / workload switch).
         let me = i64::from(std::process::id());
-        let background = if runner_pid > 1 && runner_pid != me {
-            let now = Instant::now();
-            let (should_poll, cached) = {
-                let inner = self.lock();
+        let (runner_pid, obs_gen, sampled_workload_epoch, should_poll, cached_bg) = {
+            let mut inner = self.lock();
+            let pid = inner.state.runner_pid;
+            let obs_gen = inner.descendant_obs_gen;
+            let wl_epoch = inner.workload_epoch;
+            if pid <= 1 || pid == me {
+                inner.background = 0;
+                inner.last_descendant_poll = None;
+                inner.last_descendant_pid = 0;
+                inner.descendant_sample = Some((obs_gen, wl_epoch, 0));
+                (pid, obs_gen, wl_epoch, false, 0)
+            } else {
+                let now = Instant::now();
                 let s = &inner.state;
                 let active = inner.background > 0
                     || s.input_state != Some(WireInputState::Idle)
                     || !s.pending_interactive.is_empty()
                     || s.records.iter().any(|r| r.state != WireRecordState::Applied);
-                (
-                    should_poll_descendants(
+                let goal_action_boundary = s
+                    .goal
+                    .as_ref()
+                    .filter(|g| g.state == WireGoalState::Active && !g.completed && !g.paused)
+                    .is_some_and(|g| {
+                        let grace = u64::try_from(g.spec.grace_ms).unwrap_or(core::DEFAULT_GRACE_MS);
+                        inner.check_result.is_some()
+                            || inner.goal_idle_since.is_some_and(|t| {
+                                u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX) >= grace
+                            })
+                    });
+                let stale_sample = inner.descendant_sample != Some((obs_gen, wl_epoch, pid));
+                let poll = stale_sample
+                    || goal_action_boundary
+                    || should_poll_descendants(
                         inner.last_descendant_poll,
                         inner.last_descendant_pid,
-                        runner_pid,
+                        pid,
                         active,
                         now,
-                    ),
-                    inner.background,
-                )
-            };
-            if should_poll {
-                let count = i64::try_from(util::descendant_pids(runner_pid).await.len()).unwrap_or(0);
-                let mut inner = self.lock();
-                inner.last_descendant_poll = Some(Instant::now());
-                inner.last_descendant_pid = runner_pid;
-                inner.background = count;
-                count
+                    );
+                (pid, obs_gen, wl_epoch, poll, inner.background)
+            }
+        };
+        let (background, polled_fresh_this_tick) = if should_poll {
+            #[cfg(test)]
+            let scan_res = if self
+                .inject_next_descendant_scan_error
+                .swap(false, std::sync::atomic::Ordering::AcqRel)
+            {
+                Err(())
             } else {
-                cached
+                util::try_descendant_pids(runner_pid).await
+            };
+            #[cfg(not(test))]
+            let scan_res = util::try_descendant_pids(runner_pid).await;
+            #[cfg(test)]
+            {
+                let barrier = lock(&self.descendant_scan_barrier).take();
+                if let Some((entered, release)) = barrier {
+                    entered.notify_one();
+                    release.notified().await;
+                }
+            }
+            match scan_res {
+                Ok(pids) => {
+                    let count = i64::try_from(pids.len()).unwrap_or(0);
+                    let mut inner = self.lock();
+                    // Validate generation, workload epoch, and PID directly
+                    // under held `inner` (NEVER calling `self.workload_pid()`!).
+                    if inner.descendant_obs_gen == obs_gen
+                        && inner.workload_epoch == sampled_workload_epoch
+                        && inner.state.runner_pid == runner_pid
+                    {
+                        inner.last_descendant_poll = Some(Instant::now());
+                        inner.last_descendant_pid = runner_pid;
+                        inner.background = count;
+                        inner.descendant_sample = Some((obs_gen, sampled_workload_epoch, runner_pid));
+                        if count > 0 {
+                            inner.clear_goal_idle_baseline();
+                        }
+                        (count, true)
+                    } else {
+                        (inner.background, false)
+                    }
+                }
+                Err(()) => {
+                    // Fail closed on scan error: invalidate sample & reset goal grace!
+                    let mut inner = self.lock();
+                    if inner.descendant_obs_gen == obs_gen
+                        && inner.workload_epoch == sampled_workload_epoch
+                        && inner.state.runner_pid == runner_pid
+                    {
+                        inner.descendant_sample = None;
+                        inner.clear_goal_idle_baseline();
+                    }
+                    (inner.background, false)
+                }
             }
         } else {
-            let mut inner = self.lock();
-            inner.last_descendant_poll = None;
-            inner.last_descendant_pid = 0;
-            0
+            (cached_bg, false)
         };
         if background == 0 && !self.interactive_active() {
             let wake_queued = {
@@ -11849,27 +13130,76 @@ impl Host {
                 }
             }
         }
-        // Quiescence + goal supervision.
-        let (quiet, idle_ms, goal, epoch, sequence) = {
+        // Quiescence + goal supervision (`HS-SUP-001`, `HS-RSHELL-020`).
+        let (
+            quiet,
+            goal_quiet,
+            wake_for_fresh_scan,
+            goal,
+            sup_epoch,
+            workload_epoch,
+            goal_idle_ep,
+            epoch,
+            sequence,
+        ) = {
             let mut inner = self.lock();
+            let now_mono = Instant::now();
             inner.background = background;
-            let s = &inner.state;
-            let busy = s.input_state != Some(WireInputState::Idle)
-                || !s.pending_interactive.is_empty()
-                || s.records.iter().any(|r| r.state != WireRecordState::Applied);
+            let (busy, expected_pid, goal_active_unpaused, frozen_now) = {
+                let s = &inner.state;
+                let busy = s.input_state != Some(WireInputState::Idle)
+                    || !s.pending_interactive.is_empty()
+                    || s.records.iter().any(|r| r.state != WireRecordState::Applied);
+                let expected_pid = if s.runner_pid > 1 && s.runner_pid != me {
+                    s.runner_pid
+                } else {
+                    0
+                };
+                let goal_active_unpaused = s
+                    .goal
+                    .as_ref()
+                    .is_some_and(|g| g.state == WireGoalState::Active && !g.completed && !g.paused);
+                (busy, expected_pid, goal_active_unpaused, s.frozen)
+            };
+            let child_busy = inner.osc_input_dirty == Some(InputState::Busy)
+                || inner.child_authority(now_mono) == ChildAuthority::InhibitsInput;
             if busy || background > 0 {
                 inner.idle_since = None;
             } else if inner.idle_since.is_none() {
-                inner.idle_since = Some(Instant::now());
+                inner.idle_since = Some(now_mono);
+            }
+            let descendant_fresh = inner.descendant_sample
+                == Some((inner.descendant_obs_gen, inner.workload_epoch, expected_pid));
+            if busy
+                || child_busy
+                || background > 0
+                || frozen_now
+                || !descendant_fresh
+                || !goal_active_unpaused
+            {
+                if inner.goal_idle_since.is_some() || inner.check_result.is_some() {
+                    inner.clear_goal_idle_baseline();
+                }
+            } else if inner.goal_idle_since.is_none() {
+                inner.goal_idle_since = Some(now_mono);
             }
             let idle_ms = inner
                 .idle_since
+                .map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
+            let goal_idle_ms = inner
+                .goal_idle_since
                 .map_or(0, |t| u64::try_from(t.elapsed().as_millis()).unwrap_or(u64::MAX));
             let probe = QuiescenceProbe {
                 input_state: inner.state.input_state.unwrap_or_default().into(),
                 background_work: util::clamp_u32(background),
                 frozen: inner.state.frozen,
                 elapsed_idle_ms: idle_ms,
+            };
+            let goal_probe = QuiescenceProbe {
+                input_state: inner.state.input_state.unwrap_or_default().into(),
+                background_work: util::clamp_u32(background),
+                frozen: inner.state.frozen,
+                elapsed_idle_ms: goal_idle_ms,
             };
             let grace = inner
                 .state
@@ -11878,25 +13208,103 @@ impl Host {
                 .map_or(core::DEFAULT_GRACE_MS, |g| {
                     u64::try_from(g.spec.grace_ms).unwrap_or(core::DEFAULT_GRACE_MS)
                 });
+            // For external runners (`expected_pid > 1`), require a fresh
+            // descendant scan completed during THIS tick before admitting any
+            // automatic goal action (`HS-RSHELL-020`). If grace crossed mid-tick
+            // after skipping the poll, defer and wake the ticker immediately.
+            let goal_raw_quiet =
+                descendant_fresh && !child_busy && core::is_truly_quiescent(goal_probe, grace);
+            let needs_fresh_scan = expected_pid > 1 && !polled_fresh_this_tick;
             (
                 core::is_truly_quiescent(probe, grace),
-                idle_ms,
+                goal_raw_quiet && !needs_fresh_scan,
+                goal_raw_quiet && needs_fresh_scan,
                 inner.state.goal.clone(),
+                inner.goal_supervision_epoch,
+                inner.workload_epoch,
+                inner.goal_idle_episode,
                 inner.state.epoch,
                 inner.state.sequence,
             )
         };
+        if wake_for_fresh_scan {
+            self.ticker_wake.notify_one();
+        }
         if quiet {
             let key = format!("quiescent:{epoch}:{sequence}");
             self.fire_event("quiescent", &key, "session is quiescent");
         }
-        if let Some(goal) = goal.filter(|g| g.state == WireGoalState::Active) {
-            self.supervise_goal(goal, quiet, idle_ms, background).await;
+        if let Some(goal) = goal.filter(|g| g.state == WireGoalState::Active && !g.completed && !g.paused)
+        {
+            self.supervise_goal(goal, sup_epoch, workload_epoch, goal_idle_ep, goal_quiet)
+                .await;
         }
         self.evaluate_queue_starvation().await;
     }
 
-    async fn supervise_goal(self: &Arc<Self>, goal: GoalStatus, quiet: bool, idle_ms: u64, bg: i64) {
+    #[allow(clippy::too_many_arguments)]
+    fn auto_goal_supervision_eligible(
+        &self,
+        inner: &Inner,
+        s: &State,
+        tag: &GoalTag,
+        sup_epoch: u64,
+        workload_epoch: u64,
+        expected_idle_episode: Option<u64>,
+        now_mono: Instant,
+    ) -> Option<QuiescenceProbe> {
+        if self.is_shutting_down()
+            || inner.poisoned
+            || s.stop_requested
+            || s.security_stopped
+            || s.frozen
+            || inner.workload_epoch != workload_epoch
+            || inner.goal_supervision_epoch != sup_epoch
+            || expected_idle_episode.is_some_and(|ep| inner.goal_idle_episode != ep)
+            || inner.background > 0
+            || s.input_state != Some(WireInputState::Idle)
+            || inner.osc_input_dirty == Some(InputState::Busy)
+            || inner.child_authority(now_mono) == ChildAuthority::InhibitsInput
+            || !s.pending_interactive.is_empty()
+            || s.records.iter().any(|r| r.state != WireRecordState::Applied)
+        {
+            return None;
+        }
+        let me = i64::from(std::process::id());
+        let expected_pid = if s.runner_pid > 1 && s.runner_pid != me {
+            s.runner_pid
+        } else {
+            0
+        };
+        if inner.descendant_sample != Some((inner.descendant_obs_gen, workload_epoch, expected_pid))
+        {
+            return None;
+        }
+        let g = s.goal.as_ref()?;
+        if !tag.matches(g) || g.completed || g.state != WireGoalState::Active || g.paused {
+            return None;
+        }
+        let since = inner.goal_idle_since?;
+        let elapsed_idle_ms =
+            u64::try_from(now_mono.saturating_duration_since(since).as_millis()).unwrap_or(u64::MAX);
+        let probe = QuiescenceProbe {
+            input_state: InputState::Idle,
+            background_work: 0,
+            frozen: false,
+            elapsed_idle_ms,
+        };
+        let grace = u64::try_from(g.spec.grace_ms).unwrap_or(core::DEFAULT_GRACE_MS);
+        core::is_truly_quiescent(probe, grace).then_some(probe)
+    }
+
+    async fn supervise_goal(
+        self: &Arc<Self>,
+        goal: GoalStatus,
+        sup_epoch: u64,
+        workload_epoch: u64,
+        goal_idle_ep: u64,
+        quiet: bool,
+    ) {
         let idx = usize::try_from(goal.current_index).unwrap_or(usize::MAX);
         let Some(step) = goal.steps.get(idx) else {
             return;
@@ -11904,104 +13312,354 @@ impl Host {
         if !quiet {
             return;
         }
+        let tag = GoalTag::of(&goal);
         if !step.check_cmd.trim().is_empty() {
             // Async CheckCmd: never on the RPC path (HS-RSHELL-007.2).
             let cached = self.lock().check_result.clone();
             match cached {
-                Some((tag, ok, reason)) if tag.matches(&goal) => {
+                Some((res_tag, res_sup, res_wl, res_idle, ok, reason))
+                    if res_tag.matches(&goal)
+                        && res_sup == sup_epoch
+                        && res_wl == workload_epoch
+                        && res_idle == goal_idle_ep =>
+                {
                     if ok {
-                        let _ = self.advance_goal(&tag, true, "");
-                    } else {
-                        self.lock().check_result = None;
-                        let _ = self.commit(|_, s| {
-                            if let Some(g) = s.goal.as_mut().filter(|g| tag.matches(g)) {
-                                g.predicate_satisfied = false;
-                                g.last_reason = reason;
+                        if self
+                            .advance_goal_inner(
+                                &res_tag,
+                                Some((res_sup, res_wl, res_idle)),
+                                None,
+                                true,
+                                "",
+                            )
+                            .is_err()
+                            && !self.is_poisoned()
+                        {
+                            // Consume stale cached success & reset grace on definite
+                            // admission refusal (e.g. step-notice capacity overflow)
+                            // so a subsequent tick never reuses an obsolete success.
+                            let mut inner = self.lock();
+                            if inner.check_result.as_ref().is_some_and(
+                                |(t, s, w, e, cached_ok, _)| {
+                                    *cached_ok
+                                        && t == &res_tag
+                                        && *s == res_sup
+                                        && *w == res_wl
+                                        && *e == res_idle
+                                },
+                            ) {
+                                inner.clear_goal_idle_baseline();
                             }
-                            Ok(())
-                        });
-                        self.nudge(&goal, idle_ms, bg);
+                        }
+                    } else {
+                        let persisted_reason = Self::sanitize_persisted_goal_reason(&reason);
+                        let post_commit = {
+                            let goal_guard = lock(&self.goal_op_lock);
+                            let now_mono = Instant::now();
+                            let updated_failed = self.commit_transition(
+                                CommitKind::GoalAdmission,
+                                |inner, s| {
+                                    if self
+                                        .auto_goal_supervision_eligible(
+                                            inner,
+                                            s,
+                                            &res_tag,
+                                            res_sup,
+                                            res_wl,
+                                            Some(res_idle),
+                                            now_mono,
+                                        )
+                                        .is_none()
+                                    {
+                                        return Ok(false);
+                                    }
+                                    if let Some(g) =
+                                        s.goal.as_mut().filter(|g| res_tag.matches(g))
+                                    {
+                                        g.predicate_satisfied = false;
+                                        g.last_reason = persisted_reason.clone();
+                                    }
+                                    Ok(true)
+                                },
+                                |inner, did_update| {
+                                    if *did_update {
+                                        inner.check_result = None;
+                                    }
+                                },
+                            );
+                            match updated_failed {
+                                Ok(true) => self.nudge_locked(
+                                    &goal_guard,
+                                    &res_tag,
+                                    res_sup,
+                                    res_wl,
+                                    Some(res_idle),
+                                ),
+                                Ok(false) => None,
+                                Err(_) => {
+                                    // Definite admission refusal (e.g. ACP capacity ceiling):
+                                    // consume cached failed predicate & reset grace baseline
+                                    // so subsequent ticks re-evaluate live without stalling
+                                    // or charging nudge budget (`HS-RSHELL-020`).
+                                    if !self.is_poisoned() {
+                                        self.lock().clear_goal_idle_baseline();
+                                    }
+                                    None
+                                }
+                            }
+                        };
+                        self.finish_nudge_post_commit(post_commit);
                     }
                 }
                 _ => {
-                    let mut inner = self.lock();
-                    if inner.check_running {
-                        return;
+                    {
+                        let mut inner = self.lock();
+                        if inner.check_running {
+                            return;
+                        }
+                        if self
+                            .auto_goal_supervision_eligible(
+                                &inner,
+                                &inner.state,
+                                &tag,
+                                sup_epoch,
+                                workload_epoch,
+                                Some(goal_idle_ep),
+                                Instant::now(),
+                            )
+                            .is_none()
+                        {
+                            return;
+                        }
+                        inner.check_running = true;
                     }
-                    inner.check_running = true;
-                    drop(inner);
                     let host = self.clone();
                     let cmd = step.check_cmd.clone();
-                    let tag = GoalTag::of(&goal);
                     tokio::spawn(async move {
+                        // Revalidate eligibility right before spawning external process.
+                        let still_eligible = {
+                            let mut inner = host.lock();
+                            let ok = host
+                                .auto_goal_supervision_eligible(
+                                    &inner,
+                                    &inner.state,
+                                    &tag,
+                                    sup_epoch,
+                                    workload_epoch,
+                                    Some(goal_idle_ep),
+                                    Instant::now(),
+                                )
+                                .is_some();
+                            if !ok {
+                                inner.check_running = false;
+                            }
+                            ok
+                        };
+                        if !still_eligible {
+                            return;
+                        }
                         let (ok, reason) = run_check(&cmd, &host.cfg.workspace).await;
                         let mut inner = host.lock();
                         inner.check_running = false;
-                        // Discard a result for a goal that was replaced,
-                        // cleared or advanced while the check ran.
-                        let current = inner.state.goal.as_ref().is_some_and(|g| tag.matches(g));
-                        inner.check_result = current.then_some((tag, ok, reason));
+                        // Discard stale result if supervision epoch, workload,
+                        // idle episode, or live eligibility changed while running.
+                        let current = host
+                            .auto_goal_supervision_eligible(
+                                &inner,
+                                &inner.state,
+                                &tag,
+                                sup_epoch,
+                                workload_epoch,
+                                Some(goal_idle_ep),
+                                Instant::now(),
+                            )
+                            .is_some();
+                        inner.check_result = current.then_some((
+                            tag,
+                            sup_epoch,
+                            workload_epoch,
+                            goal_idle_ep,
+                            ok,
+                            reason,
+                        ));
                     });
                 }
             }
             return;
         }
-        self.nudge(&goal, idle_ms, bg);
+        self.nudge_at(&tag, sup_epoch, workload_epoch, Some(goal_idle_ep));
     }
 
-    fn nudge(&self, goal: &GoalStatus, idle_ms: u64, bg: i64) {
-        if self
-            .lock()
-            .last_nudge
-            .is_some_and(|t| t.elapsed() < NUDGE_MIN_INTERVAL)
-        {
-            return;
-        }
-        let probe = QuiescenceProbe {
-            input_state: InputState::Idle,
-            background_work: util::clamp_u32(bg),
-            frozen: false,
-            elapsed_idle_ms: idle_ms,
-        };
-        let tag = GoalTag::of(goal);
-        let updated = self.commit(|_, s| {
-            let Some(g) = s.goal.as_mut() else {
-                return Ok(None);
-            };
-            if !tag.matches(g) || g.completed || g.state != WireGoalState::Active {
-                return Ok(None);
+    fn finish_nudge_post_commit(&self, post: Option<GoalAction>) {
+        match post {
+            Some(GoalAction::SendNudge) => {
+                self.notify_waiters();
+                self.wake.notify_one();
             }
-            let Ok(out) = core::goal_nudge(goal_chain(g), probe) else {
-                return Ok(None);
-            };
-            apply_chain(g, out.state);
-            g.last_nudge_at = util::now_rfc3339();
-            Ok(Some((out.action, g.clone())))
-        });
-        let Ok(Some((action, g))) = updated else {
-            return;
-        };
-        self.lock().last_nudge = Some(Instant::now());
-        match action {
-            GoalAction::SendNudge => {
-                let prompt = format!(
-                    "[Goal Continuation {}/{}] Objective: {}",
-                    g.nudges_sent, g.spec.max_nudges, g.active_objective()
-                );
-                let origin =
-                    InternalNoticeOrigin::goal_nudge(&g.spec.id, g.generation, g.current_index);
-                let _ = self.route_with_origin(
-                    "goal",
-                    internal_notice("nudge", &prompt),
-                    false,
-                    Some(origin),
-                );
-            }
-            GoalAction::EmitStalled => {
-                let key = format!("goal_stalled:{}", g.spec.id);
-                self.fire_event("goal_stalled", &key, "goal chain stalled");
+            Some(GoalAction::EmitStalled) => {
+                self.try_dispatch_deferred_goal_stalled();
             }
             _ => {}
+        }
+    }
+
+    fn nudge_at(
+        &self,
+        tag: &GoalTag,
+        sup_epoch: u64,
+        workload_epoch: u64,
+        expected_idle_episode: Option<u64>,
+    ) {
+        let post = {
+            let goal_guard = lock(&self.goal_op_lock);
+            self.nudge_locked(&goal_guard, tag, sup_epoch, workload_epoch, expected_idle_episode)
+        };
+        self.finish_nudge_post_commit(post);
+    }
+
+    #[cfg(test)]
+    fn nudge(&self, goal: &GoalStatus, _idle_ms: u64, _bg: i64) {
+        let (sup_epoch, workload_epoch) = {
+            let inner = self.lock();
+            (inner.goal_supervision_epoch, inner.workload_epoch)
+        };
+        self.nudge_at(&GoalTag::of(goal), sup_epoch, workload_epoch, None);
+    }
+
+    /// Executes `core::goal_nudge` AND (for `SendNudge`) admits the nudge
+    /// notice in ONE single atomic transaction under the caller-held
+    /// `goal_op_lock` (`HS-RSHELL-020`), so a capacity refusal or pre-rename
+    /// write error never burns nudge budget without delivering a notice.
+    fn nudge_locked(
+        &self,
+        _goal_guard: &std::sync::MutexGuard<'_, ()>,
+        tag: &GoalTag,
+        sup_epoch: u64,
+        workload_epoch: u64,
+        expected_idle_episode: Option<u64>,
+    ) -> Option<GoalAction> {
+        let now_mono = Instant::now();
+        let will_stall = {
+            let inner = self.lock();
+            if inner
+                .last_nudge
+                .is_some_and(|t| t.elapsed() < NUDGE_MIN_INTERVAL)
+            {
+                return None;
+            }
+            let probe = self.auto_goal_supervision_eligible(
+                &inner,
+                &inner.state,
+                tag,
+                sup_epoch,
+                workload_epoch,
+                expected_idle_episode,
+                now_mono,
+            )?;
+            let g = inner.state.goal.as_ref()?;
+            match core::goal_nudge(goal_chain(g), probe) {
+                Ok(out) => out.action == GoalAction::EmitStalled,
+                Err(_) => return None,
+            }
+        };
+        let commit_kind = if will_stall {
+            CommitKind::GoalAdmission
+        } else {
+            CommitKind::Admission
+        };
+        let adapter = self.cfg.adapter.clone();
+        let now_rfc3339 = util::now_rfc3339();
+        let updated = self.commit_transition(
+            commit_kind,
+            |inner, s| {
+                if inner
+                    .last_nudge
+                    .is_some_and(|t| t.elapsed() < NUDGE_MIN_INTERVAL)
+                {
+                    return Ok(None);
+                }
+                let Some(probe) = self.auto_goal_supervision_eligible(
+                    inner,
+                    s,
+                    tag,
+                    sup_epoch,
+                    workload_epoch,
+                    expected_idle_episode,
+                    now_mono,
+                ) else {
+                    return Ok(None);
+                };
+                let Some(g) = s.goal.as_mut() else {
+                    return Ok(None);
+                };
+                let Ok(out) = core::goal_nudge(goal_chain(g), probe) else {
+                    return Ok(None);
+                };
+                if will_stall && out.action != GoalAction::EmitStalled {
+                    return Ok(None);
+                }
+                apply_chain(g, out.state);
+                g.last_nudge_at = now_rfc3339.clone();
+                let updated_goal = g.clone();
+                match out.action {
+                    GoalAction::SendNudge => {
+                        let prompt = format!(
+                            "[Goal Continuation {}/{}] Objective: {}",
+                            updated_goal.nudges_sent,
+                            updated_goal.spec.max_nudges,
+                            updated_goal.active_objective()
+                        );
+                        let origin = InternalNoticeOrigin::goal_nudge(
+                            &updated_goal.spec.id,
+                            updated_goal.generation,
+                            updated_goal.current_index,
+                        );
+                        let iq_meta = self.admit_goal_notice_in_state(
+                            inner,
+                            s,
+                            &adapter,
+                            "nudge",
+                            prompt,
+                            origin,
+                            &now_rfc3339,
+                        )?;
+                        Ok(Some((GoalAction::SendNudge, updated_goal, iq_meta)))
+                    }
+                    GoalAction::EmitStalled => {
+                        Ok(Some((GoalAction::EmitStalled, updated_goal, None)))
+                    }
+                    _ => Ok(None),
+                }
+            },
+            |inner, res| {
+                let Some((action, g, iq_meta)) = res else {
+                    return;
+                };
+                let pub_now = Instant::now();
+                inner.last_nudge = Some(pub_now);
+                inner.clear_goal_idle_baseline();
+                if let Some((item_id, item_rev)) = iq_meta {
+                    inner.item_rev_next = inner.item_rev_next.max(*item_rev);
+                    inner.item_revs.insert(item_id.clone(), *item_rev);
+                    inner.first_pending_origin.insert(item_id.clone(), (pub_now, 0));
+                    if inner.burst_first_at.is_none() {
+                        inner.burst_first_at = Some(pub_now);
+                    }
+                    inner.burst_last_at = Some(pub_now);
+                    inner.prune_tracking();
+                }
+                if *action == GoalAction::EmitStalled {
+                    inner.deferred_goal_stalled = Some(DeferredGoalStalled {
+                        goal_id: g.spec.id.clone(),
+                        generation: g.generation,
+                        reminders_dispatched: false,
+                    });
+                }
+            },
+        );
+        match updated {
+            Ok(Some((action, _, _))) => Some(action),
+            _ => None,
         }
     }
 
@@ -15096,6 +16754,7 @@ mod tests {
             .deliver_hook(
                 hook.clone(),
                 gen_id,
+                0,
                 "intervention_needed",
                 "queue_starvation:wake-009:ep7",
                 "detail",
@@ -15189,6 +16848,7 @@ mod tests {
             .deliver_hook(
                 hook_v1.clone(),
                 gen_id,
+                0,
                 "intervention_needed",
                 ep_key,
                 "QUEUE_STARVATION episode=9 oldest_age_ms=210000 reason=busy",
@@ -15221,6 +16881,7 @@ mod tests {
             .deliver_hook(
                 hook_v2,
                 gen_id,
+                0,
                 "intervention_needed",
                 ep_key,
                 "QUEUE_STARVATION episode=9 oldest_age_ms=999999 reason=changed",
@@ -15308,6 +16969,13 @@ mod tests {
     }
 
     fn open_host_with_cfg(cfg: HostConfig) -> Result<Arc<Host>, TransportError> {
+        open_host_with_cfg_and_token(cfg, None)
+    }
+
+    fn open_host_with_cfg_and_token(
+        cfg: HostConfig,
+        self_token: Option<String>,
+    ) -> Result<Arc<Host>, TransportError> {
         if let Some(parent) = cfg.state_dir.parent() {
             use std::os::unix::fs::DirBuilderExt;
             let _ = std::fs::DirBuilder::new()
@@ -15317,7 +16985,28 @@ mod tests {
         }
         let store = SessionStore::open(&cfg.state_dir)?;
         let prior = store.read()?;
-        Host::new(cfg, store, prior)
+        Host::new_with_self_token(cfg, store, prior, self_token)
+    }
+
+    fn new_acp_test_host(dir: &std::path::Path, name: &str) -> Result<Arc<Host>, TransportError> {
+        let mut cfg = HostConfig::for_session(dir, name)?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Acp;
+        cfg.cmd = Some("true".to_owned());
+        cfg.selection = Selection {
+            vendor: "fixture".to_owned(),
+            model: "fixture-model".to_owned(),
+            reasoning: "medium".to_owned(),
+        };
+        crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg, store, None)?;
+        host.commit(|_, s| {
+            s.fence = Some(WireFence::Open);
+            s.input_state = Some(WireInputState::Idle);
+            Ok(())
+        })?;
+        Ok(host)
     }
 
     #[tokio::test]
@@ -15385,18 +17074,21 @@ mod tests {
             s.wake_hooks = vec![hook.clone()].into();
             s.starvation = None; // Cleared by drain ACK before async hook started.
         })?;
-        let gen_id = {
+        let (gen_id, tok_id) = {
             let mut inner = host.lock();
-            inner.hooks_inflight.insert(hook.id.clone());
+            let tok = inner
+                .reserve_hook_inflight(&hook.id, "intervention_needed", ep_key)
+                .ok_or("failed to reserve hook")?;
             inner.starvation_escalation_inflight = Some(ep_key.to_owned());
             let g = inner.hook_gen.entry(hook.id.clone()).or_insert(0);
             *g += 1;
-            *g
+            (*g, tok)
         };
         host.clone()
             .deliver_hook(
                 hook,
                 gen_id,
+                tok_id,
                 "intervention_needed",
                 ep_key,
                 "QUEUE_STARVATION episode=3 oldest_age_ms=200000 reason=busy",
@@ -15635,15 +17327,24 @@ mod tests {
                 ..Default::default()
             });
         })?;
-        let gen1 = {
+        let (gen1, tok1) = {
             let mut inner = host.lock();
-            inner.hooks_inflight.insert(hook.id.clone());
+            let tok = inner
+                .reserve_hook_inflight(&hook.id, "intervention_needed", &ep_key)
+                .ok_or("reserve gen1")?;
             inner.starvation_escalation_inflight = Some(ep_key.clone());
             inner.hook_gen.insert(hook.id.clone(), 1);
-            1
+            (1, tok)
         };
         host.clone()
-            .deliver_hook(hook.clone(), gen1, "intervention_needed", &ep_key, "QUEUE_STARVATION sat")
+            .deliver_hook(
+                hook.clone(),
+                gen1,
+                tok1,
+                "intervention_needed",
+                &ep_key,
+                "QUEUE_STARVATION sat",
+            )
             .await;
         {
             let guard = seen_enqueues.lock().map_err(|_| "poisoned")?;
@@ -15669,19 +17370,28 @@ mod tests {
                 ..Default::default()
             });
         })?;
-        let gen2 = {
+        let (gen2, tok2) = {
             let mut inner = host.lock();
-            inner.hooks_inflight.insert(hook.id.clone());
+            let tok = inner
+                .reserve_hook_inflight(&hook.id, "intervention_needed", &ep_key2)
+                .ok_or("reserve gen2")?;
             inner.starvation_escalation_inflight = Some(ep_key2.clone());
             inner.hook_gen.insert(hook.id.clone(), 2);
-            2
+            (2, tok)
         };
         let host_c = host.clone();
         let hook_c = hook.clone();
         let key_c = ep_key2.clone();
         let task = tokio::spawn(async move {
             host_c
-                .deliver_hook(hook_c, gen2, "intervention_needed", &key_c, "QUEUE_STARVATION sat2")
+                .deliver_hook(
+                    hook_c,
+                    gen2,
+                    tok2,
+                    "intervention_needed",
+                    &key_c,
+                    "QUEUE_STARVATION sat2",
+                )
                 .await;
         });
         tokio::time::timeout(Duration::from_secs(2), first_attempt_done.notified())
@@ -15714,19 +17424,28 @@ mod tests {
                 ..Default::default()
             });
         })?;
-        let gen3 = {
+        let (gen3, tok3) = {
             let mut inner = host.lock();
-            inner.hooks_inflight.insert(hook.id.clone());
+            let tok = inner
+                .reserve_hook_inflight(&hook.id, "intervention_needed", &ep_key3)
+                .ok_or("reserve gen3")?;
             inner.starvation_escalation_inflight = Some(ep_key3.clone());
             inner.hook_gen.insert(hook.id.clone(), 3);
-            3
+            (3, tok)
         };
         let host_c3 = host.clone();
         let hook_c3 = hook.clone();
         let key_c3 = ep_key3.clone();
         let task3 = tokio::spawn(async move {
             host_c3
-                .deliver_hook(hook_c3, gen3, "intervention_needed", &key_c3, "QUEUE_STARVATION sat3")
+                .deliver_hook(
+                    hook_c3,
+                    gen3,
+                    tok3,
+                    "intervention_needed",
+                    &key_c3,
+                    "QUEUE_STARVATION sat3",
+                )
                 .await;
         });
         tokio::time::timeout(Duration::from_secs(2), status_gate.notified())
@@ -17511,19 +19230,43 @@ mod tests {
         );
         ih.unregister_waiter(cw_id);
 
-        // 3c. Restart recovery suppresses persisted obsolete goal & invalidated reminder
-        // while retaining durable `pending_pty_submits` item and fired one-shot reminder!
-        let pty_goal_item = InteractiveQueueItem {
-            id: "iq-pty-protected".into(),
+        // 3c. Restart recovery suppresses persisted obsolete goal, invalidated
+        // reminder, AND proven paste-only (`Pasted`) obsolete goal nudge while
+        // strictly retaining co-batched unrelated `Pasted` external items,
+        // `Submit`-uncertain items, and fired one-shot reminders (`HS-RSHELL-020`)!
+        let pty_pasted_goal = InteractiveQueueItem {
+            id: "iq-pty-pasted-obsolete-goal".into(),
             source: "goal".into(),
-            prompt: "pasted before crash".into(),
+            prompt: "pasted obsolete nudge before crash".into(),
             created_at: "2026-12-26T00:00:00Z".into(),
             first_pending_at: "2026-12-26T00:00:00Z".into(),
             rev: 50,
             internal_origin: Some(InternalNoticeOrigin::goal_nudge("old-goal", 1, 0)),
             ..InteractiveQueueItem::default()
         };
-        let pty_digest = item_content_digest(&pty_goal_item);
+        let pty_pasted_external = InteractiveQueueItem {
+            id: "iq-pty-pasted-external".into(),
+            source: "enqueue".into(),
+            prompt: "co-batched pasted external item".into(),
+            created_at: "2026-12-26T00:00:00Z".into(),
+            first_pending_at: "2026-12-26T00:00:00Z".into(),
+            rev: 54,
+            internal_origin: None,
+            ..InteractiveQueueItem::default()
+        };
+        let pty_submit_goal = InteractiveQueueItem {
+            id: "iq-pty-submit-protected".into(),
+            source: "goal".into(),
+            prompt: "submit-uncertain goal nudge".into(),
+            created_at: "2026-12-26T00:00:01Z".into(),
+            first_pending_at: "2026-12-26T00:00:01Z".into(),
+            rev: 55,
+            internal_origin: Some(InternalNoticeOrigin::goal_nudge("old-goal", 1, 0)),
+            ..InteractiveQueueItem::default()
+        };
+        let pty_pasted_goal_digest = item_content_digest(&pty_pasted_goal);
+        let pty_pasted_ext_digest = item_content_digest(&pty_pasted_external);
+        let pty_submit_digest = item_content_digest(&pty_submit_goal);
         let mut inv_rem_origin = InternalNoticeOrigin::reminder("dead-rem", 2);
         inv_rem_origin.invalidated = true;
         let oneshot_origin = InternalNoticeOrigin::reminder("fired-once", 3);
@@ -17556,20 +19299,43 @@ mod tests {
                     internal_origin: Some(oneshot_origin),
                     ..InteractiveQueueItem::default()
                 },
-                pty_goal_item.clone(),
+                pty_pasted_goal.clone(),
+                pty_pasted_external.clone(),
+                pty_submit_goal.clone(),
             ]
             .into();
-            s.pending_pty_submits = vec![PendingPtySubmit {
-                token: 9,
-                created_at: pty_goal_item.created_at.clone(),
-                phase: PendingSubmitPhase::Pasted,
-                items: vec![PendingPtySubmitItem {
-                    id: pty_goal_item.id.clone(),
-                    rev: pty_goal_item.rev,
-                    created_at: pty_goal_item.created_at.clone(),
-                    prompt_digest: pty_digest,
-                }],
-            }];
+            s.pending_pty_submits = vec![
+                PendingPtySubmit {
+                    token: 9,
+                    created_at: pty_pasted_goal.created_at.clone(),
+                    phase: PendingSubmitPhase::Pasted,
+                    items: vec![
+                        PendingPtySubmitItem {
+                            id: pty_pasted_goal.id.clone(),
+                            rev: pty_pasted_goal.rev,
+                            created_at: pty_pasted_goal.created_at.clone(),
+                            prompt_digest: pty_pasted_goal_digest,
+                        },
+                        PendingPtySubmitItem {
+                            id: pty_pasted_external.id.clone(),
+                            rev: pty_pasted_external.rev,
+                            created_at: pty_pasted_external.created_at.clone(),
+                            prompt_digest: pty_pasted_ext_digest,
+                        },
+                    ],
+                },
+                PendingPtySubmit {
+                    token: 10,
+                    created_at: pty_submit_goal.created_at.clone(),
+                    phase: PendingSubmitPhase::Submit,
+                    items: vec![PendingPtySubmitItem {
+                        id: pty_submit_goal.id.clone(),
+                        rev: pty_submit_goal.rev,
+                        created_at: pty_submit_goal.created_at.clone(),
+                        prompt_digest: pty_submit_digest,
+                    }],
+                },
+            ];
         })?;
         drop(_w_rx);
         ih.close().await;
@@ -17582,8 +19348,19 @@ mod tests {
             .collect();
         assert!(!surviving_ids.contains(&"iq-restart-obsolete-goal".to_owned()));
         assert!(!surviving_ids.contains(&"iq-restart-inv-rem".to_owned()));
+        assert!(
+            !surviving_ids.contains(&"iq-pty-pasted-obsolete-goal".to_owned()),
+            "proven paste-only obsolete nudge must be cleaned on restart: {surviving_ids:?}"
+        );
         assert!(surviving_ids.contains(&"iq-restart-oneshot".to_owned()));
-        assert!(surviving_ids.contains(&"iq-pty-protected".to_owned()));
+        assert!(
+            surviving_ids.contains(&"iq-pty-pasted-external".to_owned()),
+            "co-batched unrelated Pasted external item must survive restart: {surviving_ids:?}"
+        );
+        assert!(
+            surviving_ids.contains(&"iq-pty-submit-protected".to_owned()),
+            "Submit-uncertain item must strictly survive restart: {surviving_ids:?}"
+        );
         reopened.close().await;
         Ok(())
     }
@@ -18180,27 +19957,6 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn acp_structured_backend_mock_fault_injection_and_custody_invariants() -> TestResult {
         use crate::structured::{MockStructuredBackend, StructuredEventSink};
-
-        fn new_acp_test_host(dir: &std::path::Path, name: &str) -> Result<Arc<Host>, TransportError> {
-            let mut cfg = HostConfig::for_session(dir, name)?;
-            cfg.mode = WireMode::Interactive;
-            cfg.interactive_backend = WireInteractiveBackend::Acp;
-            cfg.cmd = Some("true".to_owned());
-            cfg.selection = Selection {
-                vendor: "fixture".to_owned(),
-                model: "fixture-model".to_owned(),
-                reasoning: "medium".to_owned(),
-            };
-            crate::detach::create_private_dir_tree(&cfg.state_dir)?;
-            let store = SessionStore::open(&cfg.state_dir)?;
-            let host = Host::new(cfg, store, None)?;
-            host.commit(|_, s| {
-                s.fence = Some(WireFence::Open);
-                s.input_state = Some(WireInputState::Idle);
-                Ok(())
-            })?;
-            Ok(host)
-        }
 
         let dir = tempfile::Builder::new().prefix("acp-seam-").tempdir_in("/tmp")?;
 
@@ -19842,6 +21598,3313 @@ mod tests {
             rem_host.close().await;
             phost.close().await;
         }
+        Ok(())
+    }
+
+    // Claim (`HS-RSHELL-020`): Explicit GoalChain supervision
+    // suspension (`goal.pause` / `goal.resume`) strictly outside `sanctuary-core`:
+    // 1. Zero nudges while paused (`quiescent` WakeHook & reminders unaffected),
+    //    no auto-resume on arbitrary `send`/`enqueue`, restart & freeze/unfreeze persistence.
+    // 2. Preservation of step, check_cmd, generation, budget; fresh `goal_idle_since`
+    //    grace on actual `paused -> running` resume; idempotent repeat `goal.resume`
+    //    leaves `goal_idle_since`, cached `check_result`, and session `idle_since` intact.
+    // 3. Atomic single-transaction nudge rollback under queue pressure & pre-rename
+    //    storage failure (`StateWriteFailed` / `StateCapacityExceeded`), uncertain
+    //    `StateUpdateUnknown` poisoning, interactive teardown routing, headless waiter wake.
+    // 4. Non-reentrant `goal_op_lock` failed-predicate concurrency, session epoch
+    //    (`switch_mode`) & shutdown revalidation inside commit, authoritative OSC
+    //    `Working`/`Blocked` resetting `goal_idle_since` & invalidating slow `run_check`
+    //    across `Working -> Idle -> grace`, action-boundary descendant freshness & scan error.
+    // 5. All 4 delivery boundaries: PTY paste-settle abort-before-Enter (`claim.revoked`
+    //    strictly in successful `publish`, NOT on capacity refusal), already-released
+    //    proven `Pasted` cleanup vs `Submit`/`LegacyOmitted` protection, Tier-1 `wait`
+    //    ACK vs un-acked disconnect after resume/restart, ACP `AcpDispatch` boundary
+    //    & successor dispatch, headless `Host::start` startup suppression behind held fence.
+    // 6. Freeze-safe `goal_stalled` replay (freeze before dispatch, freeze during hook,
+    //    occupied hook settlement retry, reminder non-deadlock & single-fire dedup).
+    // 7. Pause-specific starvation (healthy/starved survivors, active ACP exclusion,
+    //    episode identity, escalation dedup) & ACP exact-boundary tests (raw-shrinkage
+    //    prospective growth, unpaused `CompleteGoal` with repeatable `goal_completed` hook).
+    // 8. Replacement (`goal.set`), clear (`goal.clear`), manual `goal.advance`
+    //    (`AdvanceStep` preserves pause, `CompleteGoal` clears pause), restart conservative
+    //    30s cooldown (`.999` + skew), and full per-op F-05 & `exhausted` refusal matrix.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn hs_rshell_020_goal_pause_resume_races_restart_and_invariants() -> TestResult {
+        use crate::structured::{MockStructuredBackend, StructuredBackend};
+
+        // Independent OS-thread deadlock watchdog (outside Tokio so synchronous
+        // mutex deadlocks cannot block timer preemption).
+        struct WatchdogGuard(Arc<std::sync::atomic::AtomicBool>);
+        impl WatchdogGuard {
+            fn start(label: &'static str, limit: Duration) -> Self {
+                let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let d2 = Arc::clone(&done);
+                let _ = std::thread::Builder::new()
+                    .name("hs20-watchdog".into())
+                    .spawn(move || {
+                        let dl = Instant::now() + limit;
+                        while !d2.load(std::sync::atomic::Ordering::Acquire) {
+                            if Instant::now() >= dl {
+                                eprintln!("HS-RSHELL-020 WATCHDOG TIMEOUT: {label}");
+                                std::process::abort();
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
+                        }
+                    });
+                Self(done)
+            }
+        }
+        impl Drop for WatchdogGuard {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+
+        let dir = tempfile::Builder::new().prefix("hs20-").tempdir_in("/tmp")?;
+        let tok = "0123456789abcdef0123456789abcdef";
+
+        // --- Part 1: Core pause/resume lifecycle, zero nudges, idempotency,
+        // no auto-resume on send, restart persistence, freeze/unfreeze, replacement/clear ---
+        let mut cfg = HostConfig::for_session(dir.path(), "hs20-main")?;
+        cfg.mode = WireMode::Headless;
+        cfg.input_state = Some(WireInputState::Idle);
+        let host = open_host_with_cfg_and_token(cfg.clone(), Some(tok.to_owned()))?;
+        set_state(&host, |s| {
+            s.input_state = Some(WireInputState::Idle);
+            s.fence = Some(WireFence::Open);
+        })?;
+
+        host.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![
+                    GoalStep {
+                        id: "s1".into(),
+                        objective: "STEP_ONE".into(),
+                        check_cmd: "exit 1".into(),
+                        ..GoalStep::default()
+                    },
+                    GoalStep {
+                        id: "s2".into(),
+                        objective: "STEP_TWO".into(),
+                        ..GoalStep::default()
+                    },
+                ]
+                .into(),
+                grace_ms: 80,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let g0 = host.snapshot().goal.ok_or("missing g0")?;
+        assert!(!g0.paused);
+
+        // Register a quiescent WakeHook to verify pausing GoalChain does NOT suppress quiescence!
+        let quiet_marker = dir.path().join("quiet-fired.txt");
+        host.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "hk-quiet".into(),
+                events: vec!["quiescent".to_owned()].into(),
+                command: format!("printf q > '{}'", quiet_marker.display()),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+
+        // Invalid raw-before-trim reason refused (`invalid_request`).
+        for bad in ["\nlead", "bidi\u{202E}x", &"a".repeat(257)] {
+            let err = host
+                .op_goal_pause(&Request {
+                    op: "goal.pause".into(),
+                    reason: bad.into(),
+                    ..Request::default()
+                })
+                .err()
+                .ok_or("expected invalid_request")?;
+            assert_eq!(err.code(), "invalid_request");
+        }
+
+        // Pause with reason; repeat pause without reason preserves original paused_at & pause_reason.
+        host.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            reason: "  waiting on review  ".into(),
+            ..Request::default()
+        })?;
+        let gp1 = host.snapshot().goal.ok_or("missing gp1")?;
+        assert!(gp1.paused);
+        assert_eq!(gp1.pause_reason, "waiting on review");
+        assert_eq!(gp1.spec.id, g0.spec.id);
+        assert_eq!(gp1.generation, g0.generation);
+        assert_eq!(gp1.current_index, 0);
+        assert_eq!(gp1.steps[0].check_cmd, "exit 1");
+        assert_eq!(gp1.nudges_sent, 0);
+        host.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            ..Request::default()
+        })?;
+        let gp2 = host.snapshot().goal.ok_or("missing gp2")?;
+        assert_eq!(gp2.paused_at, gp1.paused_at);
+        assert_eq!(gp2.pause_reason, "waiting on review");
+        // Effective transport guide MUST expose `pause [--reason TEXT]` and `resume`
+        // while strictly omitting the free-form `pause_reason`!
+        let guide_txt = crate::ops::render_guide(Some(&host.snapshot()), dir.path(), "hs20-main");
+        assert!(guide_txt.contains("pause [--reason TEXT]") && guide_txt.contains("resume"));
+        assert!(!guide_txt.contains("waiting on review"));
+
+        // Run ticks well past grace_ms while paused: ZERO nudges, `quiescent` hook STILL fires!
+        host.tick().await;
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        host.tick().await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        let st_paused = host.snapshot();
+        assert_eq!(st_paused.goal.as_ref().map(|g| g.nudges_sent), Some(0));
+        assert!(
+            !st_paused
+                .records
+                .iter()
+                .any(|r| r.internal_origin.as_ref().is_some_and(|o| o.kind == "goal_nudge")),
+            "paused goal must never enqueue a goal_nudge"
+        );
+        let q_deadline = Instant::now() + Duration::from_secs(3);
+        while !quiet_marker.exists() && Instant::now() < q_deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(quiet_marker.exists(), "quiescent WakeHook must still fire while goal is paused");
+
+        // Arbitrary `enqueue`/`send` MUST NOT auto-resume a paused goal.
+        host.op_enqueue(&Request {
+            op: "enqueue".into(),
+            notice: Notice {
+                id: "ext-while-paused".into(),
+                prompt: "unrelated message".into(),
+                ..Notice::default()
+            },
+            ..Request::default()
+        })
+        .await?;
+        set_state(&host, |s| {
+            for r in s.records.make_mut().iter_mut() {
+                r.state = WireRecordState::Applied;
+            }
+        })?;
+        assert!(
+            host.snapshot().goal.as_ref().is_some_and(|g| g.paused),
+            "arbitrary enqueue must never auto-resume goal"
+        );
+
+        // Freeze -> Unfreeze preserves `goal.paused == true`.
+        host.op_freeze("maintenance").await?;
+        assert!(host.snapshot().frozen);
+        assert!(host.snapshot().goal.as_ref().is_some_and(|g| g.paused));
+        host.op_unfreeze().await?;
+        assert!(!host.snapshot().frozen);
+        assert!(
+            host.snapshot().goal.as_ref().is_some_and(|g| g.paused),
+            "unfreeze must preserve explicit goal.paused"
+        );
+
+        // Restart persistence + startup headless `Queued` suppression behind `Held` fence:
+        // inject a stale queued headless `goal_nudge` + in-flight `Unknown` nudge behind `Held` fence.
+        set_state(&host, |s| {
+            s.fence = Some(WireFence::Held);
+            let n1 = Notice {
+                id: "nudge-pre-restart-q".into(),
+                prompt: "stale queued nudge".into(),
+                ..Notice::default()
+            };
+            let d1 = digest_notice_mode(&s.notice_mode, &n1, &s.selection);
+            let n2 = Notice {
+                id: "nudge-pre-restart-u".into(),
+                prompt: "inflight unknown nudge".into(),
+                ..Notice::default()
+            };
+            let d2 = digest_notice_mode(&s.notice_mode, &n2, &s.selection);
+            let next1 = s.sequence + 1;
+            let next2 = s.sequence + 2;
+            s.records.make_mut().push(Record {
+                notice: n1,
+                digest: d1,
+                sequence: next1,
+                state: WireRecordState::Queued,
+                internal_origin: Some(InternalNoticeOrigin::goal_nudge(&g0.spec.id, g0.generation, 0)),
+                ..Record::default()
+            });
+            s.records.make_mut().push(Record {
+                notice: n2,
+                digest: d2,
+                sequence: next2,
+                state: WireRecordState::Unknown,
+                internal_origin: Some(InternalNoticeOrigin::goal_nudge(&g0.spec.id, g0.generation, 0)),
+                ..Record::default()
+            });
+            s.sequence = next2;
+        })?;
+        host.close().await;
+
+        let reopened = open_host_with_cfg_and_token(cfg.clone(), Some(tok.to_owned()))?;
+        // Exercise the REAL `Host::start()` startup reconciliation path (no simulated shortcut):
+        // suppresses obsolete `Queued` headless nudge while preserving in-flight `Unknown` record!
+        reopened.start().await?;
+        let snap_reopen = reopened.snapshot();
+        assert!(snap_reopen.goal.as_ref().is_some_and(|g| g.paused && g.generation == g0.generation));
+        assert_eq!(snap_reopen.fence, Some(WireFence::Unknown));
+        let rec_q = snap_reopen
+            .records
+            .iter()
+            .find(|r| r.notice.id == "nudge-pre-restart-q")
+            .ok_or("missing rec_q")?;
+        assert_eq!(rec_q.state, WireRecordState::Applied);
+        assert!(rec_q.suppressed, "startup must suppress obsolete Queued headless nudge");
+        let rec_u = snap_reopen
+            .records
+            .iter()
+            .find(|r| r.notice.id == "nudge-pre-restart-u")
+            .ok_or("missing rec_u")?;
+        assert_eq!(rec_u.state, WireRecordState::Unknown, "Unknown record must stay preserved");
+
+        // Clean records so queue is empty, verify fresh `goal_idle_since` on actual resume
+        // vs idempotent repeat `goal.resume` preserving `goal_idle_since`, `idle_since`, and `check_result`.
+        set_state(&reopened, |s| {
+            s.fence = Some(WireFence::Open);
+            s.input_state = Some(WireInputState::Idle);
+            for r in s.records.make_mut().iter_mut() {
+                r.state = WireRecordState::Applied;
+            }
+            if let Some(g) = s.goal.as_mut() {
+                g.spec.grace_ms = 250;
+                g.steps.make_mut()[0].check_cmd.clear();
+            }
+        })?;
+        // Establish session `idle_since` BEFORE resume.
+        reopened.tick().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        reopened.tick().await;
+        let idle_before_resume = reopened.lock().idle_since;
+        assert!(idle_before_resume.is_some());
+        assert_eq!(reopened.snapshot().goal.as_ref().map(|g| g.nudges_sent), Some(0));
+
+        // Actual `paused -> running` resume starts fresh 250ms `goal_idle_since` WITHOUT clearing `idle_since`!
+        reopened.op_goal_resume(&Request {
+            op: "goal.resume".into(),
+            ..Request::default()
+        })?;
+        assert_eq!(
+            reopened.lock().idle_since,
+            idle_before_resume,
+            "goal.resume must not disturb session-level idle_since"
+        );
+        assert!(reopened.lock().goal_idle_since.is_none());
+        reopened.tick().await;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        reopened.tick().await;
+        assert_eq!(
+            reopened.snapshot().goal.as_ref().map(|g| g.nudges_sent),
+            Some(0),
+            "resumed goal must wait full fresh 250ms grace"
+        );
+
+        // Idempotent repeat `goal.resume` on already-running goal MUST preserve `goal_idle_since`,
+        // `goal_supervision_epoch`, and cached `check_result`!
+        let baseline_before_noop = reopened.lock().goal_idle_since;
+        let sup_before_noop = reopened.lock().goal_supervision_epoch;
+        let g_live = reopened.snapshot().goal.ok_or("missing live goal")?;
+        {
+            let mut inner = reopened.lock();
+            let wl = inner.workload_epoch;
+            let ep = inner.goal_idle_episode;
+            inner.check_result = Some((
+                GoalTag::of(&g_live),
+                sup_before_noop,
+                wl,
+                ep,
+                false,
+                "cached".into(),
+            ));
+        }
+        reopened.op_goal_resume(&Request {
+            op: "goal.resume".into(),
+            ..Request::default()
+        })?;
+        assert_eq!(reopened.lock().goal_idle_since, baseline_before_noop);
+        assert_eq!(reopened.lock().goal_supervision_epoch, sup_before_noop);
+        assert!(
+            reopened.lock().check_result.is_some(),
+            "idempotent no-op resume must preserve cached check_result"
+        );
+        reopened.lock().check_result = None;
+
+        // Wait remainder of fresh 250ms grace -> nudge #1 fires atomically!
+        tokio::time::sleep(Duration::from_millis(210)).await;
+        reopened.tick().await;
+        let after_n1 = reopened.snapshot();
+        assert_eq!(after_n1.goal.as_ref().map(|g| g.nudges_sent), Some(1));
+        assert!(after_n1.records.iter().any(|r| {
+            r.state == WireRecordState::Queued
+                && r.internal_origin.as_ref().is_some_and(|o| o.kind == "goal_nudge")
+        }));
+
+        // --- Part 2: Unconditional conservative restart cooldown (slow pre-rename
+        // writes, `.999` truncation, AND arbitrary forward NTP wall-clock jumps) ---
+        {
+            let mut inner = reopened.lock();
+            let now_ms = 1_766_900_120_000u64;
+            // Even when wall clock claims 60s elapsed (e.g. NTP forward jump or
+            // slow delayed write), restore a full monotonic 30s interval!
+            for last_ms in [now_ms - 60_000, now_ms - 32_000, now_ms - 30_000, now_ms + 60_000] {
+                if let Some(g) = inner.state.goal.as_mut() {
+                    g.last_nudge_at = util::rfc3339_from_ms(last_ms);
+                }
+                inner.last_nudge = None;
+                inner.reconstruct_restart_last_nudge(Instant::now(), now_ms);
+                assert!(
+                    inner.last_nudge.is_some_and(|t| t.elapsed() < Duration::from_secs(2)),
+                    "restart with prior last_nudge_at must unconditionally restore full 30s monotonic cooldown"
+                );
+            }
+            // Zero timestamp (no prior nudge) leaves `last_nudge = None`.
+            if let Some(g) = inner.state.goal.as_mut() {
+                g.last_nudge_at = GO_ZERO_TIME.into();
+            }
+            inner.last_nudge = None;
+            inner.reconstruct_restart_last_nudge(Instant::now(), now_ms);
+            assert!(inner.last_nudge.is_none());
+        }
+
+        // --- Part 3: Atomic nudge rollback on pre-rename failure & uncertain write poisoning ---
+        set_state(&reopened, |s| {
+            for r in s.records.make_mut().iter_mut() {
+                r.state = WireRecordState::Applied;
+            }
+        })?;
+        {
+            let mut inner = reopened.lock();
+            inner.last_nudge = None;
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(5));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+        }
+        let g_pre_fail = reopened.snapshot().goal.ok_or("missing goal")?;
+        let recs_pre_fail = reopened.snapshot().records.len();
+        *lock(&reopened.inject_next_write_error) = Some(StoreError::StateCapacityExceeded);
+        reopened.nudge(&g_pre_fail, 5_000, 0);
+        assert_eq!(
+            reopened.snapshot().goal.as_ref().map(|g| g.nudges_sent),
+            Some(g_pre_fail.nudges_sent),
+            "pre-rename capacity refusal must roll back nudges_sent atomically"
+        );
+        assert_eq!(reopened.snapshot().records.len(), recs_pre_fail);
+        assert!(
+            reopened.lock().last_nudge.is_none(),
+            "last_nudge must not be published on failed persistence"
+        );
+
+        // --- Part 4: Manual `goal.advance` while paused (`AdvanceStep` preserves pause,
+        // `CompleteGoal` clears pause), `goal.set` / `goal.clear` while paused,
+        // session epoch mismatch (`stale_session`), and `exhausted` / F-05 matrix ---
+        reopened.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            reason: "step pause".into(),
+            ..Request::default()
+        })?;
+        // Stale epoch rejected inside commit (`stale_session`).
+        let stale_err = reopened
+            .op_goal_resume_at(
+                &Request {
+                    op: "goal.resume".into(),
+                    ..Request::default()
+                },
+                Some(("hs20-main", reopened.snapshot().epoch.saturating_add(99))),
+            )
+            .err()
+            .ok_or("expected stale_session")?;
+        assert_eq!(stale_err.code(), "stale_session");
+
+        // Manual advance step 1 -> step 2 preserves `paused == true`!
+        reopened
+            .op_goal_advance(&Request {
+                op: "goal.advance".into(),
+                ..Request::default()
+            })
+            .await?;
+        let g_step2 = reopened.snapshot().goal.ok_or("missing step2")?;
+        assert_eq!(g_step2.current_index, 1);
+        assert!(g_step2.paused, "AdvanceStep must preserve explicit pause");
+        assert_eq!(g_step2.pause_reason, "step pause");
+        // Final step completion clears `paused = false`!
+        reopened
+            .op_goal_advance(&Request {
+                op: "goal.advance".into(),
+                ..Request::default()
+            })
+            .await?;
+        let g_done = reopened.snapshot().goal.ok_or("missing done")?;
+        assert!(g_done.completed && !g_done.paused && g_done.paused_at.is_empty() && g_done.pause_reason.is_empty());
+
+        // Set fresh paused goal -> replace with `goal.set` creates fresh unpaused goal;
+        // pause -> `goal.clear` clears cleanly.
+        reopened.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "REPLACE_ME".into(),
+                grace_ms: 500,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let gen_old = reopened.snapshot().goal.ok_or("missing")?.generation;
+        reopened.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            reason: "before replace".into(),
+            ..Request::default()
+        })?;
+        reopened.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "REPLACED".into(),
+                grace_ms: 500,
+                max_nudges: 1,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let g_rep = reopened.snapshot().goal.ok_or("missing replaced")?;
+        assert!(!g_rep.paused && g_rep.generation > gen_old);
+        reopened.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            ..Request::default()
+        })?;
+        reopened.op_goal_clear(&Request {
+            op: "goal.clear".into(),
+            ..Request::default()
+        })?;
+        assert!(reopened.snapshot().goal.is_none());
+
+        // Full table-driven F-05, feature-flag, ownership, and exhausted refusal matrix
+        // across ALL 5 goal operations (`goal.set`, `goal.clear`, `goal.pause`, `goal.resume`, `goal.advance`):
+        for (is_self_goal, expected_self_pause_code) in [(false, "access_locked"), (true, "goal_not_active")] {
+            reopened.op_goal_set(&Request {
+                op: "goal.set".into(),
+                self_token: if is_self_goal { tok.into() } else { String::new() },
+                goal: Some(GoalControl {
+                    objective: "EXHAUST_TEST".into(),
+                    grace_ms: 50,
+                    max_nudges: 1,
+                    ..GoalControl::default()
+                }),
+                ..Request::default()
+            })?;
+            set_state(&reopened, |s| {
+                if let Some(g) = s.goal.as_mut() {
+                    g.state = WireGoalState::Exhausted;
+                    g.nudges_sent = 1;
+                }
+            })?;
+            // Authorized external caller: pause, resume, advance ALL -> `goal_not_active`.
+            assert_eq!(
+                reopened.op_goal_pause(&Request { op: "goal.pause".into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+                Some("goal_not_active".to_owned())
+            );
+            assert_eq!(
+                reopened.op_goal_resume(&Request { op: "goal.resume".into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+                Some("goal_not_active".to_owned())
+            );
+            assert_eq!(
+                reopened.op_goal_advance(&Request { op: "goal.advance".into(), ..Request::default() }).await.err().map(|e| e.code().to_owned()),
+                Some("goal_not_active".to_owned())
+            );
+            // SelfToken caller on exhausted goal:
+            // - `pause`/`resume`: `access_locked` on operator goal, `goal_not_active` on self goal
+            // - `advance`: `goal_not_active` (NEVER completes from exhausted!)
+            // - `set`/`clear`: `access_locked` on exhausted operator goal, `ok` on exhausted self goal!
+            assert_eq!(
+                reopened.op_goal_pause(&Request { op: "goal.pause".into(), self_token: tok.into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+                Some(expected_self_pause_code.to_owned())
+            );
+            assert_eq!(
+                reopened.op_goal_resume(&Request { op: "goal.resume".into(), self_token: tok.into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+                Some(expected_self_pause_code.to_owned())
+            );
+            assert_eq!(
+                reopened.op_goal_advance(&Request { op: "goal.advance".into(), self_token: tok.into(), ..Request::default() }).await.err().map(|e| e.code().to_owned()),
+                Some("goal_not_active".to_owned())
+            );
+            if !is_self_goal {
+                assert_eq!(
+                    reopened
+                        .op_goal_set(&Request {
+                            op: "goal.set".into(),
+                            self_token: tok.into(),
+                            goal: Some(GoalControl {
+                                objective: "HIJACK_EXHAUSTED".into(),
+                                ..GoalControl::default()
+                            }),
+                            ..Request::default()
+                        })
+                        .err()
+                        .map(|e| e.code().to_owned()),
+                    Some("access_locked".to_owned())
+                );
+                assert_eq!(
+                    reopened
+                        .op_goal_clear(&Request {
+                            op: "goal.clear".into(),
+                            self_token: tok.into(),
+                            ..Request::default()
+                        })
+                        .err()
+                        .map(|e| e.code().to_owned()),
+                    Some("access_locked".to_owned())
+                );
+                reopened.op_goal_clear(&Request { op: "goal.clear".into(), ..Request::default() })?;
+            } else {
+                // SelfToken CAN clear its own exhausted self-goal directly (fresh fixture).
+                reopened.op_goal_clear(&Request {
+                    op: "goal.clear".into(),
+                    self_token: tok.into(),
+                    ..Request::default()
+                })?;
+                assert!(reopened.snapshot().goal.is_none());
+                // Separate fresh exhausted self-goal: SelfToken CAN replace it directly via `goal.set`!
+                reopened.op_goal_set(&Request {
+                    op: "goal.set".into(),
+                    self_token: tok.into(),
+                    goal: Some(GoalControl {
+                        objective: "EXHAUST_SELF_REPLACE".into(),
+                        grace_ms: 50,
+                        max_nudges: 1,
+                        ..GoalControl::default()
+                    }),
+                    ..Request::default()
+                })?;
+                set_state(&reopened, |s| {
+                    if let Some(g) = s.goal.as_mut() {
+                        g.state = WireGoalState::Exhausted;
+                        g.nudges_sent = 1;
+                    }
+                })?;
+                reopened.op_goal_set(&Request {
+                    op: "goal.set".into(),
+                    self_token: tok.into(),
+                    goal: Some(GoalControl {
+                        objective: "SELF_REPLACE_EXHAUSTED".into(),
+                        ..GoalControl::default()
+                    }),
+                    ..Request::default()
+                })?;
+                assert_eq!(
+                    reopened.snapshot().goal.as_ref().map(|g| g.spec.objective.as_str()),
+                    Some("SELF_REPLACE_EXHAUSTED")
+                );
+                reopened.op_goal_clear(&Request {
+                    op: "goal.clear".into(),
+                    self_token: tok.into(),
+                    ..Request::default()
+                })?;
+            }
+        }
+        // Complete feature-flag & access-mode combinations across ALL 5 goal operations
+        // (`set`, `clear`, `pause`, `resume`, `advance`) with independent state resets:
+        // 1. `agent_self_goals=false`, `external_goals=false`, `local` -> ALL 5 refused `access_locked`!
+        reopened.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "FEAT_MATRIX_1".into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        set_state(&reopened, |s| {
+            s.access_mode = Some(WireAccessMode::Local);
+            let f = s.features.get_or_insert_with(Default::default);
+            f.agent_self_goals = false;
+            f.external_goals = false;
+        })?;
+        assert_eq!(
+            reopened
+                .op_goal_set(&Request {
+                    op: "goal.set".into(),
+                    self_token: tok.into(),
+                    goal: Some(GoalControl { objective: "DENIED_SET".into(), ..GoalControl::default() }),
+                    ..Request::default()
+                })
+                .err()
+                .map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        assert_eq!(
+            reopened.op_goal_pause(&Request { op: "goal.pause".into(), self_token: tok.into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        assert_eq!(
+            reopened.op_goal_resume(&Request { op: "goal.resume".into(), self_token: tok.into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        assert_eq!(
+            reopened.op_goal_advance(&Request { op: "goal.advance".into(), self_token: tok.into(), ..Request::default() }).await.err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        assert_eq!(
+            reopened.op_goal_clear(&Request { op: "goal.clear".into(), self_token: tok.into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        // 2. `agent_self_goals=false`, `external_goals=true`, `local` -> SelfToken falls back to External and ALL 5 ops succeed!
+        set_state(&reopened, |s| {
+            s.access_mode = Some(WireAccessMode::Local);
+            let f = s.features.get_or_insert_with(Default::default);
+            f.agent_self_goals = false;
+            f.external_goals = true;
+        })?;
+        reopened.op_goal_set(&Request {
+            op: "goal.set".into(),
+            self_token: tok.into(),
+            goal: Some(GoalControl {
+                steps: vec![
+                    GoalStep { id: "fb1".into(), objective: "FB1".into(), ..GoalStep::default() },
+                    GoalStep { id: "fb2".into(), objective: "FB2".into(), ..GoalStep::default() },
+                ]
+                .into(),
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        reopened.op_goal_pause(&Request { op: "goal.pause".into(), self_token: tok.into(), ..Request::default() })?;
+        reopened.op_goal_resume(&Request { op: "goal.resume".into(), self_token: tok.into(), ..Request::default() })?;
+        reopened.op_goal_advance(&Request { op: "goal.advance".into(), self_token: tok.into(), ..Request::default() }).await?;
+        assert_eq!(reopened.snapshot().goal.as_ref().map(|g| g.current_index), Some(1));
+        reopened.op_goal_clear(&Request { op: "goal.clear".into(), self_token: tok.into(), ..Request::default() })?;
+        assert!(reopened.snapshot().goal.is_none());
+        // 3. `agent_self_goals=false`, `external_goals=true`, `locked` -> SelfToken falls back to External -> ALL 5 refused `access_locked`!
+        reopened.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl { objective: "FEAT_LOCKED".into(), ..GoalControl::default() }),
+            ..Request::default()
+        })?;
+        set_state(&reopened, |s| {
+            s.access_mode = Some(WireAccessMode::Locked);
+        })?;
+        assert_eq!(
+            reopened
+                .op_goal_set(&Request {
+                    op: "goal.set".into(),
+                    self_token: tok.into(),
+                    goal: Some(GoalControl { objective: "LOCKED_SET".into(), ..GoalControl::default() }),
+                    ..Request::default()
+                })
+                .err()
+                .map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        assert_eq!(
+            reopened.op_goal_pause(&Request { op: "goal.pause".into(), self_token: tok.into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        assert_eq!(
+            reopened.op_goal_resume(&Request { op: "goal.resume".into(), self_token: tok.into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        assert_eq!(
+            reopened.op_goal_advance(&Request { op: "goal.advance".into(), self_token: tok.into(), ..Request::default() }).await.err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        assert_eq!(
+            reopened.op_goal_clear(&Request { op: "goal.clear".into(), self_token: tok.into(), ..Request::default() }).err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned())
+        );
+        // Restore defaults and verify authorization/epoch change mid-`run_check` during
+        // `op_goal_advance_at` synchronized via deterministic file barriers (zero fixed sleep)!
+        set_state(&reopened, |s| {
+            s.access_mode = Some(WireAccessMode::Local);
+            let f = s.features.get_or_insert_with(Default::default);
+            f.agent_self_goals = true;
+            f.external_goals = true;
+        })?;
+        let auth_race_marker = dir.path().join("auth-race-started.txt");
+        reopened.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "slow".into(),
+                    objective: "SLOW_CHECK".into(),
+                    check_cmd: format!("printf a > '{}'; sleep 0.25", auth_race_marker.display()),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                grace_ms: 500,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let ep_before_race = reopened.snapshot().epoch;
+        let h_adv = reopened.clone();
+        let adv_task = tokio::spawn(async move {
+            h_adv
+                .op_goal_advance_at(
+                    &Request {
+                        op: "goal.advance".into(),
+                        self_token: tok.into(),
+                        ..Request::default()
+                    },
+                    Some(("hs20-main", ep_before_race)),
+                )
+                .await
+        });
+        let ar_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&auth_race_marker).unwrap_or_default() != "a"
+            && Instant::now() < ar_dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&auth_race_marker)?, "a");
+        // Operator pauses while SelfToken's `run_check` is genuinely running -> commit-time F-05 recheck refuses with `access_locked`!
+        reopened.op_goal_pause(&Request { op: "goal.pause".into(), reason: "mid-check pause".into(), ..Request::default() })?;
+        let adv_res = adv_task.await?;
+        assert_eq!(
+            adv_res.err().map(|e| e.code().to_owned()),
+            Some("access_locked".to_owned()),
+            "operator pause mid-run_check must refuse SelfToken advance at commit"
+        );
+        // Also verify epoch change mid-`run_check` refuses with `stale_session` (barrier-synced)!
+        let _ = std::fs::remove_file(&auth_race_marker);
+        reopened.op_goal_resume(&Request { op: "goal.resume".into(), ..Request::default() })?;
+        let h_adv2 = reopened.clone();
+        let adv_task2 = tokio::spawn(async move {
+            h_adv2
+                .op_goal_advance_at(
+                    &Request {
+                        op: "goal.advance".into(),
+                        ..Request::default()
+                    },
+                    Some(("hs20-main", ep_before_race)),
+                )
+                .await
+        });
+        let ar2_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&auth_race_marker).unwrap_or_default() != "a"
+            && Instant::now() < ar2_dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&auth_race_marker)?, "a");
+        set_state(&reopened, |s| s.epoch += 1)?;
+        let adv_res2 = adv_task2.await?;
+        assert_eq!(
+            adv_res2.err().map(|e| e.code().to_owned()),
+            Some("stale_session".to_owned()),
+            "epoch bump mid-run_check must refuse advance at commit"
+        );
+        reopened.op_goal_clear(&Request { op: "goal.clear".into(), ..Request::default() })?;
+        reopened.close().await;
+
+        // --- Part 5: Bounded failed-predicate concurrency (zero `goal_op_lock` re-entrancy!),
+        // authoritative OSC `Working -> Idle -> grace` invalidating slow `run_check`,
+        // and freeze-safe `goal_stalled` replay + event reminder non-deadlock ---
+        let mut fcfg = HostConfig::for_session(dir.path(), "hs20-races")?;
+        fcfg.mode = WireMode::Headless;
+        fcfg.input_state = Some(WireInputState::Idle);
+        let fhost = open_host_with_cfg(fcfg)?;
+        set_state(&fhost, |s| {
+            s.input_state = Some(WireInputState::Idle);
+            s.fence = Some(WireFence::Open);
+        })?;
+        fhost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "s1".into(),
+                    objective: "PRED_FAIL".into(),
+                    check_cmd: "exit 1".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                grace_ms: 10,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        {
+            let mut inner = fhost.lock();
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            let g = inner.state.goal.clone().ok_or("missing goal")?;
+            let sup = inner.goal_supervision_epoch;
+            let wl = inner.workload_epoch;
+            let ep = inner.goal_idle_episode;
+            inner.check_result = Some((GoalTag::of(&g), sup, wl, ep, false, "predicate failed".into()));
+        }
+        // Must complete promptly without deadlocking `goal_op_lock` (guarded by OS watchdog)!
+        let _wd_pred = WatchdogGuard::start("failed-predicate supervise_goal", Duration::from_secs(10));
+        let (g_snap, sup_snap, wl_snap, ep_snap) = {
+            let inner = fhost.lock();
+            (
+                inner.state.goal.clone().ok_or("missing")?,
+                inner.goal_supervision_epoch,
+                inner.workload_epoch,
+                inner.goal_idle_episode,
+            )
+        };
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            fhost.supervise_goal(g_snap, sup_snap, wl_snap, ep_snap, true),
+        )
+        .await
+        .map_err(|_| "failed-predicate supervise_goal deadlocked")?;
+        drop(_wd_pred);
+        assert_eq!(fhost.snapshot().goal.as_ref().map(|g| g.nudges_sent), Some(1));
+        assert_eq!(
+            fhost.snapshot().goal.as_ref().map(|g| g.last_reason.as_str()),
+            Some("predicate failed")
+        );
+
+        // Authoritative OSC `Working` under exhausted token bucket resets `goal_idle_since`
+        // and increments `goal_idle_episode`, invalidating any prior `check_result`!
+        let ep_before_osc = {
+            let mut inner = fhost.lock();
+            inner.osc_commit_tokens = 0;
+            inner.osc_commit_refill = Some(Instant::now());
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.goal_idle_episode
+        };
+        fhost.apply_osc7501_batch(
+            vec![sanctuary_wire::ProgramStatus {
+                state: sanctuary_wire::Osc7501State::Working,
+                app: "agent".into(),
+                ..Default::default()
+            }],
+            true,
+            *fhost.interactive_gen_tx.borrow(),
+        );
+        assert!(fhost.lock().goal_idle_since.is_none());
+        assert!(fhost.lock().goal_idle_episode > ep_before_osc);
+        assert_eq!(fhost.lock().osc_input_dirty, Some(InputState::Busy));
+
+        // Freeze-safe `goal_stalled` replay with BOTH a WakeHook AND a `goal_stalled` Reminder
+        // (proving zero `inner` re-entrancy deadlock on `fire_reminder` AND single-fire delivery on unfreeze!).
+        let stalled_marker = dir.path().join("stalled-hook.txt");
+        fhost.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "hk-stalled".into(),
+                events: vec!["goal_stalled".to_owned()].into(),
+                command: format!("printf stalled >> '{}'", stalled_marker.display()),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+        fhost.op_reminder_add(&Request {
+            op: "reminder.add".into(),
+            reminder: Some(Reminder {
+                id: "rem-stalled".into(),
+                prompt: "handle stall".into(),
+                trigger_event: "goal_stalled".into(),
+                once: false,
+                enabled: true,
+                ..Reminder::default()
+            }),
+            ..Request::default()
+        })?;
+        set_state(&fhost, |s| {
+            for r in s.records.make_mut().iter_mut() {
+                r.state = WireRecordState::Applied;
+            }
+            if let Some(g) = s.goal.as_mut() {
+                g.state = WireGoalState::Exhausted;
+                g.nudges_sent = g.spec.max_nudges;
+            }
+        })?;
+        let ex_goal = fhost.snapshot().goal.ok_or("missing ex_goal")?;
+        // Arm `deferred_goal_stalled` and freeze BEFORE dispatch -> must stay armed while frozen!
+        fhost.op_freeze("hold-during-stall").await?;
+        fhost.lock().deferred_goal_stalled = Some(DeferredGoalStalled {
+            goal_id: ex_goal.spec.id.clone(),
+            generation: ex_goal.generation,
+            reminders_dispatched: false,
+        });
+        fhost.try_dispatch_deferred_goal_stalled();
+        assert!(
+            fhost.lock().deferred_goal_stalled.is_some(),
+            "frozen session must keep deferred_goal_stalled armed"
+        );
+        assert!(!stalled_marker.exists());
+        // Unfreeze -> dispatches `goal_stalled` hook AND reminder without deadlocking!
+        let _wd_unfreeze = WatchdogGuard::start("unfreeze deferred_goal_stalled", Duration::from_secs(10));
+        tokio::time::timeout(Duration::from_secs(5), fhost.op_unfreeze())
+            .await
+            .map_err(|_| "unfreeze deferred_goal_stalled deadlocked")??;
+        drop(_wd_unfreeze);
+        let dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&stalled_marker).unwrap_or_default() != "stalled"
+            && Instant::now() < dl
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&stalled_marker)?, "stalled");
+        assert!(
+            fhost.snapshot().records.iter().any(|r| {
+                r.internal_origin
+                    .as_ref()
+                    .is_some_and(|o| o.kind == "reminder" && o.origin_id == "rem-stalled")
+            }),
+            "goal_stalled event reminder must fire on unfreeze"
+        );
+
+        // REAL post-spawn local freeze during `goal_stalled` hook delivery (via real `nudge()`
+        // exhausting a `max_nudges=1` goal!), post-`status` pre-`enqueue` local freeze
+        // interleaving, AND remote peer `session_frozen` bounded-failure test:
+        {
+            let mock_sock = dir.path().join("mock-stalled-target.sock");
+            let listener = tokio::net::UnixListener::bind(&mock_sock)?;
+            let attempt_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let mode_flag = Arc::new(std::sync::atomic::AtomicU8::new(0)); // 0=stale_session, 1=ok, 2=session_frozen
+            let hold_status = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let first_hit = Arc::new(Notify::new());
+            let status_hit = Arc::new(Notify::new());
+            let status_release = Arc::new(Notify::new());
+            let ac = Arc::clone(&attempt_count);
+            let mf = Arc::clone(&mode_flag);
+            let hs = Arc::clone(&hold_status);
+            let fh = Arc::clone(&first_hit);
+            let sh = Arc::clone(&status_hit);
+            let sr = Arc::clone(&status_release);
+            let server_task = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _)) = listener.accept().await else {
+                        break;
+                    };
+                    let (r, mut w) = tokio::io::split(stream);
+                    let mut reader = tokio::io::BufReader::new(r);
+                    let Ok(Some(frame)) = ipc::read_frame(&mut reader).await else {
+                        continue;
+                    };
+                    let Ok(req) = ipc::decode_request(&frame) else {
+                        continue;
+                    };
+                    if req.op == "status" {
+                        if hs.swap(false, std::sync::atomic::Ordering::AcqRel) {
+                            sh.notify_one();
+                            sr.notified().await;
+                        }
+                        let resp = Response {
+                            code: "ok".into(),
+                            state: State {
+                                execution: "sup".into(),
+                                epoch: 1,
+                                ..State::default()
+                            },
+                            ..Response::default()
+                        };
+                        let _ = ipc::write_frame(&mut w, &resp).await;
+                    } else if req.op == "enqueue" {
+                        let n = ac.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                        let code = match mf.load(std::sync::atomic::Ordering::Acquire) {
+                            0 => "stale_session",
+                            1 => "ok",
+                            _ => "session_frozen",
+                        };
+                        let resp = Response {
+                            code: code.into(),
+                            ..Response::default()
+                        };
+                        let _ = ipc::write_frame(&mut w, &resp).await;
+                        if n == 0 {
+                            fh.notify_one();
+                        }
+                    }
+                }
+            });
+
+            // (a) Real `nudge()` -> `EmitStalled` -> hook hits attempt 1 (`stale_session`) ->
+            //     freeze locally WHILE hook is in backoff -> local freeze interrupts & re-arms
+            //     `deferred_goal_stalled` -> unfreeze delivers cleanly ONCE!
+            set_state(&fhost, |s| {
+                s.wake_hooks = GoSlice::default();
+                s.reminders = GoSlice::default();
+                for r in s.records.make_mut().iter_mut() {
+                    r.state = WireRecordState::Applied;
+                }
+                s.input_state = Some(WireInputState::Idle);
+            })?;
+            fhost.op_hook_add(&Request {
+                op: "hook.add".into(),
+                hook: Some(WakeHook {
+                    id: "hk-post-freeze".into(),
+                    events: vec!["goal_stalled".to_owned()].into(),
+                    target_socket: mock_sock.to_string_lossy().into_owned(),
+                    target_execution: "sup".into(),
+                    once: false,
+                    ..WakeHook::default()
+                }),
+                ..Request::default()
+            })?;
+            fhost.op_goal_set(&Request {
+                op: "goal.set".into(),
+                goal: Some(GoalControl {
+                    objective: "POST_SPAWN_FREEZE".into(),
+                    grace_ms: 10,
+                    max_nudges: 1,
+                    ..GoalControl::default()
+                }),
+                ..Request::default()
+            })?;
+            {
+                let mut inner = fhost.lock();
+                inner.osc_input_dirty = None;
+                inner.program_status_at = None;
+                inner.last_nudge = None;
+                inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(2));
+                inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            }
+            let psg = fhost.snapshot().goal.ok_or("missing psg")?;
+            fhost.nudge(&psg, 2_000, 0);
+            assert_eq!(fhost.snapshot().goal.as_ref().map(|g| g.state), Some(WireGoalState::Exhausted));
+            tokio::time::timeout(Duration::from_secs(3), first_hit.notified())
+                .await
+                .map_err(|_| "goal_stalled hook did not reach attempt 1")?;
+            // Freeze locally WHILE `hk-post-freeze` is mid-backoff!
+            fhost.op_freeze("mid-stalled-delivery").await?;
+            let rearm_dl = Instant::now() + Duration::from_secs(3);
+            while fhost.lock().deferred_goal_stalled.is_none() && Instant::now() < rearm_dl {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                fhost.lock().deferred_goal_stalled.is_some(),
+                "local freeze mid-delivery must re-arm deferred_goal_stalled"
+            );
+            mode_flag.store(1, std::sync::atomic::Ordering::Release);
+            fhost.op_unfreeze().await?;
+            let deliv_dl = Instant::now() + Duration::from_secs(3);
+            while !fhost
+                .snapshot()
+                .wake_hooks
+                .iter()
+                .any(|h| h.id == "hk-post-freeze" && h.fired_count == 1)
+                && Instant::now() < deliv_dl
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                fhost
+                    .snapshot()
+                    .wake_hooks
+                    .iter()
+                    .any(|h| h.id == "hk-post-freeze" && h.fired_count == 1),
+                "unfreeze after mid-delivery freeze must deliver goal_stalled once"
+            );
+
+            // (b) Remote target peer returning `session_frozen` while local session is UNFROZEN
+            //     MUST apply bounded failure semantics (1 attempt, zero infinite replay!).
+            attempt_count.store(0, std::sync::atomic::Ordering::Release);
+            mode_flag.store(2, std::sync::atomic::Ordering::Release);
+            fhost.op_goal_set(&Request {
+                op: "goal.set".into(),
+                goal: Some(GoalControl {
+                    objective: "REMOTE_FROZEN_PEER".into(),
+                    grace_ms: 10,
+                    max_nudges: 1,
+                    ..GoalControl::default()
+                }),
+                ..Request::default()
+            })?;
+            {
+                let mut inner = fhost.lock();
+                inner.last_nudge = None;
+                inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(2));
+                inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            }
+            let rfg = fhost.snapshot().goal.ok_or("missing rfg")?;
+            fhost.nudge(&rfg, 2_000, 0);
+            let rf_dl = Instant::now() + Duration::from_secs(3);
+            while !fhost
+                .snapshot()
+                .wake_hooks
+                .iter()
+                .any(|h| h.id == "hk-post-freeze" && h.last_delivery_error.contains("session_frozen"))
+                && Instant::now() < rf_dl
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(
+                attempt_count.load(std::sync::atomic::Ordering::Acquire),
+                1,
+                "remote peer returning session_frozen must fail boundedly without infinite replay"
+            );
+            assert!(
+                fhost.lock().deferred_goal_stalled.is_none(),
+                "remote peer session_frozen must not re-arm deferred_goal_stalled"
+            );
+
+            // (c) Local freeze arriving AFTER target `status` starts and BEFORE outbound
+            //     `enqueue` MUST abort before `enqueue` (`LocalFrozen`), re-arm
+            //     `deferred_goal_stalled`, and deliver ONCE on `op_unfreeze`!
+            attempt_count.store(0, std::sync::atomic::Ordering::Release);
+            mode_flag.store(1, std::sync::atomic::Ordering::Release);
+            hold_status.store(true, std::sync::atomic::Ordering::Release);
+            fhost.op_goal_set(&Request {
+                op: "goal.set".into(),
+                goal: Some(GoalControl {
+                    objective: "FREEZE_AFTER_STATUS".into(),
+                    grace_ms: 10,
+                    max_nudges: 1,
+                    ..GoalControl::default()
+                }),
+                ..Request::default()
+            })?;
+            {
+                let mut inner = fhost.lock();
+                inner.last_nudge = None;
+                inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(2));
+                inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            }
+            let fsg = fhost.snapshot().goal.ok_or("missing fsg")?;
+            fhost.nudge(&fsg, 2_000, 0);
+            tokio::time::timeout(Duration::from_secs(3), status_hit.notified())
+                .await
+                .map_err(|_| "goal_stalled hook did not reach status barrier")?;
+            fhost.op_freeze("freeze-during-status").await?;
+            status_release.notify_one();
+            let post_st_dl = Instant::now() + Duration::from_secs(3);
+            while fhost.lock().deferred_goal_stalled.is_none() && Instant::now() < post_st_dl {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert!(
+                fhost.lock().deferred_goal_stalled.is_some(),
+                "local freeze during status must re-arm deferred_goal_stalled"
+            );
+            assert_eq!(
+                attempt_count.load(std::sync::atomic::Ordering::Acquire),
+                0,
+                "post-status freeze guard must block outbound enqueue while locally frozen"
+            );
+            fhost.op_unfreeze().await?;
+            let unfrz_dl = Instant::now() + Duration::from_secs(3);
+            while attempt_count.load(std::sync::atomic::Ordering::Acquire) < 1
+                && Instant::now() < unfrz_dl
+            {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            assert_eq!(
+                attempt_count.load(std::sync::atomic::Ordering::Acquire),
+                1,
+                "unfreeze after post-status freeze must deliver goal_stalled once"
+            );
+            server_task.abort();
+        }
+        // Shutdown (`close()`) racing a genuinely in-flight `supervise_goal` predicate
+        // check (synchronized via deterministic file barrier) MUST discard the stale
+        // result cleanly without advancing or nudging!
+        let sd_marker = dir.path().join("sd-check-started.txt");
+        set_state(&fhost, |s| {
+            for r in s.records.make_mut().iter_mut() {
+                r.state = WireRecordState::Applied;
+            }
+            s.input_state = Some(WireInputState::Idle);
+        })?;
+        fhost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "sd".into(),
+                    objective: "SHUTDOWN_RACE".into(),
+                    check_cmd: format!("printf s > '{}'; sleep 0.25", sd_marker.display()),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                grace_ms: 10,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let (sd_g, sd_sup, sd_wl, sd_ep) = {
+            let mut inner = fhost.lock();
+            inner.osc_input_dirty = None;
+            inner.program_status_at = None;
+            inner.check_result = None;
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            (
+                inner.state.goal.clone().ok_or("missing sd_g")?,
+                inner.goal_supervision_epoch,
+                inner.workload_epoch,
+                inner.goal_idle_episode,
+            )
+        };
+        fhost.supervise_goal(sd_g, sd_sup, sd_wl, sd_ep, true).await;
+        let cr_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&sd_marker).unwrap_or_default() != "s"
+            && Instant::now() < cr_dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&sd_marker)?, "s");
+        assert!(fhost.lock().check_running, "predicate check must be running before close");
+        fhost.close().await;
+        let cd_dl = Instant::now() + Duration::from_secs(3);
+        while fhost.lock().check_running && Instant::now() < cd_dl {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            fhost.lock().check_result.is_none(),
+            "stale check_result after shutdown must be discarded"
+        );
+        assert!(
+            fhost.snapshot().goal.as_ref().is_some_and(|g| !g.completed && g.nudges_sent == 0),
+            "shutdown racing running predicate check must neither advance nor nudge"
+        );
+
+        // --- Part 6: Interactive delivery boundaries (Tier-1 `wait` ACK vs un-acked
+        // disconnect after resume, PTY `claim.revoked` in `publish` ONLY, already-released
+        // `Pasted` cleanup during `op_goal_pause`, `claim_for_wait_ex` exclusion, teardown routing) ---
+        let mut icfg = HostConfig::for_session(dir.path(), "hs20-inter")?;
+        icfg.mode = WireMode::Interactive;
+        icfg.input_state = Some(WireInputState::Idle);
+        let ihost = open_host_with_cfg(icfg)?;
+        set_state(&ihost, |s| {
+            s.input_state = Some(WireInputState::Idle);
+            s.fence = Some(WireFence::Open);
+        })?;
+        ihost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "INTER_GOAL".into(),
+                grace_ms: 10,
+                max_nudges: 5,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        // Interactive teardown routing (`inner.interactive == None && mode == Interactive`):
+        // atomic `nudge_locked` routes into `pending_interactive`, NOT headless `records`!
+        {
+            let mut inner = ihost.lock();
+            inner.interactive = None;
+            inner.last_nudge = None;
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+        }
+        let ig = ihost.snapshot().goal.ok_or("missing ig")?;
+        ihost.nudge(&ig, 1_000, 0);
+        assert_eq!(ihost.snapshot().pending_interactive.len(), 1);
+        assert!(ihost.snapshot().records.is_empty());
+
+        // Tier-1 `wait` BOTH outcomes on claimed `goal_nudge` after `goal.pause`:
+        // (a) Waiter ACKs claimed nudge after pause -> succeeds cleanly & settles item!
+        let (w_id, _w_rx) = ihost.register_waiter()?;
+        let WaitClaim::Offer(ack_offer) = ihost.claim_for_wait_with_burst(true) else {
+            return Err("expected wait claim for ACK test".into());
+        };
+        ihost.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            reason: "waiter-ack-race".into(),
+            ..Request::default()
+        })?;
+        ihost.ack_wait(ack_offer.token, &ack_offer.delivery.items)?;
+        assert!(
+            ihost.snapshot().pending_interactive.is_empty(),
+            "claimed nudge ACK must settle cleanly even after pause"
+        );
+
+        // (b) Resume -> fresh nudge -> claim via Tier-1 `wait` -> pause (`invalidated=true`) ->
+        //     resume -> release claim UN-ACKED -> invalidated nudge is suppressed even after resume!
+        ihost.op_goal_resume(&Request { op: "goal.resume".into(), ..Request::default() })?;
+        {
+            let mut inner = ihost.lock();
+            inner.last_nudge = None;
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+        }
+        let ig2 = ihost.snapshot().goal.ok_or("missing ig2")?;
+        ihost.nudge(&ig2, 1_000, 0);
+        let WaitClaim::Offer(offer) = ihost.claim_for_wait_with_burst(true) else {
+            return Err("expected wait claim on nudge".into());
+        };
+        ihost.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            reason: "waiter-race".into(),
+            ..Request::default()
+        })?;
+        assert!(
+            ihost.snapshot().pending_interactive.iter().any(|i| {
+                i.internal_origin
+                    .as_ref()
+                    .is_some_and(|o| o.kind == "goal_nudge" && o.invalidated)
+            }),
+            "claimed nudge must survive pause with durable invalidated=true"
+        );
+        ihost.op_goal_resume(&Request {
+            op: "goal.resume".into(),
+            ..Request::default()
+        })?;
+        ihost.release_claim(offer.token);
+        assert!(
+            ihost.snapshot().pending_interactive.is_empty(),
+            "un-acked released invalidated nudge must be suppressed even after resume"
+        );
+        ihost.unregister_waiter(w_id);
+
+        // REAL native PTY `flush_interactive` -> `Pasted` -> `op_goal_pause` revokes active
+        // `ClaimKind::Pty` BEFORE Enter -> `flush_interactive` aborts Enter (0 `\r` written)
+        // and `LocalClaimGuard` -> `release_claim` cleans up proven paste-only obsolete nudge!
+        {
+            let pty_dir = tempfile::Builder::new().prefix("hs20-pty-").tempdir_in("/tmp")?;
+            let (pty_host, pty_session, pty_log) =
+                host_with_child(pty_dir.path(), "Ready\r\n\u{276f} ").await?;
+            set_state(&pty_host, |s| s.input_state = Some(WireInputState::Idle))?;
+            pty_host.op_goal_set(&Request {
+                op: "goal.set".into(),
+                goal: Some(GoalControl {
+                    objective: "REAL_PTY_PAUSE".into(),
+                    grace_ms: 500,
+                    max_nudges: 3,
+                    ..GoalControl::default()
+                }),
+                ..Request::default()
+            })?;
+            let pg = pty_host.snapshot().goal.ok_or("missing pg")?;
+            let big_nudge = format!("real pty goal nudge {}", "p".repeat(8_000));
+            set_state(&pty_host, |s| {
+                s.item_rev_seq = s.item_rev_seq.max(10);
+                s.pending_interactive.make_mut().push(InteractiveQueueItem {
+                    id: "pty-real-nudge".into(),
+                    source: "goal".into(),
+                    prompt: big_nudge.clone(),
+                    created_at: "2026-12-28T05:00:00Z".into(),
+                    first_pending_at: "2026-12-28T05:00:00Z".into(),
+                    rev: 11,
+                    internal_origin: Some(InternalNoticeOrigin::goal_nudge(
+                        &pg.spec.id,
+                        pg.generation,
+                        0,
+                    )),
+                    ..InteractiveQueueItem::default()
+                });
+            })?;
+            let ph_bg = pty_host.clone();
+            let flush = tokio::spawn(async move { ph_bg.flush_interactive().await });
+            let paste_dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                let raw = std::fs::read(&pty_log)?;
+                if raw.ends_with(b"\x1b[201~") {
+                    break;
+                }
+                if Instant::now() > paste_dl {
+                    return Err("real PTY goal_nudge paste never reached terminal".into());
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            pty_host.op_goal_pause(&Request {
+                op: "goal.pause".into(),
+                reason: "revoke before enter".into(),
+                ..Request::default()
+            })?;
+            let flushed = flush.await??;
+            assert!(!flushed, "real PTY flush_interactive must abort Enter when goal.pause revokes claim");
+            assert!(!typed(&pty_log).await?.contains(&b'\r'), "zero Enter bytes must be sent after pause revocation");
+            assert!(
+                pty_host.snapshot().pending_interactive.is_empty(),
+                "real PTY LocalClaimGuard -> release_claim must clean proven paste-only obsolete nudge"
+            );
+            assert!(pty_host.snapshot().pending_pty_submits.is_empty());
+            pty_session.stop(Duration::from_secs(2)).await?;
+            pty_host.close().await;
+        }
+
+        // Already-released `Pasted` nudge cleaned up immediately during `op_goal_pause`
+        // (and refused-capacity pause does NOT revoke active PTY claim!).
+        let pasted_nudge = InteractiveQueueItem {
+            id: "iq-pasted-live".into(),
+            source: "goal".into(),
+            prompt: "pasted nudge".into(),
+            created_at: "2026-12-28T05:00:00Z".into(),
+            first_pending_at: "2026-12-28T05:00:00Z".into(),
+            rev: 77,
+            internal_origin: Some(InternalNoticeOrigin::goal_nudge(&ig.spec.id, ig.generation, 0)),
+            ..InteractiveQueueItem::default()
+        };
+        let pn_digest = item_content_digest(&pasted_nudge);
+        set_state(&ihost, |s| {
+            s.item_rev_seq = s.item_rev_seq.max(80);
+            s.pending_interactive.make_mut().push(pasted_nudge.clone());
+            s.pending_pty_submits.push(PendingPtySubmit {
+                token: 42,
+                created_at: pasted_nudge.created_at.clone(),
+                phase: PendingSubmitPhase::Pasted,
+                items: vec![PendingPtySubmitItem {
+                    id: pasted_nudge.id.clone(),
+                    rev: pasted_nudge.rev,
+                    created_at: pasted_nudge.created_at.clone(),
+                    prompt_digest: pn_digest,
+                }],
+            });
+        })?;
+        // Simulate active `ClaimKind::Pty` + capacity failure on `op_goal_pause` -> claim MUST NOT be revoked!
+        {
+            let mut inner = ihost.lock();
+            inner.active_claim = Some(ActiveDeliveryClaim {
+                token: 42,
+                kind: ClaimKind::Pty,
+                items: vec![(pasted_nudge.id.clone(), pasted_nudge.rev)],
+                consumer_id: None,
+                delivery_id: None,
+                workload_epoch: inner.workload_epoch,
+                attach_input_seq: inner.attach_input_seq,
+                program_status_seq: inner.program_status_seq,
+                revoked: false,
+            });
+        }
+        *lock(&ihost.inject_next_write_error) = Some(StoreError::StateCapacityExceeded);
+        assert!(ihost.op_goal_pause(&Request { op: "goal.pause".into(), ..Request::default() }).is_err());
+        assert!(
+            ihost.lock().active_claim.as_ref().is_some_and(|c| !c.revoked),
+            "refused pause must never revoke active PTY claim"
+        );
+        // Now succeed while PTY claim active -> `publish` sets `claim.revoked = true`!
+        ihost.op_goal_pause(&Request { op: "goal.pause".into(), ..Request::default() })?;
+        assert!(
+            ihost.lock().active_claim.as_ref().is_some_and(|c| c.revoked),
+            "successful pause must revoke active PTY claim containing goal_nudge"
+        );
+        // Release revoked PTY claim through the REAL `release_claim` path -> proven
+        // paste-only obsolete nudge is cleaned up IMMEDIATELY without wedging quiescence!
+        ihost.release_claim(DeliveryClaimToken(42));
+        assert!(
+            ihost.snapshot().pending_interactive.is_empty(),
+            "release_claim on revoked PTY claim must clean up proven paste-only obsolete nudge"
+        );
+        assert!(ihost.snapshot().pending_pty_submits.is_empty());
+
+        // Also prove an already-unclaimed `Pasted` nudge is cleaned during `op_goal_pause` itself.
+        ihost.op_goal_resume(&Request { op: "goal.resume".into(), ..Request::default() })?;
+        let pasted_unclaimed = InteractiveQueueItem {
+            id: "iq-pasted-unclaimed".into(),
+            source: "goal".into(),
+            prompt: "unclaimed pasted nudge".into(),
+            created_at: "2026-12-28T05:00:00Z".into(),
+            first_pending_at: "2026-12-28T05:00:00Z".into(),
+            rev: 81,
+            internal_origin: Some(InternalNoticeOrigin::goal_nudge(&ig.spec.id, ig.generation, 0)),
+            ..InteractiveQueueItem::default()
+        };
+        let pu_digest = item_content_digest(&pasted_unclaimed);
+        set_state(&ihost, |s| {
+            s.item_rev_seq = s.item_rev_seq.max(85);
+            s.pending_interactive.make_mut().push(pasted_unclaimed.clone());
+            s.pending_pty_submits.push(PendingPtySubmit {
+                token: 43,
+                created_at: pasted_unclaimed.created_at.clone(),
+                phase: PendingSubmitPhase::Pasted,
+                items: vec![PendingPtySubmitItem {
+                    id: pasted_unclaimed.id.clone(),
+                    rev: pasted_unclaimed.rev,
+                    created_at: pasted_unclaimed.created_at.clone(),
+                    prompt_digest: pu_digest,
+                }],
+            });
+        })?;
+        ihost.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            reason: "cleanup check".into(),
+            ..Request::default()
+        })?;
+        assert!(
+            ihost.snapshot().pending_interactive.is_empty(),
+            "already-released proven Pasted obsolete nudge must be cleaned on pause"
+        );
+        assert!(ihost.snapshot().pending_pty_submits.is_empty());
+
+        // Live `switch_mode` (interactive -> headless) racing a genuinely in-flight
+        // `supervise_goal` predicate check (synchronized via deterministic file barrier)
+        // MUST bump `workload_epoch` and discard the stale check result!
+        let sw_marker = dir.path().join("sw-check-started.txt");
+        ihost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "sw".into(),
+                    objective: "SWITCH_RACE".into(),
+                    check_cmd: format!("printf m > '{}'; sleep 0.25", sw_marker.display()),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                grace_ms: 10,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let (sw_g, sw_sup, sw_wl, sw_ep) = {
+            let mut inner = ihost.lock();
+            inner.osc_input_dirty = None;
+            inner.program_status_at = None;
+            inner.check_result = None;
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            (
+                inner.state.goal.clone().ok_or("missing sw_g")?,
+                inner.goal_supervision_epoch,
+                inner.workload_epoch,
+                inner.goal_idle_episode,
+            )
+        };
+        ihost.supervise_goal(sw_g, sw_sup, sw_wl, sw_ep, true).await;
+        let sw_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&sw_marker).unwrap_or_default() != "m"
+            && Instant::now() < sw_dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&sw_marker)?, "m");
+        assert!(ihost.lock().check_running, "predicate check must be running before switch_mode");
+        ihost
+            .op_switch_mode(&Request {
+                op: "switch_mode".into(),
+                mode: "headless".into(),
+                ..Request::default()
+            })
+            .await?;
+        assert!(ihost.lock().workload_epoch > sw_wl);
+        let sw_done_dl = Instant::now() + Duration::from_secs(3);
+        while ihost.lock().check_running && Instant::now() < sw_done_dl {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            ihost.lock().check_result.is_none(),
+            "stale check_result after switch_mode must be discarded"
+        );
+        assert!(
+            ihost.snapshot().goal.as_ref().is_some_and(|g| !g.completed && g.nudges_sent == 0),
+            "switch_mode racing running check must neither advance nor nudge"
+        );
+        ihost.close().await;
+
+        // --- Part 7: ACP `AcpDispatch` boundary + ACP prospective budget on unpaused
+        // final-step `CompleteGoal` with repeatable `goal_completed`-only hook ---
+        let acp_host = new_acp_test_host(dir.path(), "hs20-acp")?;
+        let acp_mock = MockStructuredBackend::new(
+            1,
+            "hs20-sid",
+            3,
+            Duration::ZERO,
+            Some(acp_host.acp_transcript()),
+        );
+        acp_host.lock().interactive = Some(Interactive::Acp(Arc::clone(&acp_mock) as Arc<dyn StructuredBackend>));
+        acp_host.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "ACP_GOAL".into(),
+                grace_ms: 500,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let ag = acp_host.snapshot().goal.ok_or("missing ag")?;
+        // Queue paused nudge + external successor -> `flush_acp` suppresses paused nudge
+        // inside `AcpDispatch` and dispatches the surviving external successor cleanly to `Idle`!
+        set_state(&acp_host, |s| {
+            s.input_state = Some(WireInputState::Idle);
+            s.fence = Some(WireFence::Open);
+            s.item_rev_seq = 10;
+            s.pending_interactive = vec![
+                InteractiveQueueItem {
+                    id: "acp-nudge-1".into(),
+                    source: "goal".into(),
+                    prompt: "should be suppressed".into(),
+                    rev: 1,
+                    internal_origin: Some(InternalNoticeOrigin::goal_nudge(&ag.spec.id, ag.generation, 0)),
+                    ..InteractiveQueueItem::default()
+                },
+                InteractiveQueueItem {
+                    id: "acp-ext-1".into(),
+                    source: "enqueue".into(),
+                    prompt: "surviving successor".into(),
+                    rev: 2,
+                    ..InteractiveQueueItem::default()
+                },
+            ]
+            .into();
+        })?;
+        acp_host.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            reason: "acp hold".into(),
+            ..Request::default()
+        })?;
+        assert_eq!(acp_host.snapshot().pending_interactive.len(), 1);
+        assert_eq!(acp_host.snapshot().pending_interactive[0].id, "acp-ext-1");
+        let dispatched = acp_host
+            .flush_acp(Arc::clone(&acp_mock) as Arc<dyn StructuredBackend>)
+            .await?;
+        assert!(dispatched, "surviving successor must dispatch cleanly after pause");
+        assert_eq!(acp_host.snapshot().input_state, Some(WireInputState::Idle));
+        assert!(acp_host.snapshot().pending_interactive.is_empty());
+
+        // Verify ACP prospective budget reserves repeatable `goal_completed`-only hook receipts
+        // right at the exact `MAX_ADMISSION_STATE_BYTES` (61,440 B) ceiling!
+        acp_host.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "hk-gcomp".into(),
+                events: vec!["goal_completed".to_owned()].into(),
+                command: "true".into(),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+        let mut with_hook = acp_host.snapshot();
+        with_hook.pending_interactive.make_mut().push(InteractiveQueueItem {
+            id: "acp-survivor".into(),
+            rev: 20,
+            source: "enqueue".into(),
+            prompt: "keep queue non-empty for startup budget check".into(),
+            ..InteractiveQueueItem::default()
+        });
+        if let Some(g) = with_hook.goal.as_mut() {
+            g.paused = false;
+            g.paused_at.clear();
+            g.pause_reason.clear();
+        }
+        // Binary-search a `Reminder` payload to sit at the exact 61,440 B serialized ceiling
+        // (staying well below `MAX_PENDING_BYTES`).
+        let mut lo = 0usize;
+        let mut hi = MAX_ADMISSION_STATE_BYTES;
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            let mut trial = with_hook.clone();
+            trial.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-rem".into(),
+                prompt: "p".repeat(mid),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+            if Host::acp_prospective_fits_admission_budget(&trial) {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        assert!(lo > 100 && lo < MAX_ADMISSION_STATE_BYTES);
+        with_hook.reminders = GoSlice::from(vec![Reminder {
+            id: "pad-rem".into(),
+            prompt: "p".repeat(lo),
+            every_seconds: 3600,
+            enabled: true,
+            ..Reminder::default()
+        }]);
+        assert!(Host::acp_prospective_fits_admission_budget(&with_hook));
+        let mut settled_after_complete = with_hook.clone();
+        if let Some(g) = settled_after_complete.goal.as_mut() {
+            g.state = WireGoalState::Satisfied;
+            g.completed = true;
+        }
+        if let Some(h) = settled_after_complete.wake_hooks.make_mut().first_mut() {
+            h.fired_count = 1;
+            h.last_fired_at = "2026-12-28T05:00:00Z".into();
+            h.last_trigger_key = format!("goal_completed:{}", ag.spec.id);
+            h.last_delivery_error = "transient failure after 3 attempts".into();
+        }
+        assert!(
+            Host::acp_startup_fits_dispatch_budget(&settled_after_complete),
+            "post-completion settled goal_completed hook metadata must fit ACP restart budget"
+        );
+
+        // At exact ceiling `lo`:
+        // - `op_goal_pause` (adding `paused` + `paused_at` + escaped `<>&` `pause_reason`)
+        //   MUST fail closed with `state_capacity_exceeded` without mutating state!
+        // - Unpaused final-step `CompleteGoal` at `lo + 2` (over ceiling) MUST fail closed
+        //   with `state_capacity_exceeded` without mutating state!
+        // - Unpaused final-step `CompleteGoal` at `lo` (exact ceiling) MUST succeed cleanly!
+        set_state(&acp_host, |s| {
+            *s = with_hook.clone();
+        })?;
+        let pause_over = acp_host
+            .op_goal_pause(&Request {
+                op: "goal.pause".into(),
+                reason: "hold <&> overflow".into(),
+                ..Request::default()
+            })
+            .err()
+            .ok_or("expected state_capacity_exceeded on overflow pause")?;
+        assert_eq!(pause_over.code(), "state_capacity_exceeded");
+        assert!(
+            acp_host.snapshot().goal.as_ref().is_some_and(|g| !g.paused),
+            "overflow pause refusal must leave goal unpaused"
+        );
+        // Compute exact 1-byte ceiling `lo_complete` for the `CompleteGoal` transition
+        // itself (with `reserve_terminal_goal_hooks = true` reserving `hk-gcomp` receipts):
+        // - `lo_complete + 1` MUST fail closed with `state_capacity_exceeded` (goal stays active)!
+        // - `lo_complete` MUST succeed cleanly AND fit restart dispatch budget after hook settlement!
+        let mut complete_post = with_hook.clone();
+        if let Some(g) = complete_post.goal.as_mut() {
+            g.state = WireGoalState::Satisfied;
+            g.completed = true;
+            g.predicate_satisfied = true;
+            g.last_reason.clear();
+            for step in g.steps.make_mut().iter_mut() {
+                step.state = Some(WireGoalStepState::Satisfied);
+            }
+        }
+        let mut lo_complete = 0usize;
+        let mut hi_complete = MAX_ADMISSION_STATE_BYTES;
+        while lo_complete < hi_complete {
+            let mid = (lo_complete + hi_complete).div_ceil(2);
+            let mut trial = complete_post.clone();
+            if let Some(r) = trial.reminders.make_mut().first_mut() {
+                r.prompt = "p".repeat(mid);
+            }
+            if acp_prospective_fits_admission_budget_with_hooks(
+                &trial, true, true, true, true, None, None,
+            ) {
+                lo_complete = mid;
+            } else {
+                hi_complete = mid - 1;
+            }
+        }
+        assert!(lo_complete >= lo);
+        set_state(&acp_host, |s| {
+            if let Some(r) = s.reminders.make_mut().first_mut() {
+                r.prompt = "p".repeat(lo_complete + 1);
+            }
+        })?;
+        let complete_over = acp_host
+            .op_goal_advance(&Request {
+                op: "goal.advance".into(),
+                ..Request::default()
+            })
+            .await
+            .err()
+            .ok_or("expected state_capacity_exceeded on overflow CompleteGoal")?;
+        assert_eq!(complete_over.code(), "state_capacity_exceeded");
+        assert!(
+            acp_host.snapshot().goal.as_ref().is_some_and(|g| !g.completed),
+            "overflow CompleteGoal refusal must leave goal active"
+        );
+        set_state(&acp_host, |s| {
+            if let Some(r) = s.reminders.make_mut().first_mut() {
+                r.prompt = "p".repeat(lo_complete);
+            }
+        })?;
+        acp_host
+            .op_goal_advance(&Request {
+                op: "goal.advance".into(),
+                ..Request::default()
+            })
+            .await?;
+        assert!(
+            acp_host.snapshot().goal.as_ref().is_some_and(|g| g.completed),
+            "CompleteGoal at exact ACP budget ceiling must succeed"
+        );
+        // Wait for `hk-gcomp` to settle and verify startup budget holds at exact ceiling!
+        let gc_done_dl = Instant::now() + Duration::from_secs(3);
+        while !acp_host
+            .snapshot()
+            .wake_hooks
+            .iter()
+            .any(|h| h.id == "hk-gcomp" && h.fired_count == 1)
+            && Instant::now() < gc_done_dl
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(Host::acp_startup_fits_dispatch_budget(&acp_host.snapshot()));
+        acp_host.close().await;
+
+        // --- Part 8: Mixed-batch `Pasted` preservation + `Submit` protection +
+        // pause-specific starvation (healthy clear, starved rebind preserving episode,
+        // active ACP turn exclusion) + occupied `hooks_inflight` deferred retry +
+        // `StateUpdateUnknown` poisoning + sleeping Tier-1 waiter wakeup +
+        // real external runner descendant scan regression ---
+        let mut mcfg = HostConfig::for_session(dir.path(), "hs20-mixed")?;
+        mcfg.mode = WireMode::Interactive;
+        mcfg.input_state = Some(WireInputState::Idle);
+        let mhost = open_host_with_cfg(mcfg)?;
+        set_state(&mhost, |s| {
+            s.input_state = Some(WireInputState::Idle);
+            s.fence = Some(WireFence::Open);
+        })?;
+        mhost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "MIXED_PASTE".into(),
+                grace_ms: 10,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let mg = mhost.snapshot().goal.ok_or("missing mg")?;
+        let mix_nudge = InteractiveQueueItem {
+            id: "mix-nudge".into(),
+            source: "goal".into(),
+            prompt: "nudge in mixed batch".into(),
+            created_at: "2026-12-28T05:00:00Z".into(),
+            first_pending_at: "2026-12-28T05:00:00Z".into(),
+            rev: 101,
+            internal_origin: Some(InternalNoticeOrigin::goal_nudge(&mg.spec.id, mg.generation, 0)),
+            ..InteractiveQueueItem::default()
+        };
+        let mix_ext = InteractiveQueueItem {
+            id: "mix-ext".into(),
+            source: "enqueue".into(),
+            prompt: "unrelated external in mixed batch".into(),
+            created_at: "2026-12-28T05:00:00Z".into(),
+            first_pending_at: "2026-12-28T05:00:00Z".into(),
+            rev: 102,
+            ..InteractiveQueueItem::default()
+        };
+        let sub_nudge = InteractiveQueueItem {
+            id: "sub-nudge".into(),
+            source: "goal".into(),
+            prompt: "submit-phase nudge".into(),
+            created_at: "2026-12-28T05:00:00Z".into(),
+            first_pending_at: "2026-12-28T05:00:00Z".into(),
+            rev: 103,
+            internal_origin: Some(InternalNoticeOrigin::goal_nudge(&mg.spec.id, mg.generation, 0)),
+            ..InteractiveQueueItem::default()
+        };
+        let d_mn = item_content_digest(&mix_nudge);
+        let d_me = item_content_digest(&mix_ext);
+        let d_sn = item_content_digest(&sub_nudge);
+        set_state(&mhost, |s| {
+            s.item_rev_seq = 110;
+            s.pending_interactive = vec![mix_nudge.clone(), mix_ext.clone(), sub_nudge.clone()].into();
+            s.pending_pty_submits = vec![
+                PendingPtySubmit {
+                    token: 50,
+                    created_at: mix_nudge.created_at.clone(),
+                    phase: PendingSubmitPhase::Pasted,
+                    items: vec![
+                        PendingPtySubmitItem {
+                            id: mix_nudge.id.clone(),
+                            rev: mix_nudge.rev,
+                            created_at: mix_nudge.created_at.clone(),
+                            prompt_digest: d_mn,
+                        },
+                        PendingPtySubmitItem {
+                            id: mix_ext.id.clone(),
+                            rev: mix_ext.rev,
+                            created_at: mix_ext.created_at.clone(),
+                            prompt_digest: d_me,
+                        },
+                    ],
+                },
+                PendingPtySubmit {
+                    token: 51,
+                    created_at: sub_nudge.created_at.clone(),
+                    phase: PendingSubmitPhase::Submit,
+                    items: vec![PendingPtySubmitItem {
+                        id: sub_nudge.id.clone(),
+                        rev: sub_nudge.rev,
+                        created_at: sub_nudge.created_at.clone(),
+                        prompt_digest: d_sn,
+                    }],
+                },
+            ];
+            s.starvation = Some(QueueStarvationFinding {
+                episode_id: 7,
+                oldest_item_id: mix_nudge.id.clone(),
+                oldest_age_ms: 900_000,
+                escalated: true,
+                escalation_status: "delivered".into(),
+                escalation_key: "queue_starvation:ep7:mix-nudge".into(),
+                ..QueueStarvationFinding::default()
+            });
+        })?;
+        // Make `mix-ext` starved too -> pause must rebind starvation from `mix-nudge` to
+        // `mix-ext` while preserving `episode_id == 7` and `escalation_key`, stripping ONLY
+        // `mix-nudge` from `Pasted` marker while preserving `mix-ext` AND `Submit`-phase `sub-nudge`!
+        {
+            let mut inner = mhost.lock();
+            inner.first_pending_origin.insert(
+                mix_ext.id.clone(),
+                (Instant::now(), 900_000),
+            );
+            inner.first_pending_origin.insert(
+                sub_nudge.id.clone(),
+                (Instant::now(), 1_000),
+            );
+        }
+        mhost.op_goal_pause(&Request {
+            op: "goal.pause".into(),
+            reason: "mixed check".into(),
+            ..Request::default()
+        })?;
+        let ms = mhost.snapshot();
+        assert!(!ms.pending_interactive.iter().any(|i| i.id == "mix-nudge"));
+        assert!(ms.pending_interactive.iter().any(|i| i.id == "mix-ext"));
+        assert!(
+            ms.pending_interactive.iter().any(|i| {
+                i.id == "sub-nudge"
+                    && i.internal_origin.as_ref().is_some_and(|o| o.invalidated)
+            }),
+            "Submit-phase nudge must stay protected & latched invalidated=true"
+        );
+        let pasted_sub = ms
+            .pending_pty_submits
+            .iter()
+            .find(|p| p.token == 50)
+            .ok_or("missing preserved Pasted batch marker")?;
+        assert_eq!(pasted_sub.items.len(), 1);
+        assert_eq!(pasted_sub.items[0].id, "mix-ext");
+        let starv = ms.starvation.as_ref().ok_or("starvation must rebind to starved mix-ext")?;
+        assert_eq!(starv.episode_id, 7);
+        assert_eq!(starv.escalation_key, "queue_starvation:ep7:mix-nudge");
+        assert_eq!(starv.oldest_item_id, "mix-ext");
+
+        // Now mark `mix-ext` as an active ACP turn and pause a second fresh nudge -> active ACP
+        // turn MUST be excluded from starvation rebind, clearing `s.starvation`!
+        mhost.op_goal_resume(&Request { op: "goal.resume".into(), ..Request::default() })?;
+        set_state(&mhost, |s| {
+            s.pending_pty_submits.clear();
+            s.pending_interactive = vec![
+                InteractiveQueueItem {
+                    id: "nudge-starved".into(),
+                    source: "goal".into(),
+                    prompt: "starved nudge".into(),
+                    rev: 120,
+                    internal_origin: Some(InternalNoticeOrigin::goal_nudge(&mg.spec.id, mg.generation, 0)),
+                    ..InteractiveQueueItem::default()
+                },
+                mix_ext.clone(),
+            ]
+            .into();
+            s.acp_inflight = Some(AcpInflightTurn {
+                item_id: mix_ext.id.clone(),
+                item_rev: mix_ext.rev,
+                source: mix_ext.source.clone(),
+                acp_session_id: "sid-starv".into(),
+                rpc_id: 9,
+                started_at: "2026-12-28T05:00:00Z".into(),
+            });
+            s.starvation = Some(QueueStarvationFinding {
+                episode_id: 8,
+                oldest_item_id: "nudge-starved".into(),
+                oldest_age_ms: 900_000,
+                ..QueueStarvationFinding::default()
+            });
+        })?;
+        {
+            let mut inner = mhost.lock();
+            inner.active_claim = Some(ActiveDeliveryClaim {
+                token: 88,
+                kind: ClaimKind::Acp,
+                items: vec![(mix_ext.id.clone(), mix_ext.rev)],
+                consumer_id: None,
+                delivery_id: None,
+                workload_epoch: inner.workload_epoch,
+                attach_input_seq: inner.attach_input_seq,
+                program_status_seq: inner.program_status_seq,
+                revoked: false,
+            });
+        }
+        mhost.op_goal_pause(&Request { op: "goal.pause".into(), ..Request::default() })?;
+        assert!(
+            mhost.snapshot().starvation.is_none(),
+            "active ACP turn must be excluded from starvation rebind when starved nudge is suppressed"
+        );
+        mhost.lock().active_claim = None;
+
+        // Real settlement-triggered occupied-hook retry:
+        // 1) Hook B (`hk-occ`) is genuinely occupied by a real running `deliver_hook`
+        //    task (`sleep 0.15`), while hook A (`hk-fail`) permanently fails (`exit 1`).
+        // 2) `try_dispatch_deferred_goal_stalled` dispatches A once and leaves `deferred`
+        //    armed for occupied B.
+        // 3) When A settles with permanent failure it MUST NOT redispatch A in a loop!
+        // 4) When B's real occupying task completes (AND separately when a starvation
+        //    hook cancels!), `deliver_hook`'s centralized tail AUTOMATICALLY retries
+        //    `goal_stalled` and delivers B exactly once!
+        let occ_marker = dir.path().join("occ-stalled.txt");
+        let fail_marker = dir.path().join("fail-stalled.txt");
+        let block_marker = dir.path().join("block-done.txt");
+        mhost.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "hk-occ".into(),
+                events: vec!["goal_stalled".to_owned(), "intervention_needed".to_owned()].into(),
+                command: format!("printf ok >> '{}'", occ_marker.display()),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+        mhost.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "hk-fail".into(),
+                events: vec!["goal_stalled".to_owned()].into(),
+                command: format!("printf x >> '{}'; exit 1", fail_marker.display()),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+        set_state(&mhost, |s| {
+            s.acp_inflight = None;
+            s.pending_interactive = GoSlice::default();
+            if let Some(g) = s.goal.as_mut() {
+                g.state = WireGoalState::Exhausted;
+                g.paused = false;
+                g.paused_at.clear();
+                g.pause_reason.clear();
+            }
+        })?;
+        let eg = mhost.snapshot().goal.ok_or("missing eg")?;
+        // Spawn a genuine short-lived occupying delivery on `hk-occ` (`sleep 0.18`).
+        let occ_tok = mhost
+            .lock()
+            .reserve_hook_inflight("hk-occ", "quiescent", "quiescent:blocker")
+            .ok_or("reserve hk-occ blocker")?;
+        let blocker_hook = WakeHook {
+            id: "hk-occ".into(),
+            events: vec!["quiescent".to_owned()].into(),
+            command: format!("sleep 0.18 && printf b > '{}'", block_marker.display()),
+            once: false,
+            ..WakeHook::default()
+        };
+        let mh_block = mhost.clone();
+        let blocker_task = tokio::spawn(async move {
+            mh_block
+                .deliver_hook(blocker_hook, 0, occ_tok, "quiescent", "quiescent:blocker", "hold")
+                .await;
+        });
+        mhost.lock().deferred_goal_stalled = Some(DeferredGoalStalled {
+            goal_id: eg.spec.id.clone(),
+            generation: eg.generation,
+            reminders_dispatched: false,
+        });
+        mhost.try_dispatch_deferred_goal_stalled();
+        assert!(
+            mhost
+                .lock()
+                .deferred_goal_stalled
+                .as_ref()
+                .is_some_and(|d| d.reminders_dispatched),
+            "occupied hk-occ must retain deferred_goal_stalled with reminders_dispatched=true"
+        );
+        assert!(!occ_marker.exists());
+        // Wait for blocker task to complete -> its OWN centralized settlement retries `hk-occ`!
+        blocker_task.await?;
+        let occ_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&occ_marker).unwrap_or_default() != "ok"
+            && Instant::now() < occ_dl
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&occ_marker)?, "ok");
+        assert!(mhost.lock().deferred_goal_stalled.is_none());
+        // Permanent failure on `hk-fail` MUST have executed ONCE (zero retry loop)!
+        let fail_dl = Instant::now() + Duration::from_secs(2);
+        while std::fs::read_to_string(&fail_marker).unwrap_or_default().is_empty()
+            && Instant::now() < fail_dl
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert_eq!(
+            std::fs::read_to_string(&fail_marker)?,
+            "x",
+            "permanently failing sibling hook must NOT loop while peer is occupied"
+        );
+
+        // Also test occupied-hook CANCELLATION retry: starvation delivery on
+        // `hk-occ` cancels (cleared finding) and its cancellation tail retries `goal_stalled`!
+        let occ_cancel_marker = dir.path().join("occ-cancel-stalled.txt");
+        mhost.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "hk-occ".into(),
+                events: vec!["goal_stalled".to_owned(), "intervention_needed".to_owned()].into(),
+                command: format!("printf c >> '{}'", occ_cancel_marker.display()),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+        let cancel_key = "queue_starvation:hs20-mixed:ep99";
+        let cancel_tok = mhost
+            .lock()
+            .reserve_hook_inflight("hk-occ", "intervention_needed", cancel_key)
+            .ok_or("reserve cancel tok")?;
+        {
+            let mut inner = mhost.lock();
+            inner.starvation_escalation_inflight = Some(cancel_key.into());
+            inner.goal_stalled_dispatched = None;
+            inner.deferred_goal_stalled = Some(DeferredGoalStalled {
+                goal_id: eg.spec.id.clone(),
+                generation: eg.generation,
+                reminders_dispatched: true,
+            });
+        }
+        let cancel_hook = mhost
+            .snapshot()
+            .wake_hooks
+            .iter()
+            .find(|h| h.id == "hk-occ")
+            .cloned()
+            .ok_or("missing hk-occ")?;
+        // Starvation finding is None -> `deliver_hook` takes cancellation path -> MUST still retry `goal_stalled`!
+        mhost
+            .clone()
+            .deliver_hook(cancel_hook, 999, cancel_tok, "intervention_needed", cancel_key, "cleared")
+            .await;
+        let c_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&occ_cancel_marker).unwrap_or_default() != "c"
+            && Instant::now() < c_dl
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            std::fs::read_to_string(&occ_cancel_marker)?,
+            "c",
+            "starvation hook cancellation must still trigger deferred goal_stalled retry"
+        );
+        // Token ownership check: releasing stale token NEVER evicts a newer reservation!
+        {
+            let mut inner = mhost.lock();
+            let t1 = inner
+                .reserve_hook_inflight("hk-tok", "goal_completed", "goal_completed:g1")
+                .ok_or("reserve t1")?;
+            inner.release_hook_inflight("hk-tok", t1);
+            let t2 = inner
+                .reserve_hook_inflight("hk-tok", "goal_completed", "goal_completed:g2")
+                .ok_or("reserve t2")?;
+            inner.release_hook_inflight("hk-tok", t1);
+            assert_eq!(
+                inner.hooks_inflight.get("hk-tok").copied(),
+                Some(t2),
+                "stale token release must never evict a newer reservation"
+            );
+            inner.release_hook_inflight("hk-tok", t2);
+        }
+
+        // Cancelled `flush_interactive` durable `Submit` reconstruction on `release_claim`,
+        // replacement/clear/advance proven paste-only cleanup, and atomic `AdvanceStep`
+        // rollback on a full 64-item interactive queue!
+        mhost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![
+                    GoalStep { id: "a".into(), objective: "STEP_A".into(), ..GoalStep::default() },
+                    GoalStep { id: "b".into(), objective: "STEP_B".into(), ..GoalStep::default() },
+                ]
+                .into(),
+                grace_ms: 100,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let sg = mhost.snapshot().goal.ok_or("missing sg")?;
+        let cancel_ext = InteractiveQueueItem {
+            id: "cancel-sub-ext".into(),
+            source: "enqueue".into(),
+            prompt: "co-batched submit item".into(),
+            created_at: "2026-12-28T05:00:00Z".into(),
+            first_pending_at: "2026-12-28T05:00:00Z".into(),
+            rev: 201,
+            ..InteractiveQueueItem::default()
+        };
+        let paste_nudge_rep = InteractiveQueueItem {
+            id: "paste-nudge-rep".into(),
+            source: "goal".into(),
+            prompt: "paste-only nudge before replace".into(),
+            created_at: "2026-12-28T05:00:00Z".into(),
+            first_pending_at: "2026-12-28T05:00:00Z".into(),
+            rev: 202,
+            internal_origin: Some(InternalNoticeOrigin::goal_nudge(&sg.spec.id, sg.generation, 0)),
+            ..InteractiveQueueItem::default()
+        };
+        let d_ce = item_content_digest(&cancel_ext);
+        let d_pnr = item_content_digest(&paste_nudge_rep);
+        set_state(&mhost, |s| {
+            s.item_rev_seq = 210;
+            s.pending_interactive = vec![cancel_ext.clone(), paste_nudge_rep.clone()].into();
+            s.pending_pty_submits = vec![
+                PendingPtySubmit {
+                    token: 61,
+                    created_at: cancel_ext.created_at.clone(),
+                    phase: PendingSubmitPhase::Submit,
+                    items: vec![PendingPtySubmitItem {
+                        id: cancel_ext.id.clone(),
+                        rev: cancel_ext.rev,
+                        created_at: cancel_ext.created_at.clone(),
+                        prompt_digest: d_ce,
+                    }],
+                },
+                PendingPtySubmit {
+                    token: 62,
+                    created_at: paste_nudge_rep.created_at.clone(),
+                    phase: PendingSubmitPhase::Pasted,
+                    items: vec![PendingPtySubmitItem {
+                        id: paste_nudge_rep.id.clone(),
+                        rev: paste_nudge_rep.rev,
+                        created_at: paste_nudge_rep.created_at.clone(),
+                        prompt_digest: d_pnr,
+                    }],
+                },
+            ];
+        })?;
+        // Simulate cancellation of `flush_interactive` during `submit_enter`:
+        // `uncertain_items` / `submit_uncertain_items` are empty when `release_claim` drops!
+        {
+            let mut inner = mhost.lock();
+            inner.uncertain_items.clear();
+            inner.submit_uncertain_items.clear();
+            inner.active_claim = Some(ActiveDeliveryClaim {
+                token: 61,
+                kind: ClaimKind::Pty,
+                items: vec![(cancel_ext.id.clone(), cancel_ext.rev)],
+                consumer_id: None,
+                delivery_id: None,
+                workload_epoch: inner.workload_epoch,
+                attach_input_seq: inner.attach_input_seq,
+                program_status_seq: inner.program_status_seq,
+                revoked: false,
+            });
+        }
+        mhost.release_claim(DeliveryClaimToken(61));
+        assert!(
+            mhost.lock().submit_uncertain_items.contains("cancel-sub-ext"),
+            "release_claim on Pty must reconstruct submit_uncertain_items from durable Submit marker"
+        );
+        let offer = mhost
+            .claim_for_wait()
+            .ok_or("expected Tier-1 wait offer strictly for live Pasted item")?;
+        assert_eq!(offer.delivery.items.len(), 1);
+        assert_eq!(offer.delivery.items[0].id, "paste-nudge-rep");
+        assert!(
+            !offer.delivery.items.iter().any(|i| i.id == "cancel-sub-ext"),
+            "durable Submit item must never be re-offered by Tier-1 wait"
+        );
+        mhost.release_claim(offer.token);
+        // Goal replacement (`goal.set`) MUST clean up proven paste-only obsolete nudge!
+        mhost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![
+                    GoalStep { id: "r1".into(), objective: "R1".into(), ..GoalStep::default() },
+                    GoalStep { id: "r2".into(), objective: "R2".into(), ..GoalStep::default() },
+                ]
+                .into(),
+                grace_ms: 100,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        assert!(
+            !mhost.snapshot().pending_interactive.iter().any(|i| i.id == "paste-nudge-rep"),
+            "goal.set replacement must clean up proven paste-only obsolete nudge"
+        );
+        // Fill interactive queue to 64 items and attempt manual `goal.advance` on paused 2-step goal:
+        // MUST fail closed atomically with `queue_capacity_exceeded` and keep `current_index == 0`!
+        mhost.op_goal_pause(&Request { op: "goal.pause".into(), reason: "full queue check".into(), ..Request::default() })?;
+        set_state(&mhost, |s| {
+            let mut full = Vec::with_capacity(MAX_PENDING_ITEMS);
+            for idx in 0..MAX_PENDING_ITEMS {
+                full.push(InteractiveQueueItem {
+                    id: format!("full-{idx}"),
+                    rev: 300 + u64::try_from(idx).unwrap_or(0),
+                    source: "enqueue".into(),
+                    prompt: "pad".into(),
+                    ..InteractiveQueueItem::default()
+                });
+            }
+            s.pending_interactive = full.into();
+            s.pending_pty_submits.clear();
+        })?;
+        let adv_full_err = mhost
+            .op_goal_advance(&Request { op: "goal.advance".into(), ..Request::default() })
+            .await
+            .err()
+            .ok_or("expected queue_capacity_exceeded on full-queue AdvanceStep")?;
+        assert_eq!(adv_full_err.code(), "queue_capacity_exceeded");
+        assert_eq!(
+            mhost.snapshot().goal.as_ref().map(|g| g.current_index),
+            Some(0),
+            "refused AdvanceStep must roll back step index atomically"
+        );
+        // Also verify `goal.clear` cleans up a proven paste-only obsolete nudge.
+        let sg2 = mhost.snapshot().goal.ok_or("missing sg2")?;
+        let paste_clear = InteractiveQueueItem {
+            id: "paste-nudge-clear".into(),
+            source: "goal".into(),
+            prompt: "pasted before clear".into(),
+            created_at: "2026-12-28T05:00:00Z".into(),
+            first_pending_at: "2026-12-28T05:00:00Z".into(),
+            rev: 401,
+            internal_origin: Some(InternalNoticeOrigin::goal_nudge(&sg2.spec.id, sg2.generation, 0)),
+            ..InteractiveQueueItem::default()
+        };
+        let d_pc = item_content_digest(&paste_clear);
+        set_state(&mhost, |s| {
+            s.pending_interactive = vec![paste_clear.clone()].into();
+            s.pending_pty_submits = vec![PendingPtySubmit {
+                token: 63,
+                created_at: paste_clear.created_at.clone(),
+                phase: PendingSubmitPhase::Pasted,
+                items: vec![PendingPtySubmitItem {
+                    id: paste_clear.id.clone(),
+                    rev: paste_clear.rev,
+                    created_at: paste_clear.created_at.clone(),
+                    prompt_digest: d_pc,
+                }],
+            }];
+        })?;
+        mhost.op_goal_clear(&Request { op: "goal.clear".into(), ..Request::default() })?;
+        assert!(
+            mhost.snapshot().pending_interactive.is_empty(),
+            "goal.clear must clean up proven paste-only obsolete nudge"
+        );
+
+        // Post-dispatch ACP pause ordering (`AcpDispatch` committed BEFORE `goal.pause`
+        // while `MockStructuredBackend` is awaiting turn delay -> turn completes cleanly
+        // to `Idle` while goal stays paused!), post-`goal.clear` in-flight `goal_completed`
+        // hook ACP budget reservation, and failed-predicate admission refusal clearing
+        // `check_result`!
+        let acp2 = new_acp_test_host(dir.path(), "hs20-acp-races")?;
+        let acp_slow = MockStructuredBackend::new(
+            1,
+            "hs20-sid-slow",
+            3,
+            Duration::from_millis(120),
+            Some(acp2.acp_transcript()),
+        );
+        acp2.lock().interactive = Some(Interactive::Acp(Arc::clone(&acp_slow) as Arc<dyn StructuredBackend>));
+        acp2.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "s1".into(),
+                    objective: "ACP_RACE".into(),
+                    check_cmd: "exit 1".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                grace_ms: 10,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let ag2 = acp2.snapshot().goal.ok_or("missing ag2")?;
+        set_state(&acp2, |s| {
+            s.item_rev_seq = 10;
+            s.pending_interactive = vec![InteractiveQueueItem {
+                id: "acp-nudge-inflight".into(),
+                source: "goal".into(),
+                prompt: "nudge racing pause".into(),
+                rev: 5,
+                internal_origin: Some(InternalNoticeOrigin::goal_nudge(&ag2.spec.id, ag2.generation, 0)),
+                ..InteractiveQueueItem::default()
+            }]
+            .into();
+        })?;
+        let acp2_flush = acp2.clone();
+        let mock_flush = Arc::clone(&acp_slow) as Arc<dyn StructuredBackend>;
+        let flush_task = tokio::spawn(async move { acp2_flush.flush_acp(mock_flush).await });
+        // Wait until `AcpDispatch` has committed (`acp_inflight.is_some()`), THEN pause!
+        let fl_dl = Instant::now() + Duration::from_secs(2);
+        while acp2.snapshot().acp_inflight.is_none() && Instant::now() < fl_dl {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(acp2.snapshot().acp_inflight.is_some());
+        acp2.op_goal_pause(&Request { op: "goal.pause".into(), reason: "post-dispatch".into(), ..Request::default() })?;
+        assert!(flush_task.await??, "in-flight ACP turn must settle cleanly after pause");
+        assert_eq!(acp2.snapshot().input_state, Some(WireInputState::Idle));
+        assert!(acp2.snapshot().goal.as_ref().is_some_and(|g| g.paused));
+
+        // Real blocked `goal_completed` hook atomic reservation across `CompleteGoal` ->
+        // `goal.clear` -> exact-successor admission ceiling -> settlement -> restart recovery!
+        let gc_started = dir.path().join("gc-hook-started.txt");
+        let gc_release = dir.path().join("gc-hook-release.txt");
+        acp2.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "hk-slow-gc".into(),
+                events: vec!["goal_completed".to_owned()].into(),
+                command: format!(
+                    "printf s > '{}'; while [ ! -f '{}' ]; do sleep 0.02; done",
+                    gc_started.display(),
+                    gc_release.display()
+                ),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+        acp2.op_goal_clear(&Request { op: "goal.clear".into(), ..Request::default() })?;
+        assert!(acp2.snapshot().goal.is_none());
+        // Compute exact 1-byte admission boundary using the ACTUAL serialized
+        // successor produced by `enqueue_interactive_ex` (exact second-precision
+        // timestamps + identical rev, zero fudge offset!).
+        set_state(&acp2, |s| {
+            s.item_rev_seq = 10;
+            s.pending_interactive = GoSlice::default();
+            s.reminders = GoSlice::default();
+        })?;
+        acp2.enqueue_interactive_ex(
+            Some("acp-succ-exact"),
+            "enqueue",
+            "exact successor",
+            false,
+            false,
+            false,
+            "",
+            false,
+        )?;
+        let exact_succ = acp2
+            .snapshot()
+            .pending_interactive
+            .first()
+            .cloned()
+            .ok_or("missing exact_succ")?;
+        set_state(&acp2, |s| {
+            s.item_rev_seq = 10;
+            s.pending_interactive = GoSlice::default();
+        })?;
+        let base_no_goal = acp2.snapshot();
+        let mut lo_ng = 0usize;
+        let mut hi_ng = MAX_ADMISSION_STATE_BYTES;
+        while lo_ng < hi_ng {
+            let mid = (lo_ng + hi_ng).div_ceil(2);
+            let mut trial = base_no_goal.clone();
+            trial.item_rev_seq = exact_succ.rev;
+            trial.pending_interactive.make_mut().push(exact_succ.clone());
+            trial.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-ng".into(),
+                prompt: "z".repeat(mid),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+            if Host::acp_prospective_fits_admission_budget(&trial) {
+                lo_ng = mid;
+            } else {
+                hi_ng = mid - 1;
+            }
+        }
+        assert!(lo_ng > 600);
+        // Positive control: WITHOUT an in-flight `goal_completed` hook, admitting that EXACT
+        // successor at exact `lo_ng` (0-byte margin!) SUCCEEDS!
+        set_state(&acp2, |s| {
+            s.item_rev_seq = 10;
+            s.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-ng".into(),
+                prompt: "z".repeat(lo_ng),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+        })?;
+        acp2.enqueue_interactive_ex(
+            Some("acp-succ-exact"),
+            "enqueue",
+            "exact successor",
+            false,
+            false,
+            false,
+            "",
+            false,
+        )?;
+        assert_eq!(acp2.snapshot().pending_interactive.len(), 1);
+        // Clear queue & reminders, complete a real 1-step goal so `advance_goal_inner`
+        // atomically reserves `hk-slow-gc` INSIDE `publish` (verified IMMEDIATELY upon
+        // return, BEFORE awaiting hook startup!), then clear the goal, restore exact
+        // `lo_ng`, and prove admitting the EXACT SAME successor is REFUSED (`state_capacity_exceeded`)!
+        set_state(&acp2, |s| {
+            s.item_rev_seq = 10;
+            s.pending_interactive = GoSlice::default();
+            s.reminders = GoSlice::default();
+        })?;
+        acp2.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "REAL_COMPLETE_HOOK".into(),
+                grace_ms: 500,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        acp2.op_goal_advance(&Request { op: "goal.advance".into(), ..Request::default() }).await?;
+        assert!(
+            acp2.lock()
+                .goal_event_hooks_inflight
+                .values()
+                .any(|(hid, _)| hid == "hk-slow-gc"),
+            "advance_goal_inner publish must atomically reserve goal_completed hook before spawn"
+        );
+        let gc_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&gc_started).unwrap_or_default() != "s"
+            && Instant::now() < gc_dl
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&gc_started)?, "s");
+        acp2.op_goal_clear(&Request { op: "goal.clear".into(), ..Request::default() })?;
+        assert!(acp2.snapshot().goal.is_none());
+        set_state(&acp2, |s| {
+            s.item_rev_seq = 10;
+            s.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-ng".into(),
+                prompt: "z".repeat(lo_ng),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+        })?;
+        let enq_refused = acp2.enqueue_interactive_ex(
+            Some("acp-succ-exact"),
+            "enqueue",
+            "exact successor",
+            false,
+            false,
+            false,
+            "",
+            false,
+        );
+        assert_eq!(
+            enq_refused.err().map(|e| e.code().to_owned()),
+            Some("state_capacity_exceeded".to_owned()),
+            "real blocked goal_completed hook must keep ACP receipt budget reserved even after goal.clear"
+        );
+        // Compute exact 0-byte ceiling WITH the blocked `hk-slow-gc` reservation active:
+        // successor admits cleanly at `lo_with_hook`, then `model.set` attempting to
+        // consume reserved hook headroom MUST fail closed (`state_capacity_exceeded`),
+        // and unblocking settles `fired_count == 1` with startup budget intact!
+        let inflight_snap = acp2.lock().goal_event_hooks_inflight.clone();
+        let mut cur_no_goal = acp2.snapshot();
+        cur_no_goal.reminders = GoSlice::default();
+        cur_no_goal.pending_interactive = GoSlice::default();
+        let mut lo_with_hook = 0usize;
+        let mut hi_with_hook = lo_ng;
+        while lo_with_hook < hi_with_hook {
+            let mid = (lo_with_hook + hi_with_hook).div_ceil(2);
+            let mut trial = cur_no_goal.clone();
+            trial.item_rev_seq = exact_succ.rev;
+            trial.pending_interactive.make_mut().push(exact_succ.clone());
+            trial.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-ng".into(),
+                prompt: "z".repeat(mid),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+            if acp_prospective_fits_admission_budget_with_hooks(
+                &trial,
+                true,
+                true,
+                true,
+                false,
+                Some(&inflight_snap),
+                None,
+            ) {
+                lo_with_hook = mid;
+            } else {
+                hi_with_hook = mid - 1;
+            }
+        }
+        assert!(lo_with_hook > 0 && lo_with_hook < lo_ng);
+        set_state(&acp2, |s| {
+            s.item_rev_seq = 10;
+            s.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-ng".into(),
+                prompt: "z".repeat(lo_with_hook),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+        })?;
+        acp2.enqueue_interactive_ex(
+            Some("acp-succ-exact"),
+            "enqueue",
+            "exact successor",
+            false,
+            false,
+            false,
+            "",
+            false,
+        )?;
+        let model_over = acp2
+            .op_model_set(Some(&sanctuary_wire::ModelSwitchControl {
+                vendor: "v".repeat(120),
+                model: "m".repeat(120),
+                reasoning: "r".repeat(120),
+                revert_on_event: "quiescent".into(),
+            }))
+            .err()
+            .ok_or("expected state_capacity_exceeded on model.set consuming hook reservation")?;
+        assert_eq!(model_over.code(), "state_capacity_exceeded");
+        std::fs::write(&gc_release, "go")?;
+        let settle_dl = Instant::now() + Duration::from_secs(3);
+        while !acp2
+            .snapshot()
+            .wake_hooks
+            .iter()
+            .any(|h| h.id == "hk-slow-gc" && h.fired_count == 1)
+            && Instant::now() < settle_dl
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let settled_acp2 = acp2.snapshot();
+        assert_eq!(settled_acp2.pending_interactive.len(), 1);
+        assert!(
+            settled_acp2
+                .wake_hooks
+                .iter()
+                .any(|h| h.id == "hk-slow-gc" && h.fired_count == 1)
+        );
+        assert!(Host::acp_startup_fits_dispatch_budget(&settled_acp2));
+
+        // Also cover FAILED hook settlement (`exit 1` -> `last_delivery_error`) AND
+        // `EmitStalled` ACP terminal receipt preflight (`CommitKind::GoalAdmission`):
+        set_state(&acp2, |s| {
+            s.pending_interactive = GoSlice::default();
+            s.reminders = GoSlice::default();
+            s.wake_hooks = GoSlice::default();
+        })?;
+        acp2.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "hk-fail-gc".into(),
+                events: vec!["goal_completed".to_owned()].into(),
+                command: "exit 1".into(),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+        acp2.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "FAIL_SETTLE_HOOK".into(),
+                grace_ms: 500,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        acp2.op_goal_advance(&Request { op: "goal.advance".into(), ..Request::default() }).await?;
+        let fail_settle_dl = Instant::now() + Duration::from_secs(3);
+        while !acp2
+            .snapshot()
+            .wake_hooks
+            .iter()
+            .any(|h| h.id == "hk-fail-gc" && !h.last_delivery_error.is_empty())
+            && Instant::now() < fail_settle_dl
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(Host::acp_startup_fits_dispatch_budget(&acp2.snapshot()));
+
+        // `EmitStalled` terminal ACP preflight: a near-ceiling ACP state with repeatable
+        // `goal_stalled` hooks whose receipts would exceed `MAX_ADMISSION_STATE_BYTES`
+        // MUST fail closed inside `nudge()` without transitioning to `Exhausted`!
+        set_state(&acp2, |s| {
+            s.pending_interactive = GoSlice::default();
+            s.reminders = GoSlice::default();
+            s.wake_hooks = GoSlice::default();
+        })?;
+        for idx in 0..8 {
+            acp2.op_hook_add(&Request {
+                op: "hook.add".into(),
+                hook: Some(WakeHook {
+                    id: format!("hk-stall-{idx}"),
+                    events: vec!["goal_stalled".to_owned()].into(),
+                    command: "true".into(),
+                    once: false,
+                    ..WakeHook::default()
+                }),
+                ..Request::default()
+            })?;
+        }
+        acp2.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "STALL_PREFLIGHT".into(),
+                grace_ms: 10,
+                max_nudges: 1,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        // Pack reminders so raw state fits (< 60 KiB) but adding 8 repeatable `goal_stalled`
+        // hook receipts (~3.4 KiB) exceeds `MAX_ADMISSION_STATE_BYTES` (61,440 B)!
+        set_state(&acp2, |s| {
+            s.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-stall".into(),
+                prompt: "s".repeat(MAX_ADMISSION_STATE_BYTES.saturating_sub(4200)),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+        })?;
+        {
+            let mut inner = acp2.lock();
+            inner.last_nudge = None;
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(2));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+        }
+        let sg_stall = acp2.snapshot().goal.ok_or("missing sg_stall")?;
+        acp2.nudge(&sg_stall, 2_000, 0);
+        assert_eq!(
+            acp2.snapshot().goal.as_ref().map(|g| g.state),
+            Some(WireGoalState::Active),
+            "EmitStalled must preflight terminal goal_stalled hook receipts before publishing Exhausted"
+        );
+        set_state(&acp2, |s| {
+            s.pending_interactive = GoSlice::default();
+            s.reminders = GoSlice::default();
+            s.wake_hooks = GoSlice::default();
+        })?;
+
+        // BASE-compatible recovery fixture: restore a BASE-valid near-ceiling ACP snapshot
+        // containing a `Satisfied` goal + repeatable `goal_completed`-only hook (empty receipts)
+        // + pending successor -> `Host::open` MUST succeed cleanly without `state_capacity_exceeded`!
+        {
+            let mut bcfg = HostConfig::for_session(dir.path(), "hs20-base-recover")?;
+            bcfg.mode = WireMode::Interactive;
+            bcfg.interactive_backend = WireInteractiveBackend::Acp;
+            bcfg.cmd = Some("/bin/true".into());
+            let bhost = open_host_with_cfg(bcfg.clone())?;
+            let mut bstate = bhost.snapshot();
+            bstate.goal = Some(GoalStatus {
+                spec: sanctuary_wire::GoalSpec {
+                    id: "g-base-sat".into(),
+                    objective: "BASE_SAT".into(),
+                    grace_ms: 500,
+                    max_nudges: 2,
+                    ..sanctuary_wire::GoalSpec::default()
+                },
+                state: WireGoalState::Satisfied,
+                completed: true,
+                ..GoalStatus::default()
+            });
+            bstate.wake_hooks = GoSlice::from(vec![WakeHook {
+                id: "hk-base-gc".into(),
+                events: vec!["goal_completed".to_owned()].into(),
+                command: "true".into(),
+                once: false,
+                ..WakeHook::default()
+            }]);
+            bstate.pending_interactive = GoSlice::from(vec![InteractiveQueueItem {
+                id: "base-surv".into(),
+                source: "enqueue".into(),
+                prompt: "base survivor".into(),
+                rev: 1,
+                ..InteractiveQueueItem::default()
+            }]);
+            let mut b_lo = 0usize;
+            let mut b_hi = MAX_ADMISSION_STATE_BYTES;
+            while b_lo < b_hi {
+                let mid = (b_lo + b_hi).div_ceil(2);
+                let mut trial = bstate.clone();
+                trial.reminders = GoSlice::from(vec![Reminder {
+                    id: "pad-base".into(),
+                    prompt: "b".repeat(mid),
+                    every_seconds: 3600,
+                    enabled: true,
+                    ..Reminder::default()
+                }]);
+                // Independent BASE raw-size boundary check (dual worst-case 6x-escaped SID
+                // + starvation metadata, WITHOUT calling the recovery helper itself!).
+                let mut raw_check = trial.clone();
+                let w_sid = "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES);
+                raw_check.acp_session_id = w_sid.clone();
+                raw_check.input_state = Some(WireInputState::Busy);
+                raw_check.starvation_episode_seq = u64::MAX;
+                raw_check.starvation = Some(QueueStarvationFinding {
+                    episode_id: u64::MAX,
+                    oldest_item_id: "base-surv".into(),
+                    oldest_age_ms: u64::MAX,
+                    blocking_reason: "wait_subscribers_idle(18446744073709551615)".into(),
+                    first_seen_at: "2026-12-27T00:00:00.000000000Z".into(),
+                    updated_at: "2026-12-27T00:00:00.000000000Z".into(),
+                    escalated: true,
+                    escalation_status: "no_destination".into(),
+                    escalation_key: format!("queue_starvation:hs20-base-recover:ep{}-s{}-{}", u64::MAX, u64::MAX, u64::MAX),
+                    escalation_notice_id: starvation_notice_id("hs20-base-recover", u64::MAX, "s18446744073709551615-18446744073709551615"),
+                    escalation_payload: format!("QUEUE_STARVATION episode={} oldest_age_ms={} reason=wait_subscribers_idle(18446744073709551615)", u64::MAX, u64::MAX),
+                    last_escalation_error: "e".repeat(ACP_MAX_ESCALATION_ERROR_JSON_BYTES),
+                    ..QueueStarvationFinding::default()
+                });
+                raw_check.acp_inflight = Some(AcpInflightTurn {
+                    item_id: "base-surv".into(),
+                    item_rev: u64::MAX,
+                    source: "enqueue".into(),
+                    acp_session_id: w_sid,
+                    rpc_id: u64::MAX,
+                    started_at: "2026-12-27T00:00:00.000000000Z".into(),
+                });
+                if serialized_state_len(&raw_check).is_some_and(|n| n <= MAX_ADMISSION_STATE_BYTES) {
+                    b_lo = mid;
+                } else {
+                    b_hi = mid - 1;
+                }
+            }
+            assert!(b_lo > 200);
+            bstate.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-base".into(),
+                prompt: "b".repeat(b_lo.saturating_sub(64)),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+            // Verify raw state + hook receipts would EXCEED 61,440 B if recovery erroneously
+            // projected goal_completed hooks, yet `open_host_with_cfg` still recovers cleanly!
+            assert!(
+                !acp_prospective_fits_admission_budget_with_hooks(
+                    &bstate, true, false, true, true, None, None
+                ),
+                "BASE boundary fixture must genuinely sit inside the legacy-only recovery band"
+            );
+            set_state(&bhost, |s| *s = bstate.clone())?;
+            bhost.close().await;
+            let b_reopened = open_host_with_cfg(bcfg)?;
+            assert_eq!(b_reopened.snapshot().pending_interactive.len(), 1);
+            b_reopened.close().await;
+        }
+
+        // Stale successful `check_result` on automatic `AdvanceStep` admission refusal MUST be
+        // consumed so flipping the predicate to false + freeing padding NEVER advances on stale ok!
+        let pass_flag = dir.path().join("adv-pass-flag.txt");
+        std::fs::write(&pass_flag, "ok")?;
+        acp2.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![
+                    GoalStep {
+                        id: "st1".into(),
+                        objective: "STALE_OK_1".into(),
+                        check_cmd: format!("test -f '{}'", pass_flag.display()),
+                        ..GoalStep::default()
+                    },
+                    GoalStep {
+                        id: "st2".into(),
+                        objective: "STALE_OK_2".into(),
+                        ..GoalStep::default()
+                    },
+                ]
+                .into(),
+                grace_ms: 10,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        // Pack reminders over ceiling so `AdvanceStep` step-notice fails with `state_capacity_exceeded`.
+        set_state(&acp2, |s| {
+            s.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-ok-refuse".into(),
+                prompt: "k".repeat(MAX_ADMISSION_STATE_BYTES.saturating_sub(1500)),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+        })?;
+        let (okg, oks, okw, oke) = {
+            let mut inner = acp2.lock();
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            let g = inner.state.goal.clone().ok_or("missing okg")?;
+            let (sup, wl, ep) = (inner.goal_supervision_epoch, inner.workload_epoch, inner.goal_idle_episode);
+            inner.check_result = Some((GoalTag::of(&g), sup, wl, ep, true, String::new()));
+            (g, sup, wl, ep)
+        };
+        acp2.supervise_goal(okg, oks, okw, oke, true).await;
+        assert!(
+            acp2.lock().check_result.is_none(),
+            "definite admission refusal on AdvanceStep must consume stale ok=true check_result"
+        );
+        assert_eq!(acp2.snapshot().goal.as_ref().map(|g| g.current_index), Some(0));
+        // Now make predicate FALSE and remove reminder padding -> fresh check runs and fails!
+        std::fs::remove_file(&pass_flag)?;
+        set_state(&acp2, |s| s.reminders = GoSlice::default())?;
+        let (okg2, oks2, okw2, oke2) = {
+            let mut inner = acp2.lock();
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            let g = inner.state.goal.clone().ok_or("missing okg2")?;
+            (g, inner.goal_supervision_epoch, inner.workload_epoch, inner.goal_idle_episode)
+        };
+        acp2.supervise_goal(okg2, oks2, okw2, oke2, true).await;
+        let chk_dl = Instant::now() + Duration::from_secs(3);
+        while acp2.lock().check_running && Instant::now() < chk_dl {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            acp2.snapshot().goal.as_ref().map(|g| g.current_index),
+            Some(0),
+            "goal must not advance using stale ok=true after predicate became false"
+        );
+        assert!(
+            acp2.lock().check_result.as_ref().is_some_and(|(_, _, _, _, ok, _)| !*ok),
+            "fresh check after consumed stale success must observe ok=false"
+        );
+
+        // Failed-predicate definite admission refusal MUST consume cached `check_result`!
+        acp2.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "pf".into(),
+                    objective: "PF_CEIL".into(),
+                    check_cmd: "exit 1".into(),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                grace_ms: 10,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        // Pack reminders slightly over ceiling so persisting `last_reason` hits `StateCapacityExceeded`.
+        set_state(&acp2, |s| {
+            s.reminders = GoSlice::from(vec![Reminder {
+                id: "pad-pf".into(),
+                prompt: "q".repeat(MAX_ADMISSION_STATE_BYTES.saturating_sub(1500)),
+                every_seconds: 3600,
+                enabled: true,
+                ..Reminder::default()
+            }]);
+        })?;
+        // Re-arm idle baseline right after set_state (since commit_transition cleared it atomically!)
+        let (pfg, pfs, pfw, pfe) = {
+            let mut inner = acp2.lock();
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+            let g = inner.state.goal.clone().ok_or("missing pf goal")?;
+            let (sup, wl, ep) = (inner.goal_supervision_epoch, inner.workload_epoch, inner.goal_idle_episode);
+            inner.check_result = Some((GoalTag::of(&g), sup, wl, ep, false, "r".repeat(200)));
+            (g, sup, wl, ep)
+        };
+        acp2.supervise_goal(pfg, pfs, pfw, pfe, true).await;
+        assert!(
+            acp2.lock().check_result.is_none(),
+            "definite admission refusal on failed predicate must clear cached check_result"
+        );
+        assert_eq!(acp2.snapshot().goal.as_ref().map(|g| g.nudges_sent), Some(0));
+        acp2.close().await;
+
+        // Sleeping Tier-1 waiter wakeup on `nudge_locked` + `StateUpdateUnknown` poisoning!
+        mhost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "WAKE_WAIT".into(),
+                grace_ms: 10,
+                max_nudges: 3,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        let (waiter_id, waiter_rx) = mhost.register_waiter()?;
+        {
+            let mut inner = mhost.lock();
+            inner.last_nudge = None;
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(2));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+        }
+        let wg = mhost.snapshot().goal.ok_or("missing wg")?;
+        mhost.nudge(&wg, 2_000, 0);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(2), waiter_rx.notified())
+                .await
+                .is_ok(),
+            "atomic nudge must wake sleeping Tier-1 waiter"
+        );
+        mhost.unregister_waiter(waiter_id);
+
+        // Definite pre-rename `StateWriteFailed` on `CommitKind::GoalAdmission` (`goal.pause`)
+        // MUST fail closed and poison storage without persisting `paused = true`!
+        {
+            let mut wcfg = HostConfig::for_session(dir.path(), "hs20-write-fail")?;
+            wcfg.mode = WireMode::Headless;
+            let whost = open_host_with_cfg(wcfg)?;
+            whost.op_goal_set(&Request {
+                op: "goal.set".into(),
+                goal: Some(GoalControl { objective: "WRITE_FAIL".into(), ..GoalControl::default() }),
+                ..Request::default()
+            })?;
+            *lock(&whost.inject_next_write_error) =
+                Some(StoreError::StateWriteFailed(std::io::Error::other("io_err")));
+            assert!(
+                whost
+                    .op_goal_pause(&Request { op: "goal.pause".into(), ..Request::default() })
+                    .is_err()
+            );
+            assert!(whost.is_poisoned(), "StateWriteFailed on GoalAdmission must poison host");
+            assert!(whost.snapshot().goal.as_ref().is_some_and(|g| !g.paused));
+            whost.close().await;
+        }
+
+        // Uncertain `StateUpdateUnknown` poisons host cleanly.
+        set_state(&mhost, |s| s.pending_interactive = GoSlice::default())?;
+        {
+            let mut inner = mhost.lock();
+            inner.last_nudge = None;
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(2));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, 0));
+        }
+        let wg2 = mhost.snapshot().goal.ok_or("missing wg2")?;
+        *lock(&mhost.inject_next_write_error) = Some(StoreError::StateUpdateUnknown);
+        mhost.nudge(&wg2, 2_000, 0);
+        assert!(
+            mhost.is_poisoned(),
+            "uncertain StateUpdateUnknown during nudge must poison host"
+        );
+        mhost.close().await;
+
+        // Real external runner descendant regression (`HS-RSHELL-020`):
+        // scoped RAII child guard guarantees deterministic cleanup on EVERY exit path,
+        // independent OS-thread `WatchdogGuard` starts BEFORE the very first external-runner
+        // tick, and a deterministic `descendant_scan_barrier` proves stale pre-resume scans
+        // released AFTER resume are rejected!
+        struct ScopedChild {
+            child: std::process::Child,
+            descendant_pid: Option<i64>,
+        }
+        impl Drop for ScopedChild {
+            fn drop(&mut self) {
+                if let Some(dpid) = self.descendant_pid {
+                    // Kill tracked child BEFORE reaping parent shell so the shell
+                    // still owns it and PID reuse cannot occur.
+                    signal(dpid, nix::sys::signal::Signal::SIGKILL);
+                }
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+            }
+        }
+        let _wd_runner =
+            WatchdogGuard::start("external-runner ticks, scan-over-resume & races", Duration::from_secs(20));
+        let mut rcfg = HostConfig::for_session(dir.path(), "hs20-runner")?;
+        rcfg.mode = WireMode::Headless;
+        rcfg.input_state = Some(WireInputState::Idle);
+        let rhost = open_host_with_cfg(rcfg)?;
+        let child_pid_file = dir.path().join("runner-child.pid");
+        let mut runner_guard = ScopedChild {
+            child: std::process::Command::new("/bin/sh")
+                .args([
+                    "-c",
+                    &format!("sleep 60 & echo $! > '{}'; wait", child_pid_file.display()),
+                ])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?,
+            descendant_pid: None,
+        };
+        let rpid = i64::from(runner_guard.child.id());
+        let spawn_dl = Instant::now() + Duration::from_secs(3);
+        let child_pid: i64 = loop {
+            if let Ok(text) = std::fs::read_to_string(&child_pid_file)
+                && let Ok(pid) = text.trim().parse::<i64>()
+                && pid > 1
+            {
+                break pid;
+            }
+            if Instant::now() >= spawn_dl {
+                return Err("runner child pid file never populated".into());
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        };
+        runner_guard.descendant_pid = Some(child_pid);
+        set_state(&rhost, |s| {
+            s.runner_pid = rpid;
+            s.input_state = Some(WireInputState::Idle);
+            s.fence = Some(WireFence::Open);
+        })?;
+        rhost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                objective: "DESCENDANT_GUARD".into(),
+                grace_ms: 20,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        rhost.tick().await;
+        assert!(
+            rhost.lock().background > 0,
+            "fresh descendant scan must detect live child under external runner_pid"
+        );
+        assert_eq!(rhost.snapshot().goal.as_ref().map(|g| g.nudges_sent), Some(0));
+
+        // Concurrent `tick()` racing `op_goal_pause`/`op_goal_resume` on another thread
+        // MUST complete promptly with zero deadlock (already guarded by `_wd_runner`)!
+        let rh_tick = rhost.clone();
+        let rh_ops = rhost.clone();
+        let tick_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                rh_tick.tick().await;
+            }
+        });
+        let ops_task = tokio::task::spawn_blocking(move || -> Result<(), TransportError> {
+            for _ in 0..4 {
+                rh_ops.op_goal_pause(&Request { op: "goal.pause".into(), ..Request::default() })?;
+                rh_ops.op_goal_resume(&Request { op: "goal.resume".into(), ..Request::default() })?;
+            }
+            Ok(())
+        });
+        tokio::time::timeout(Duration::from_secs(5), tick_task)
+            .await
+            .map_err(|_| "concurrent tick deadlocked")??;
+        tokio::time::timeout(Duration::from_secs(5), ops_task)
+            .await
+            .map_err(|_| "concurrent pause/resume deadlocked")???;
+
+        drop(runner_guard);
+
+        // Spawn a fresh idle external runner (no children) guarded by `ScopedChild`.
+        let idle_guard = ScopedChild {
+            child: std::process::Command::new("/bin/sleep")
+                .arg("60")
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()?,
+            descendant_pid: None,
+        };
+        let irpid = i64::from(idle_guard.child.id());
+        set_state(&rhost, |s| {
+            s.runner_pid = irpid;
+        })?;
+
+        // TRUE deterministic scan-over-resume barrier: block a production `tick()` scan
+        // AFTER capturing pre-resume `obs_gen` & scanning `Ok(empty)` and BEFORE publication,
+        // run `op_goal_pause` + `op_goal_resume` (bumping `obs_gen`), release the stale scan,
+        // and prove the post-await generation check REJECTS the stale sample!
+        let scan_entered = Arc::new(Notify::new());
+        let scan_release = Arc::new(Notify::new());
+        *lock(&rhost.descendant_scan_barrier) =
+            Some((Arc::clone(&scan_entered), Arc::clone(&scan_release)));
+        let rhost_stale_tick = rhost.clone();
+        let stale_tick_task = tokio::spawn(async move { rhost_stale_tick.tick().await });
+        tokio::time::timeout(Duration::from_secs(3), scan_entered.notified())
+            .await
+            .map_err(|_| "descendant scan barrier never entered")?;
+        let obs_gen_before_pause = rhost.lock().descendant_obs_gen;
+        rhost.op_goal_pause(&Request { op: "goal.pause".into(), ..Request::default() })?;
+        rhost.op_goal_resume(&Request { op: "goal.resume".into(), ..Request::default() })?;
+        assert!(
+            rhost.lock().descendant_obs_gen > obs_gen_before_pause,
+            "goal.resume must invalidate pre-resume descendant observation generation"
+        );
+        scan_release.notify_one();
+        tokio::time::timeout(Duration::from_secs(3), stale_tick_task)
+            .await
+            .map_err(|_| "stale tick task deadlocked")??;
+        assert!(
+            rhost.lock().descendant_sample.is_none(),
+            "stale pre-resume descendant scan released after resume MUST be rejected"
+        );
+        assert!(rhost.lock().goal_idle_since.is_none());
+        assert_eq!(rhost.snapshot().goal.as_ref().map(|g| g.nudges_sent), Some(0));
+
+        // Deterministic injected descendant scan error MUST fail closed (`descendant_sample = None`,
+        // `goal_idle_since = None`, zero nudge)!
+        rhost
+            .inject_next_descendant_scan_error
+            .store(true, std::sync::atomic::Ordering::Release);
+        rhost.tick().await;
+        assert!(
+            rhost.lock().descendant_sample.is_none(),
+            "descendant scan error must invalidate descendant_sample"
+        );
+        assert!(
+            rhost.lock().goal_idle_since.is_none(),
+            "descendant scan error must reset goal_idle_since"
+        );
+        assert_eq!(rhost.snapshot().goal.as_ref().map(|g| g.nudges_sent), Some(0));
+
+        // Real mid-predicate `enqueue` + immediate `Applied` DURING a genuinely running
+        // `supervise_goal` predicate check (barrier-synchronized!): `goal_idle_episode`
+        // bumps atomically inside `commit_transition` and discards the stale check result!
+        let enq_race_marker = dir.path().join("enq-pred-started.txt");
+        rhost.op_goal_set(&Request {
+            op: "goal.set".into(),
+            goal: Some(GoalControl {
+                steps: vec![GoalStep {
+                    id: "ep1".into(),
+                    objective: "ENQ_MID_PRED".into(),
+                    check_cmd: format!("printf e > '{}'; sleep 0.25", enq_race_marker.display()),
+                    ..GoalStep::default()
+                }]
+                .into(),
+                grace_ms: 10,
+                max_nudges: 2,
+                ..GoalControl::default()
+            }),
+            ..Request::default()
+        })?;
+        rhost.tick().await;
+        let (eg_m, es_m, ew_m, ee_m) = {
+            let mut inner = rhost.lock();
+            inner.goal_idle_since = Instant::now().checked_sub(Duration::from_secs(1));
+            inner.descendant_sample = Some((inner.descendant_obs_gen, inner.workload_epoch, irpid));
+            (
+                inner.state.goal.clone().ok_or("missing eg_m")?,
+                inner.goal_supervision_epoch,
+                inner.workload_epoch,
+                inner.goal_idle_episode,
+            )
+        };
+        rhost.supervise_goal(eg_m, es_m, ew_m, ee_m, true).await;
+        let em_dl = Instant::now() + Duration::from_secs(3);
+        while std::fs::read_to_string(&enq_race_marker).unwrap_or_default() != "e"
+            && Instant::now() < em_dl
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&enq_race_marker)?, "e");
+        assert!(rhost.lock().check_running, "predicate check must be running during enqueue+apply");
+        rhost
+            .op_enqueue(&Request {
+                op: "enqueue".into(),
+                notice: Notice {
+                    id: "fast-quiescence-break".into(),
+                    prompt: "mid-predicate message".into(),
+                    ..Notice::default()
+                },
+                ..Request::default()
+            })
+            .await?;
+        // Immediately mark applied WHILE `check_running` is still true (simulating fast
+        // enqueue+apply between ticks!).
+        set_state(&rhost, |s| {
+            for r in s.records.make_mut().iter_mut() {
+                r.state = WireRecordState::Applied;
+            }
+        })?;
+        assert!(
+            rhost.lock().goal_idle_episode > ee_m,
+            "mid-predicate enqueue+apply must bump goal_idle_episode"
+        );
+        let em_done = Instant::now() + Duration::from_secs(3);
+        while rhost.lock().check_running && Instant::now() < em_done {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            rhost.lock().check_result.is_none(),
+            "mid-predicate enqueue+apply must discard stale running check_result"
+        );
+        assert!(
+            rhost.snapshot().goal.as_ref().is_some_and(|g| !g.completed && g.nudges_sent == 0),
+            "mid-predicate enqueue+apply must prevent advancing on stale predicate"
+        );
+
+        drop(idle_guard);
+        drop(_wd_runner);
+        rhost.close().await;
+
         Ok(())
     }
 }
