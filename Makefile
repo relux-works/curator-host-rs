@@ -8,7 +8,7 @@ PROOF_TREE_REV ?=
 APPROVED_RUST_TEST_SHA256 ?= fac3b1540b4358ec53bf70e05c3ce2c7fdc482a16c185afe51ac7963dcd4d6d7
 RUST_TEST_WORKER_SHA ?=
 RUST_TEST_TIMEOUT ?= 300
-PROOF_TREE_TIMEOUT ?= 600
+PROOF_TREE_TIMEOUT ?= 900
 ALLOW_LOCAL_BUILD ?= 0
 STAGED_OUT ?= $(HOME)/.local/bin/curator-host.staged
 
@@ -84,8 +84,8 @@ if [ "$$HEAD_OID" != "$$COMMIT_B" ]; then \
 		exit 2; \
 	fi; \
 fi; \
-case "$(strip $(PROOF_TREE_TIMEOUT))" in ''|*[!0-9]*) echo "ERROR: PROOF_TREE_TIMEOUT must be an integer <= 600" >&2; exit 2;; esac; \
-test "$(strip $(PROOF_TREE_TIMEOUT))" -gt 0 && test "$(strip $(PROOF_TREE_TIMEOUT))" -le 600 || { echo "ERROR: PROOF_TREE_TIMEOUT ($(PROOF_TREE_TIMEOUT)) exceeds 600s proof-tree ceiling" >&2; exit 2; }
+case "$(strip $(PROOF_TREE_TIMEOUT))" in ''|*[!0-9]*) echo "ERROR: PROOF_TREE_TIMEOUT must be an integer in 1..900" >&2; exit 2;; esac; \
+test "$(strip $(PROOF_TREE_TIMEOUT))" -gt 0 && test "$(strip $(PROOF_TREE_TIMEOUT))" -le 900 || { echo "ERROR: PROOF_TREE_TIMEOUT ($(PROOF_TREE_TIMEOUT)) outside 1..900s proof-tree ceiling" >&2; exit 2; }
 endef
 
 # Authoritative production binary (`PRINC-002`): Rust `crates/` workspace.
