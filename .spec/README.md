@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Curator Host` (`proj_pg3qxlk52nvedglyx4mlqix3di`)
-- **Board Sequence (`board_seq`):** `1039`
+- **Board Sequence (`board_seq`):** `1076`
 - **Published Nodes:** `25` (`25` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -25,7 +25,7 @@
 | [SPEC-010](./specs/SPEC-010.md) | `spec` | `accepted` | `supported` | r4 (`rev_rya7embbzcpvebrosgsd62d74i`) | SPEC-010: Verified Sanctuary Protocol Core (Rust Edition 2024 `#![no_std]` + Lean 4.36.0 Formal Proofs) |
 | [SPEC-011](./specs/SPEC-011.md) | `spec` | `accepted` | `supported` | r9 (`rev_7a23adm54u6teyktqfrdmultii`) | SPEC-011: Thin Rust Shell (`sanctuary-{wire,store,transport,cli,conformance}`), Wire Parity, Zero FD-Leak `--detach` & Delivery-Liveness Safety |
 | [SPEC-012](./specs/SPEC-012.md) | `spec` | `accepted` | `supported` | r2 (`rev_tvith45aqmfpbexmd3syasa4cy`) | SPEC-012: Bidirectional OSC 7501 Program Status Protocol (Parser, Streaming FSM, Inbound PTY Ingestion & Outbound Attach Badges) |
-| [SPEC-013](./specs/SPEC-013.md) | `spec` | `accepted` | `supported` | r5 (`rev_wlvvv5deb25xtqaqvugb4h34zm`) | SPEC-013: Zero-Cognition ACP Interactive Backend (interactive_backend = "acp") and Host-Owned Split-Input Attach TUI |
+| [SPEC-013](./specs/SPEC-013.md) | `spec` | `accepted` | `supported` | r11 (`rev_44ooavnz7vgesdged6pinmqsnm`) | SPEC-013: Zero-Cognition ACP Interactive Backend (interactive_backend = "acp") and Host-Owned Split-Input Attach TUI |
 | [REG-001](./specs/REG-001.md) | `registry` | `accepted` | `supported` | r10 (`rev_vpshecvso33gtloshar5b3rni4`) | REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r5 (`rev_bluk4duu3svfukekgpxrcdwqw4`) | CONF-001: SPEC-005 Two-Tier Delivery, Preemption, Large-Payload Framing & WakeHook Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r5 (`rev_djoklvm4m6etseylx2slnloju4`) | CONF-002: SPEC-006 InteractiveBackend, Native PTY Multiplexer, Streaming Attach & Feature Toggle Conformance Suite |
@@ -35,4 +35,4 @@
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r7 (`rev_cl26hsgkseawz3z5if26nevtaq`) | CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010) |
 | [CONF-007](./specs/CONF-007.md) | `conformance` | `accepted` | `supported` | r8 (`rev_4rep5v2wua747zjuf7zppoayji`) | CONF-007: Thin Rust Shell, Atomic Persistence, UDS/TLS 1.3 Wire Parity, Zero FD-Leak `--detach` & Bidirectional Go<->Rust Interop Suite (SPEC-011) |
 | [CONF-008](./specs/CONF-008.md) | `conformance` | `accepted` | `supported` | r3 (`rev_om5xq5k532dpxip7sqwpfsm77u`) | CONF-008: Bidirectional OSC 7501 Program Status Protocol Conformance Vector Suite (SPEC-012) |
-| [CONF-009](./specs/CONF-009.md) | `conformance` | `accepted` | `supported` | r5 (`rev_odn65b2hcsptq4jswaqmiwg7qy`) | CONF-009: Zero-Cognition ACP Interactive Backend & Split-Input Attach TUI Conformance Suite (SPEC-013) |
+| [CONF-009](./specs/CONF-009.md) | `conformance` | `accepted` | `supported` | r9 (`rev_aliwx4zxnlapdggwi7i2dpwvbq`) | CONF-009: Zero-Cognition ACP Interactive Backend & Split-Input Attach TUI Conformance Suite (SPEC-013) |

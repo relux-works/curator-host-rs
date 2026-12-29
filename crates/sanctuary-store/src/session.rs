@@ -746,6 +746,70 @@ pub fn has_unresolved_custody(state_dir: &Path) -> Result<bool, StoreError> {
     }
 }
 
+/// Authoritative read-only persisted-state preflight for an inactive seat
+/// (`HS-ACP-001`, `HS-ACP-004`). Enforces the exact same directory privacy
+/// (`0700`), `custody.unresolved` & `state.pending` absence, `state.json`
+/// `O_NOFOLLOW` + `0600` private leaf + `65,536`-byte ceiling, JSON decode,
+/// `validate_state`, and initialized-lock missing-state checks as
+/// [`SessionStore::read`] without mutating or creating any files.
+pub fn preflight_read_state(state_dir: &Path) -> Result<Option<State>, StoreError> {
+    let trimmed = trim_trailing_slashes(state_dir);
+    if !trimmed.is_absolute() {
+        return Err(StoreError::InvalidStateDirectory);
+    }
+    match fs::symlink_metadata(&trimmed) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StoreError::StateDirectoryNotPrivate),
+        Ok(_) => {}
+    }
+    let dir = check_directory(&trimmed)?;
+    match dir.check_destination(CUSTODY_UNRESOLVED_FILE, None) {
+        Ok(false) => {}
+        _ => return Err(StoreError::CustodyUnresolved),
+    }
+    match dir.check_destination("state.pending", None) {
+        Ok(false) => {}
+        _ => return Err(StoreError::StateUpdateUnknown),
+    }
+    let file = match dir.open("state.json", OFlags::RDONLY) {
+        Ok(file) => file,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let lock = match dir.open("host.lock", OFlags::RDONLY) {
+                Ok(lock) => lock,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(StoreError::StateLockUnavailable(err)),
+            };
+            if private_leaf(&lock)
+                .map_err(|_| StoreError::InvalidStateLock)?
+            {
+                let mut marker = [0; UNINITIALIZED.len() + 1];
+                let n = lock
+                    .read_at(&mut marker, 0)
+                    .map_err(StoreError::StateUnreadable)?;
+                if &marker[..n] == UNINITIALIZED {
+                    return Ok(None);
+                }
+                return Err(StoreError::StateMissing);
+            }
+            return Err(StoreError::InvalidStateLock);
+        }
+        Err(error) => return Err(StoreError::StateUnreadable(error)),
+    };
+    if !private_leaf(&file).map_err(StoreError::StateUnreadable)? {
+        return Err(StoreError::StateNotPrivate);
+    }
+    let mut data = Vec::new();
+    file.take(MAX_FRAME_BYTES as u64 + 1)
+        .read_to_end(&mut data)
+        .map_err(StoreError::StateUnreadable)?;
+    if data.len() > MAX_FRAME_BYTES {
+        return Err(StoreError::StateCapacityExceeded);
+    }
+    let state: State = serde_json::from_slice(&data).map_err(|_| StoreError::StateCorrupt)?;
+    validate_state(&state)?;
+    Ok(Some(state))
+}
+
 #[derive(Debug)]
 pub struct SessionStore {
     dir: PathBuf,
@@ -853,6 +917,19 @@ impl SessionStore {
             return Err(StoreError::CustodyUnresolved);
         }
         Ok(())
+    }
+
+    /// Verifies that the owning live host's on-disk `state.json` is intact,
+    /// private (`0600`), within `MAX_FRAME_BYTES`, valid per `validate_state`,
+    /// and free of stray `state.pending` or unauthorized `custody.unresolved`
+    /// markers (preserving a live ACP host's own armed custody interlock;
+    /// `HS-ACP-001`), returning the validated persisted `State` snapshot so the
+    /// caller can check compatibility against both memory and disk.
+    pub fn verify_persisted_state_readable(&self) -> Result<State, StoreError> {
+        if !self.custody_armed.load(std::sync::atomic::Ordering::Acquire) {
+            self.check_custody_clear_on_disk()?;
+        }
+        self.read()?.ok_or(StoreError::StateMissing)
     }
 
     /// Explicit fresh start under the original exclusive lock. Never discard

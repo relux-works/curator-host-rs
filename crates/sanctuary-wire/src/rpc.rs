@@ -222,6 +222,12 @@ pub struct Request {
     /// strict `SPEC-013` §3 v1 attach event set and closed frame grammar.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub attach_acp_v2: bool,
+    /// Requires atomic target-compatibility and persisted-state verification
+    /// inside `ControlOp::Stop` (`HS-ACP-001`, `DIR-287`). Older daemons that
+    /// lack conditional-stop enforcement reject this unknown field at JSON
+    /// decode (`invalid_request`) before touching the live workload.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub require_stop_target_check: bool,
 }
 
 impl Request {

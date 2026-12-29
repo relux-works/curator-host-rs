@@ -489,7 +489,7 @@ async fn restart_revalidates_seat_files_under_up_lock_before_stop() -> TestResul
             let mut stream = BufReader::new(stream);
             let mut raw = String::new();
             stream.read_line(&mut raw).await?;
-            assert_eq!(serde_json::from_str::<Value>(&raw)?["op"], "status");
+            assert_eq!(serde_json::from_str::<Value>(&raw)?["op"], "hook.list");
             assert!(dir.join("up.lock").is_file());
             std::fs::write(dir.join(leaf), b"{")?;
             std::fs::set_permissions(dir.join(leaf), std::fs::Permissions::from_mode(0o600))?;

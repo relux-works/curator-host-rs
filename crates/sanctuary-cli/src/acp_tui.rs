@@ -13,12 +13,14 @@
 pub use crate::ui_theme::ColorProfile;
 use crate::{
     CliError, Result,
+    runtime_usage::{RuntimeUsageOutcome, fetch_runtime_usage, format_runtime_usage_lines},
     terminal::{
         AttachExitReason, DetachFilter, InputReader, Osc7501Emitter, Osc7501Mode, RawTerminal,
         format_attach_disconnect, is_apple_terminal_or_dumb, output, size,
     },
     ui_theme::{
-        GlyphSet, ShowThoughts, ShowToolDetails, StyleSpec, UiTheme, UiThemeResolution, sgr_reset,
+        GlyphSet, ShowThoughts, ShowToolDetails, StyleSpec, UiPreset, UiTheme, UiThemeResolution,
+        sgr_reset,
     },
 };
 use sanctuary_transport::ControlClient;
@@ -32,7 +34,10 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use tokio::signal::unix::{SignalKind, signal};
+use tokio::{
+    signal::unix::{SignalKind, signal},
+    sync::watch,
+};
 
 const MAX_DISPLAY_ENTRIES: usize = 2048;
 const MAX_DISPLAY_BYTES: usize = 512 * 1024;
@@ -56,6 +61,13 @@ const SPINNER_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 #[derive(Clone, Debug, PartialEq)]
 pub enum TuiAction {
     SendFrame(AttachFrame),
+    FetchRuntimeUsage { req_id: u64 },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FormattedLine {
+    styled: String,
+    fill_bg_sgr: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,6 +112,11 @@ enum TranscriptEntry {
     },
     SystemNotice {
         level: String,
+        text: String,
+    },
+    UsageReport {
+        req_id: u64,
+        base_text: String,
         text: String,
     },
 }
@@ -224,6 +241,7 @@ pub struct AcpTuiState {
     execution: String,
     detach_hint: String,
     color_profile: ColorProfile,
+    width_model: crate::term_width::TermWidthModel,
     ui_theme: UiTheme,
     acp_v2: bool,
     daemon_supports_promote_queued: bool,
@@ -281,6 +299,14 @@ pub struct AcpTuiState {
     pending_submit: Option<(String, u64)>,
     pending_model_req: Option<(String, u64)>,
     pending_promote_req: Option<String>,
+    usage_req_seq: u64,
+    usage_view_gen: u64,
+    usage_inflight: Option<(u64, u64)>,
+    usage_refresh_queued: Option<(u64, u64)>,
+    /// Latched `true` whenever a prior usage subprocess fails to reach
+    /// confirmed process-group extinction (`HS-ACP-012`), preventing single-
+    /// fetch ownership from launching a second concurrent subprocess.
+    usage_cleanup_poisoned: bool,
     local_warning: Option<String>,
     slash_selected: usize,
     slash_popup_dismissed: bool,
@@ -304,6 +330,7 @@ impl AcpTuiState {
             execution: sanitize_terminal_text(&execution.into(), true),
             detach_hint: sanitize_terminal_text(&detach_hint.into(), true),
             color_profile: ColorProfile::Ansi256,
+            width_model: crate::term_width::TermWidthModel::ConservativeDual,
             ui_theme,
             acp_v2: true,
             daemon_supports_promote_queued: false,
@@ -359,6 +386,11 @@ impl AcpTuiState {
             pending_submit: None,
             pending_model_req: None,
             pending_promote_req: None,
+            usage_req_seq: 0,
+            usage_view_gen: 0,
+            usage_inflight: None,
+            usage_refresh_queued: None,
+            usage_cleanup_poisoned: false,
             local_warning: None,
             slash_selected: 0,
             slash_popup_dismissed: false,
@@ -375,6 +407,12 @@ impl AcpTuiState {
 
     pub fn with_color_profile(mut self, profile: ColorProfile) -> Self {
         self.color_profile = profile;
+        self
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn with_width_model(mut self, model: crate::term_width::TermWidthModel) -> Self {
+        self.width_model = model;
         self
     }
 
@@ -548,6 +586,9 @@ impl AcpTuiState {
                 error,
             } => turn_id.len() + stop_reason.len() + error.len(),
             TranscriptEntry::SystemNotice { level, text } => level.len() + text.len(),
+            TranscriptEntry::UsageReport {
+                base_text, text, ..
+            } => base_text.len() + text.len(),
         }
     }
 
@@ -595,6 +636,12 @@ impl AcpTuiState {
                 }
                 TranscriptEntry::SystemNotice { level, text } => {
                     let cap = MAX_DISPLAY_BYTES.saturating_sub(level.len());
+                    trim_front_utf8(text, cap);
+                }
+                TranscriptEntry::UsageReport {
+                    base_text, text, ..
+                } => {
+                    let cap = MAX_DISPLAY_BYTES.saturating_sub(base_text.len());
                     trim_front_utf8(text, cap);
                 }
                 TranscriptEntry::ToolCall { .. } | TranscriptEntry::TurnEnd { .. } => {}
@@ -2264,53 +2311,65 @@ impl AcpTuiState {
             self.cursor = 0;
             self.draft_rev = self.draft_rev.wrapping_add(1);
             self.local_warning = None;
-            let model_label = if self.current_model.is_empty() {
-                "default".to_owned()
-            } else {
-                self.current_model.clone()
-            };
-            let tokens_str = if self.session_usage.input_tokens > 0
-                || self.session_usage.cached_tokens > 0
-                || self.session_usage.output_tokens > 0
-            {
-                format!(
-                    "in:{} cached:{} out:{} (last turn in:{} out:{})",
-                    self.session_usage.input_tokens,
-                    self.session_usage.cached_tokens,
-                    self.session_usage.output_tokens,
-                    self.last_turn_usage.input_tokens,
-                    self.last_turn_usage.output_tokens
-                )
-            } else {
-                "session metering only (provider omitted token counts)".to_owned()
-            };
-            let quota_str = match self.session_usage.quota_remaining_pct {
-                Some(pct) if !self.session_usage.quota_reset_at.is_empty() => {
-                    format!(
-                        "{pct}% remaining (resets {})",
-                        sanitize_terminal_text(&self.session_usage.quota_reset_at, true)
-                    )
-                }
-                Some(pct) => format!("{pct}% remaining"),
-                None => "unavailable (session metering only)".to_owned(),
-            };
-            let panel = format!(
-                "Usage · seat={} · model={model_label}\n  turns: {} · queued: {}\n  tokens: {tokens_str}\n  quota: {quota_str}",
-                self.execution,
-                self.session_usage.turns,
-                self.effective_queued_count()
+            let base_text = self.format_local_usage_header();
+            if self.usage_cleanup_poisoned {
+                // Prior process-group cleanup remained unresolved; refuse to
+                // spawn another subprocess while ownership is uncertain (`HS-ACP-012`).
+                let text = format!(
+                    "{base_text}\n  quota: unavailable (usage_cleanup_unresolved; session metering only)"
+                );
+                self.push_entry(TranscriptEntry::UsageReport {
+                    req_id: 0,
+                    base_text,
+                    text,
+                });
+                return Some(None);
+            }
+            let ell = if self.glyph_ascii() { "..." } else { "…" };
+            let pending_text = format!(
+                "{base_text}\n  quota: fetching live provider quotas via curator-runtime{ell}"
             );
-            self.push_entry(TranscriptEntry::SystemNotice {
-                level: "info".to_owned(),
-                text: panel,
-            });
-            return Some(None);
+            let cur_gen = self.usage_view_gen;
+            match self.usage_inflight {
+                None => {
+                    self.usage_req_seq = self.usage_req_seq.wrapping_add(1).max(1);
+                    let req_id = self.usage_req_seq;
+                    self.usage_inflight = Some((req_id, cur_gen));
+                    self.upsert_pending_usage_placeholder(req_id, base_text, pending_text);
+                    return Some(Some(TuiAction::FetchRuntimeUsage { req_id }));
+                }
+                Some((existing_id, g)) if g == cur_gen => {
+                    // Coalesce duplicate `/usage` in the same view generation onto
+                    // the active fetch AND its existing placeholder (never pushing
+                    // duplicate pending entries that could spike memory on completion!).
+                    self.upsert_pending_usage_placeholder(existing_id, base_text, pending_text);
+                    return Some(None);
+                }
+                Some(_) => {
+                    // An older view-generation fetch is still finishing (e.g.
+                    // `/usage -> /clear -> /usage`); queue ONE fresh refresh for
+                    // this view generation to fire immediately on stale completion!
+                    let req_id = match self.usage_refresh_queued {
+                        Some((queued_id, g)) if g == cur_gen => queued_id,
+                        _ => {
+                            self.usage_req_seq = self.usage_req_seq.wrapping_add(1).max(1);
+                            let next_id = self.usage_req_seq;
+                            self.usage_refresh_queued = Some((next_id, cur_gen));
+                            next_id
+                        }
+                    };
+                    self.upsert_pending_usage_placeholder(req_id, base_text, pending_text);
+                    return Some(None);
+                }
+            }
         }
         if trimmed == "/clear" {
             self.draft.clear();
             self.cursor = 0;
             self.draft_rev = self.draft_rev.wrapping_add(1);
             self.local_warning = None;
+            self.usage_view_gen = self.usage_view_gen.wrapping_add(1);
+            self.usage_refresh_queued = None;
             self.entries.clear();
             self.display_bytes = 0;
             self.scroll_offset = 0;
@@ -2468,6 +2527,187 @@ impl AcpTuiState {
             self.cursor = 0;
             self.draft_rev = self.draft_rev.wrapping_add(1);
             return Some(self.submit_set_model(&model_id));
+        }
+        None
+    }
+
+    fn format_local_usage_header(&self) -> String {
+        let sep = if self.glyph_ascii() { "|" } else { "·" };
+        let model_label = if self.current_model.is_empty() {
+            "default".to_owned()
+        } else {
+            self.current_model.clone()
+        };
+        let tokens_str = if self.session_usage.input_tokens > 0
+            || self.session_usage.cached_tokens > 0
+            || self.session_usage.output_tokens > 0
+        {
+            format!(
+                "in:{} cached:{} out:{} (last turn in:{} out:{})",
+                self.session_usage.input_tokens,
+                self.session_usage.cached_tokens,
+                self.session_usage.output_tokens,
+                self.last_turn_usage.input_tokens,
+                self.last_turn_usage.output_tokens
+            )
+        } else {
+            "session metering only (provider omitted token counts)".to_owned()
+        };
+        let mut panel = format!(
+            "Usage {sep} seat={} {sep} model={model_label}\n  turns: {} {sep} queued: {}\n  tokens: {tokens_str}",
+            self.execution,
+            self.session_usage.turns,
+            self.effective_queued_count()
+        );
+        if let Some(pct) = self.session_usage.quota_remaining_pct {
+            if !self.session_usage.quota_reset_at.is_empty() {
+                panel.push_str(&format!(
+                    "\n  session quota: {pct}% remaining (resets {})",
+                    sanitize_terminal_text(&self.session_usage.quota_reset_at, true)
+                ));
+            } else {
+                panel.push_str(&format!("\n  session quota: {pct}% remaining"));
+            }
+        }
+        panel
+    }
+
+    /// Applies an asynchronous `curator-runtime usage --json` completion for
+    /// `req_id` (`HS-ACP-012`), discarding stale view-generation results,
+    /// scheduling ONE current-generation refresh if `/clear -> /usage` occurred
+    /// while the prior fetch was in flight, and updating `display_bytes` +
+    /// `transcript_rev` atomically.
+    /// Upserts ONE pending `UsageReport` placeholder for `req_id` in place so
+    /// repeated `/usage` invocations while a fetch is in flight cannot multiply
+    /// placeholder entries or create a transient allocation spike on completion.
+    fn upsert_pending_usage_placeholder(
+        &mut self,
+        req_id: u64,
+        base_text: String,
+        mut pending_text: String,
+    ) {
+        for entry in self.entries.iter_mut().rev() {
+            if let TranscriptEntry::UsageReport {
+                req_id: entry_id,
+                base_text: existing_base,
+                text: existing_text,
+            } = entry
+                && *entry_id == req_id
+            {
+                let before = existing_base.len() + existing_text.len();
+                let cap = MAX_DISPLAY_BYTES.saturating_sub(base_text.len());
+                trim_front_utf8(&mut pending_text, cap);
+                *existing_base = base_text;
+                *existing_text = pending_text;
+                let after = existing_base.len() + existing_text.len();
+                self.display_bytes = self
+                    .display_bytes
+                    .saturating_sub(before)
+                    .saturating_add(after);
+                self.enforce_display_budget();
+                self.transcript_rev = self.transcript_rev.wrapping_add(1);
+                return;
+            }
+        }
+        self.push_entry(TranscriptEntry::UsageReport {
+            req_id,
+            base_text,
+            text: pending_text,
+        });
+    }
+
+    fn resolve_usage_placeholder_text(&mut self, target_req_id: u64, quota_block: &str) -> bool {
+        let mut updated_any = false;
+        for entry in self.entries.iter_mut().rev() {
+            if let TranscriptEntry::UsageReport {
+                req_id: entry_id,
+                base_text,
+                text,
+            } = entry
+                && *entry_id == target_req_id
+            {
+                let before = base_text.len() + text.len();
+                let mut next = format!("{base_text}\n{quota_block}");
+                let cap = MAX_DISPLAY_BYTES.saturating_sub(base_text.len());
+                trim_front_utf8(&mut next, cap);
+                *text = next;
+                let after = base_text.len() + text.len();
+                self.display_bytes = self
+                    .display_bytes
+                    .saturating_sub(before)
+                    .saturating_add(after);
+                updated_any = true;
+            }
+        }
+        if updated_any {
+            self.enforce_display_budget();
+            self.transcript_rev = self.transcript_rev.wrapping_add(1);
+        }
+        updated_any
+    }
+
+    pub fn apply_runtime_usage_result(
+        &mut self,
+        req_id: u64,
+        outcome: RuntimeUsageOutcome,
+    ) -> Option<TuiAction> {
+        let (active_id, fetch_gen) = self.usage_inflight?;
+        if active_id != req_id {
+            return None;
+        }
+        self.usage_inflight = None;
+
+        // If process-group cleanup did not reach confirmed extinction, NEVER
+        // release single-fetch ownership to a queued refresh or later `/usage`
+        // (`HS-ACP-012`).
+        let cleanup_resolved = outcome.cleanup_resolved();
+        if !cleanup_resolved {
+            self.usage_cleanup_poisoned = true;
+        }
+
+        if fetch_gen != self.usage_view_gen {
+            if let Some((queued_req, queued_gen)) = self.usage_refresh_queued.take()
+                && queued_gen == self.usage_view_gen
+            {
+                if !self.usage_cleanup_poisoned {
+                    self.usage_inflight = Some((queued_req, queued_gen));
+                    return Some(TuiAction::FetchRuntimeUsage { req_id: queued_req });
+                }
+                // Stale-generation cleanup failed: convert the visible queued
+                // placeholder in place instead of leaving a permanent "fetching..."
+                // entry (`HS-ACP-012` R3 P2-3).
+                self.resolve_usage_placeholder_text(
+                    queued_req,
+                    "  quota: unavailable (usage_cleanup_unresolved; session metering only)",
+                );
+            }
+            return None;
+        }
+
+        let quota_lines = match outcome {
+            RuntimeUsageOutcome::Live(report) => {
+                format_runtime_usage_lines(&report, self.glyph_ascii())
+            }
+            RuntimeUsageOutcome::Cancelled { .. } => {
+                // Internal detach/exit cancellation is never rendered as a
+                // user-visible failure code (`HS-ACP-012`).
+                return None;
+            }
+            RuntimeUsageOutcome::Unavailable { code, .. } => {
+                vec![format!("  quota: unavailable ({code}; session metering only)")]
+            }
+        };
+        let quota_block = quota_lines.join("\n");
+
+        if !self.resolve_usage_placeholder_text(req_id, &quota_block) {
+            // Original placeholder was evicted from the ring; append fresh summary.
+            let base_text = self.format_local_usage_header();
+            let text = format!("{base_text}\n{quota_block}");
+            self.push_entry(TranscriptEntry::UsageReport {
+                req_id,
+                base_text,
+                text,
+            });
         }
         None
     }
@@ -2747,12 +2987,19 @@ impl AcpTuiState {
         entry: &TranscriptEntry,
         cols: usize,
         now: Instant,
-    ) -> Vec<String> {
+    ) -> Vec<FormattedLine> {
         let p = self.color_profile;
         let t = &self.ui_theme.tokens;
         let rst = self.reset();
         let ascii = self.glyph_ascii();
+        let is_ag_dark = self.ui_theme.preset == UiPreset::AntigravityDark;
         let mut lines = Vec::new();
+        let push_plain = |lines: &mut Vec<FormattedLine>, styled: String| {
+            lines.push(FormattedLine {
+                styled,
+                fill_bg_sgr: None,
+            });
+        };
         match entry {
             TranscriptEntry::TurnStart {
                 is_human,
@@ -2760,29 +3007,51 @@ impl AcpTuiState {
                 text,
                 ..
             } => {
+                let user_fill_bg = if *is_human && is_ag_dark {
+                    bg_only_sgr(t.user_prompt, p)
+                } else {
+                    None
+                };
                 let mut first = true;
                 for raw_line in text.split('\n') {
                     if first {
                         first = false;
                         if *is_human {
-                            lines.push(format!(
+                            let styled = format!(
                                 "{}> {rst}{}{raw_line}{rst}",
                                 self.style(t.user_bar),
                                 self.style(t.user_prompt),
-                            ));
+                            );
+                            lines.push(FormattedLine {
+                                styled,
+                                fill_bg_sgr: user_fill_bg.clone(),
+                            });
                         } else {
-                            lines.push(format!(
-                                "{}{badge}{rst} {}> {rst}{}{raw_line}{rst}",
-                                self.style(t.external_badge),
-                                self.style(t.thought),
-                                self.style(t.user_prompt),
-                            ));
+                            push_plain(
+                                &mut lines,
+                                format!(
+                                    "{}{badge}{rst} {}> {rst}{}{raw_line}{rst}",
+                                    self.style(t.external_badge),
+                                    self.style(t.thought),
+                                    self.style(t.user_prompt),
+                                ),
+                            );
                         }
-                    } else {
-                        lines.push(format!(
-                            "{}  {raw_line}{rst}",
+                    } else if *is_human && is_ag_dark {
+                        let styled = format!(
+                            "{}  {rst}{}{raw_line}{rst}",
+                            self.style(t.user_bar),
                             self.style(t.user_prompt),
-                        ));
+                        );
+                        lines.push(FormattedLine {
+                            styled,
+                            fill_bg_sgr: user_fill_bg.clone(),
+                        });
+                    } else {
+                        push_plain(
+                            &mut lines,
+                            format!("{}  {raw_line}{rst}", self.style(t.user_prompt)),
+                        );
                     }
                 }
             }
@@ -2830,10 +3099,10 @@ impl AcpTuiState {
                     }
                 };
                 let th_sgr = self.style(t.thought);
-                lines.push(format!("{th_sgr}{header}{rst}"));
+                push_plain(&mut lines, format!("{th_sgr}{header}{rst}"));
                 if self.thoughts_expanded {
                     for raw_line in text.split('\n') {
-                        lines.push(format!("{th_sgr}  {raw_line}{rst}"));
+                        push_plain(&mut lines, format!("{th_sgr}  {raw_line}{rst}"));
                     }
                 }
             }
@@ -2841,7 +3110,10 @@ impl AcpTuiState {
                 lines: src_lines, ..
             } => {
                 for al in src_lines {
-                    lines.push(render_markdown_logical_line(al, &self.ui_theme, p));
+                    push_plain(
+                        &mut lines,
+                        render_markdown_logical_line(al, &self.ui_theme, p),
+                    );
                 }
             }
             TranscriptEntry::ToolCall {
@@ -2869,14 +3141,28 @@ impl AcpTuiState {
                     let cap = cols.saturating_sub(14).clamp(12, 100);
                     truncate_display_width(&summary_text, cap, ascii)
                 };
-                lines.push(format!(
-                    "{}{dot}{rst} {}{verb} {}{display_summary}{rst}",
-                    self.style(dot_spec),
-                    self.style(t.assistant_text),
-                    self.style(t.thought),
-                ));
+                if is_ag_dark {
+                    push_plain(
+                        &mut lines,
+                        format!(
+                            "{}{dot} {verb}{rst} {}{display_summary}{rst}",
+                            self.style(dot_spec),
+                            self.style(t.thought),
+                        ),
+                    );
+                } else {
+                    push_plain(
+                        &mut lines,
+                        format!(
+                            "{}{dot}{rst} {}{verb} {}{display_summary}{rst}",
+                            self.style(dot_spec),
+                            self.style(t.assistant_text),
+                            self.style(t.thought),
+                        ),
+                    );
+                }
                 if self.tool_details_expanded && !detail.is_empty() && detail != title {
-                    lines.push(format!("{}  {detail}{rst}", self.style(t.thought)));
+                    push_plain(&mut lines, format!("{}  {detail}{rst}", self.style(t.thought)));
                 }
             }
             TranscriptEntry::TurnEnd {
@@ -2893,7 +3179,7 @@ impl AcpTuiState {
                 } else {
                     t.tool_err
                 };
-                lines.push(format!("{}{msg}{rst}", self.style(spec)));
+                push_plain(&mut lines, format!("{}{msg}{rst}", self.style(spec)));
             }
             TranscriptEntry::SystemNotice { level, text } => {
                 let spec = match level.as_str() {
@@ -2921,7 +3207,21 @@ impl AcpTuiState {
                     } else {
                         "  "
                     };
-                    lines.push(format!("{col_sgr}{lead}{raw_line}{rst}"));
+                    push_plain(&mut lines, format!("{col_sgr}{lead}{raw_line}{rst}"));
+                }
+            }
+            TranscriptEntry::UsageReport { text, .. } => {
+                let prefix = if ascii { "- " } else { "· " };
+                let col_sgr = self.style(t.thought);
+                let mut first = true;
+                for raw_line in text.split('\n') {
+                    let lead = if first {
+                        first = false;
+                        prefix
+                    } else {
+                        "  "
+                    };
+                    push_plain(&mut lines, format!("{col_sgr}{lead}{raw_line}{rst}"));
                 }
             }
         }
@@ -3049,7 +3349,7 @@ impl AcpTuiState {
         now: Instant,
     ) -> usize {
         let need_vis = t_rows.saturating_add(self.scroll_offset);
-        let mut entry_blocks: Vec<Vec<(String, Vec<VisualRowBoundary>)>> = Vec::new();
+        let mut entry_blocks: Vec<Vec<(FormattedLine, Vec<VisualRowBoundary>)>> = Vec::new();
         let mut total_vis = 0usize;
         let mut exhausted = true;
 
@@ -3057,7 +3357,7 @@ impl AcpTuiState {
             let formatted = self.format_entry_logical_lines(entry, cols, now);
             let mut block = Vec::with_capacity(formatted.len());
             for line in formatted {
-                let rows_idx = index_visual_rows(&line, cols);
+                let rows_idx = index_visual_rows(&line.styled, cols, self.width_model);
                 total_vis = total_vis.saturating_add(rows_idx.len());
                 block.push((line, rows_idx));
             }
@@ -3068,7 +3368,7 @@ impl AcpTuiState {
             }
         }
 
-        let mut logical_lines: Vec<(String, Vec<VisualRowBoundary>)> = Vec::new();
+        let mut logical_lines: Vec<(FormattedLine, Vec<VisualRowBoundary>)> = Vec::new();
         for block in entry_blocks.into_iter().rev() {
             logical_lines.extend(block);
         }
@@ -3086,6 +3386,7 @@ impl AcpTuiState {
         struct PlannedLine<'a> {
             full: &'a str,
             slice: String,
+            fill_bg_sgr: Option<&'a str>,
             can_promote_full: bool,
         }
         let mut planned: Vec<PlannedLine<'_>> = Vec::new();
@@ -3100,14 +3401,15 @@ impl AcpTuiState {
             let sub_start = vis_start.saturating_sub(line_start);
             let sub_end = vis_end.saturating_sub(line_start).min(line_rows);
             let slice = if sub_start == 0 && sub_end == line_rows {
-                line.clone()
+                line.styled.clone()
             } else {
-                extract_visual_row_slice(line, boundaries, sub_start, sub_end, styling)
+                extract_visual_row_slice(&line.styled, boundaries, sub_start, sub_end, styling)
             };
             let can_promote_full = eff_scroll == 0 && sub_end == line_rows && sub_start > 0;
             planned.push(PlannedLine {
-                full: line.as_str(),
+                full: line.styled.as_str(),
                 slice,
+                fill_bg_sgr: line.fill_bg_sgr.as_deref(),
                 can_promote_full,
             });
         }
@@ -3119,38 +3421,35 @@ impl AcpTuiState {
         let sep_bytes = planned.len().saturating_sub(1).saturating_mul(2);
         let mut base_bytes: usize = sep_bytes;
         for p in &planned {
-            base_bytes = base_bytes.saturating_add(p.slice.len());
+            let extra_bce = p.fill_bg_sgr.map_or(0, |b| b.len() + 7);
+            base_bytes = base_bytes.saturating_add(p.slice.len()).saturating_add(extra_bce);
         }
-        let mut chosen: Vec<String> = Vec::with_capacity(planned.len());
+        let mut chosen: Vec<(String, Option<&str>)> = Vec::with_capacity(planned.len());
         let mut extra_avail = MAX_VIEWPORT_EMIT_BYTES.saturating_sub(base_bytes);
         for p in planned {
             if p.can_promote_full {
                 let extra = p.full.len().saturating_sub(p.slice.len());
                 if extra <= extra_avail {
                     extra_avail -= extra;
-                    chosen.push(p.full.to_owned());
+                    chosen.push((p.full.to_owned(), p.fill_bg_sgr));
                     continue;
                 }
             }
-            chosen.push(p.slice);
+            chosen.push((p.slice, p.fill_bg_sgr));
         }
 
         // Allocate final line selection AND `\r\n` separator cost together from
         // newest visible line to oldest so emitted bytes NEVER exceed
-        // `MAX_VIEWPORT_EMIT_BYTES` even on very tall terminals (`> 32,769` lines, `DIR-259`).
-        let mut selected_rev: Vec<String> = Vec::new();
-        let mut budget = MAX_VIEWPORT_EMIT_BYTES;
-        for line in chosen.iter().rev() {
-            let sep_cost = if selected_rev.is_empty() { 0 } else { 2 };
-            if budget <= sep_cost {
-                break;
-            }
-            let avail = budget - sep_cost;
-            let bounded = bound_styled_emit(line, avail, styling);
-            budget = avail.saturating_sub(bounded.len());
-            selected_rev.push(bounded);
-        }
-        for (idx, line) in selected_rev.iter().rev().enumerate() {
+        // `MAX_VIEWPORT_EMIT_BYTES` even on very tall terminals (`> 32,769` lines, `DIR-259`),
+        // skipping omitted tiny-budget rows without emitting bare `\r\n` separators (`P2-6`).
+        let selected = select_viewport_lines_bounded(
+            &chosen,
+            cols,
+            MAX_VIEWPORT_EMIT_BYTES,
+            styling,
+            self.width_model,
+        );
+        for (idx, line) in selected.iter().enumerate() {
             if idx > 0 {
                 out.push_str("\r\n");
             }
@@ -4053,44 +4352,7 @@ struct VisualRowBoundary {
 }
 
 fn display_width_char(ch: char) -> usize {
-    let cp = ch as u32;
-    if cp == 0
-        || (0x0300..=0x036F).contains(&cp)
-        || (0x0483..=0x0489).contains(&cp)
-        || (0x0591..=0x05BD).contains(&cp)
-        || (0x064B..=0x065F).contains(&cp)
-        || (0x0E31..=0x0E3A).contains(&cp)
-        || (0x0E47..=0x0E4E).contains(&cp)
-        || (0x1160..=0x11FF).contains(&cp)
-        || (0x1AB0..=0x1AFF).contains(&cp)
-        || (0x1DC0..=0x1DFF).contains(&cp)
-        || (0x20D0..=0x20FF).contains(&cp)
-        || (0x3099..=0x309A).contains(&cp)
-        || (0xFE00..=0xFE0F).contains(&cp)
-        || (0xFE20..=0xFE2F).contains(&cp)
-        || (0x200B..=0x200D).contains(&cp)
-        || cp == 0xFEFF
-        || (0xE0100..=0xE01EF).contains(&cp)
-    {
-        return 0;
-    }
-    if (0x1100..=0x115F).contains(&cp)
-        || cp == 0x2329
-        || cp == 0x232A
-        || (0x2E80..=0x303E).contains(&cp)
-        || (0x3040..=0xA4CF).contains(&cp)
-        || (0xAC00..=0xD7A3).contains(&cp)
-        || (0xF900..=0xFAFF).contains(&cp)
-        || (0xFE10..=0xFE19).contains(&cp)
-        || (0xFE30..=0xFE6F).contains(&cp)
-        || (0xFF00..=0xFF60).contains(&cp)
-        || (0xFFE0..=0xFFE6).contains(&cp)
-        || (0x1F300..=0x1FAFF).contains(&cp)
-        || (0x20000..=0x3FFFD).contains(&cp)
-    {
-        return 2;
-    }
-    1
+    crate::term_width::display_width_char(ch)
 }
 
 fn display_width_str(s: &str) -> usize {
@@ -4127,9 +4389,15 @@ fn truncate_display_width(s: &str, max_cols: usize, ascii: bool) -> String {
 
 /// Simulates VT100 auto-wrap cell placement (`\x1b[?7h`) over a trusted styled
 /// logical line (skipping SGR and OSC 8 escapes), accurately handling pending
-/// wrap and wide glyphs at column `cols - 1` (`DIR-259`).
-fn index_visual_rows(styled: &str, cols: usize) -> Vec<VisualRowBoundary> {
+/// wrap and wide glyphs at column `cols - 1` under the active `TermWidthModel`
+/// (`DIR-259`, `HS-ACP-011` R3 P2-5).
+fn index_visual_rows(
+    styled: &str,
+    cols: usize,
+    width_model: crate::term_width::TermWidthModel,
+) -> Vec<VisualRowBoundary> {
     let cols = cols.max(1);
+    let width_fn = width_model.layout_width_fn();
     let mut rows = vec![VisualRowBoundary {
         byte_start: 0,
         active_sgr: String::new(),
@@ -4169,7 +4437,7 @@ fn index_visual_rows(styled: &str, cols: usize) -> Vec<VisualRowBoundary> {
         let Some(ch) = styled[i..].chars().next() else {
             break;
         };
-        let w = display_width_char(ch);
+        let w = width_fn(ch);
         if w > 0 {
             if pending_wrap || (w == 2 && col + 2 > cols && cols >= 2) {
                 rows.push(VisualRowBoundary {
@@ -4333,6 +4601,316 @@ fn bound_styled_emit(styled: &str, max_bytes: usize, styling: bool) -> String {
     out
 }
 
+fn bg_only_sgr(spec: StyleSpec, p: ColorProfile) -> Option<String> {
+    if !p.emits_styling() || spec.bg.is_none() {
+        return None;
+    }
+    let s = StyleSpec {
+        fg: None,
+        bg: spec.bg,
+        bold: false,
+        italic: false,
+        dim: false,
+        underline: false,
+    }
+    .sgr(p);
+    if s.is_empty() { None } else { Some(s) }
+}
+
+#[inline]
+fn advance_vt_cursor(col: &mut usize, pending_wrap: &mut bool, w: usize, cols: usize) {
+    if w > 0 {
+        if *pending_wrap || (w == 2 && *col + 2 > cols && cols >= 2) {
+            *col = 0;
+            *pending_wrap = false;
+        }
+        let step = w.min(cols);
+        if *col + step >= cols {
+            *col = cols;
+            *pending_wrap = true;
+        } else {
+            *col += step;
+        }
+    }
+}
+
+/// Inserts safe BCE `EL0` (`{bg_sgr}\x1b[K{restore_sgr}`) right before any
+/// interior wide glyph (`w == 2`) that wraps from `col == cols - 1` (`!pending_wrap`),
+/// painting the skipped 1-cell wrap gap with `#2A2B2E` without emitting trailing
+/// padding spaces or breaking native soft-wrap (`HS-ACP-011`). Under
+/// `TermWidthModel::ConservativeDual`, tracks BOTH Unicode-16 AND macOS BSD
+/// `wcwidth` cursors throughout interior placement and suppresses `EL0`
+/// whenever EITHER model is in `pending_wrap` (`R3 P1-6`).
+fn inject_interior_wide_bce_fills(
+    styled: &str,
+    bg_sgr: &str,
+    cols: usize,
+    width_model: crate::term_width::TermWidthModel,
+) -> String {
+    use crate::term_width::{TermWidthModel, wcwidth_compat_char};
+    let cols = cols.max(1);
+    if cols < 2 {
+        return styled.to_owned();
+    }
+    let bytes = styled.as_bytes();
+    let mut out = String::with_capacity(styled.len() + 32);
+    let mut i = 0usize;
+    let mut col_u16 = 0usize;
+    let mut pwrap_u16 = false;
+    let mut col_wc = 0usize;
+    let mut pwrap_wc = false;
+    let mut cur_sgr = String::new();
+
+    while i < bytes.len() {
+        if bytes[i] == 0x1b
+            && let Some((next_i, esc_kind)) = scan_trusted_escape(bytes, i)
+        {
+            if let TrustedEsc::Sgr(seq) = esc_kind {
+                if seq == "\x1b[0m" || seq == "\x1b[m" {
+                    cur_sgr.clear();
+                } else {
+                    cur_sgr = seq.to_owned();
+                }
+            }
+            out.push_str(&styled[i..next_i]);
+            i = next_i;
+            continue;
+        }
+        let Some(ch) = styled[i..].chars().next() else {
+            break;
+        };
+        match width_model {
+            TermWidthModel::Unicode16 => {
+                let w = display_width_char(ch);
+                if !pwrap_u16 && w == 2 && col_u16 + 2 > cols {
+                    out.push_str(bg_sgr);
+                    out.push_str("\x1b[K");
+                    if !cur_sgr.is_empty() {
+                        out.push_str(&cur_sgr);
+                    } else {
+                        out.push_str("\x1b[0m");
+                    }
+                }
+                advance_vt_cursor(&mut col_u16, &mut pwrap_u16, w, cols);
+            }
+            TermWidthModel::WcwidthCompat => {
+                let w = wcwidth_compat_char(ch);
+                if !pwrap_wc && w == 2 && col_wc + 2 > cols {
+                    out.push_str(bg_sgr);
+                    out.push_str("\x1b[K");
+                    if !cur_sgr.is_empty() {
+                        out.push_str(&cur_sgr);
+                    } else {
+                        out.push_str("\x1b[0m");
+                    }
+                }
+                advance_vt_cursor(&mut col_wc, &mut pwrap_wc, w, cols);
+            }
+            TermWidthModel::ConservativeDual => {
+                let w_u16 = display_width_char(ch);
+                let w_wc = wcwidth_compat_char(ch);
+                let needs_gap = (!pwrap_u16 && w_u16 == 2 && col_u16 + 2 > cols)
+                    || (!pwrap_wc && w_wc == 2 && col_wc + 2 > cols);
+                // Safe iff NEITHER terminal model sits at `pending_wrap` (where
+                // `EL0` would overwrite the cell at column `cols - 1`).
+                if needs_gap && !pwrap_u16 && !pwrap_wc {
+                    out.push_str(bg_sgr);
+                    out.push_str("\x1b[K");
+                    if !cur_sgr.is_empty() {
+                        out.push_str(&cur_sgr);
+                    } else {
+                        out.push_str("\x1b[0m");
+                    }
+                }
+                advance_vt_cursor(&mut col_u16, &mut pwrap_u16, w_u16, cols);
+                advance_vt_cursor(&mut col_wc, &mut pwrap_wc, w_wc, cols);
+            }
+        }
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn simulate_end_pending_wrap_with(
+    styled: &str,
+    cols: usize,
+    width_fn: fn(char) -> usize,
+) -> bool {
+    let cols = cols.max(1);
+    let bytes = styled.as_bytes();
+    let mut i = 0usize;
+    let mut col = 0usize;
+    let mut pending_wrap = false;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b
+            && let Some((next_i, _)) = scan_trusted_escape(bytes, i)
+        {
+            i = next_i;
+            continue;
+        }
+        let Some(ch) = styled[i..].chars().next() else {
+            break;
+        };
+        advance_vt_cursor(&mut col, &mut pending_wrap, width_fn(ch), cols);
+        i += ch.len_utf8();
+    }
+    pending_wrap
+}
+
+/// Simulates exact VT100 auto-wrap cursor placement over `styled` at width `cols`
+/// under `width_model` (`ConservativeDual` checks BOTH Unicode 16.0 and macOS
+/// BSD `wcwidth`, returning `true` if EITHER ends in `pending_wrap`, `HS-ACP-011`).
+fn simulate_end_pending_wrap(
+    styled: &str,
+    cols: usize,
+    width_model: crate::term_width::TermWidthModel,
+) -> bool {
+    use crate::term_width::{TermWidthModel, wcwidth_compat_char};
+    match width_model {
+        TermWidthModel::Unicode16 => simulate_end_pending_wrap_with(styled, cols, display_width_char),
+        TermWidthModel::WcwidthCompat => {
+            simulate_end_pending_wrap_with(styled, cols, wcwidth_compat_char)
+        }
+        TermWidthModel::ConservativeDual => {
+            simulate_end_pending_wrap_with(styled, cols, display_width_char)
+                || simulate_end_pending_wrap_with(styled, cols, wcwidth_compat_char)
+        }
+    }
+}
+
+/// Selects and bounds viewport lines newest-first under `max_bytes`, skipping
+/// any non-empty row omitted for lack of remaining budget without emitting a
+/// bare `\r\n` separator (`ACP-V13` R3 P2-6).
+fn select_viewport_lines_bounded(
+    chosen: &[(String, Option<&str>)],
+    cols: usize,
+    max_bytes: usize,
+    styling: bool,
+    width_model: crate::term_width::TermWidthModel,
+) -> Vec<String> {
+    let mut selected_rev: Vec<String> = Vec::new();
+    let mut budget = max_bytes;
+    for (line, fill_bg) in chosen.iter().rev() {
+        let sep_cost = if selected_rev.is_empty() { 0 } else { 2 };
+        if budget <= sep_cost {
+            break;
+        }
+        let avail = budget - sep_cost;
+        let bounded = finalize_line_with_bce(line, *fill_bg, cols, avail, styling, width_model);
+        if !line.is_empty() && bounded.is_empty() {
+            break;
+        }
+        budget = avail.saturating_sub(bounded.len());
+        selected_rev.push(bounded);
+    }
+    selected_rev.reverse();
+    selected_rev
+}
+
+/// Applies interior wide-glyph BCE fills, hard `max_bytes` emit bounding, and
+/// safe trailing BCE `EL0` (`\x1b[K`) using exact post-clipping / post-truncation
+/// simulated VT100 `pending_wrap` geometry (`HS-ACP-011`, R3 `P1-6`/`P2-5`/`P2-6`):
+/// emits `{bg_sgr}\x1b[K` before `\x1b[0m` ONLY when `pending_wrap == false`,
+/// emits the explicit painted ellipsis row (`{bg_sgr}…\x1b[K\x1b[0m`) whenever
+/// it fits under tiny budgets (`26..`), and omits the row cleanly (`""`) below
+/// `bce_empty_len` (`< 23` B).
+fn finalize_line_with_bce(
+    line: &str,
+    fill_bg: Option<&str>,
+    cols: usize,
+    max_bytes: usize,
+    styling: bool,
+    width_model: crate::term_width::TermWidthModel,
+) -> String {
+    let Some(bg_sgr) = fill_bg.filter(|_| styling) else {
+        return bound_styled_emit(line, max_bytes, styling);
+    };
+    let prepped = inject_interior_wide_bce_fills(line, bg_sgr, cols, width_model);
+    let line = prepped.as_str();
+    // Exact-fit pending-wrap line needs ZERO trailing EL0 bytes — preserve it
+    // intact instead of truncating for an unnecessary BCE reservation (`HS-ACP-011`).
+    if line.len() <= max_bytes && simulate_end_pending_wrap(line, cols, width_model) {
+        return line.to_owned();
+    }
+    if line.len() > max_bytes {
+        let full = bound_styled_emit(line, max_bytes, styling);
+        if !full.is_empty() && simulate_end_pending_wrap(&full, cols, width_model) {
+            return full;
+        }
+    }
+    let bce_extra = bg_sgr.len() + "\x1b[K".len();
+    let bce_empty_len = bce_extra + "\x1b[0m".len();
+    let ell_row = if cols <= 1 {
+        format!("{bg_sgr}…\x1b[0m")
+    } else {
+        format!("{bg_sgr}…\x1b[K\x1b[0m")
+    };
+    if max_bytes < bce_empty_len {
+        // Cannot paint a valid `#2A2B2E` row inside `max_bytes`; omit cleanly
+        // rather than emitting unpainted text (`HS-ACP-011` / `ACP-V13`).
+        return String::new();
+    }
+    if max_bytes < ell_row.len() {
+        let mut out = String::with_capacity(bce_empty_len);
+        out.push_str(bg_sgr);
+        out.push_str("\x1b[K\x1b[0m");
+        return out;
+    }
+    let body_budget = max_bytes.saturating_sub(bce_extra);
+    let body = bound_styled_emit(line, body_budget, styling);
+    if body.is_empty() && !line.is_empty() {
+        // `bound_styled_emit`'s 14-byte closure+ellipsis reserve rejected a tight
+        // budget (e.g. `max_bytes == 26`), but the explicit painted ellipsis row
+        // fits strictly within `max_bytes` (`ACP-V13` R3 P2-6).
+        return ell_row;
+    }
+    let truncated = body != line;
+    let ends_pending = simulate_end_pending_wrap(&body, cols, width_model);
+    if truncated {
+        if let Some(prefix) = body.strip_suffix("…\x1b]8;;\x1b\\\x1b[0m") {
+            let mut out = String::with_capacity(body.len() + bce_extra);
+            out.push_str(prefix);
+            out.push_str(bg_sgr);
+            out.push_str("…\x1b]8;;\x1b\\");
+            if !ends_pending {
+                out.push_str("\x1b[K");
+            }
+            out.push_str("\x1b[0m");
+            return out;
+        }
+        if let Some(prefix) = body.strip_suffix("…\x1b[0m") {
+            let mut out = String::with_capacity(body.len() + bce_extra);
+            out.push_str(prefix);
+            out.push_str(bg_sgr);
+            out.push('…');
+            if !ends_pending {
+                out.push_str("\x1b[K");
+            }
+            out.push_str("\x1b[0m");
+            return out;
+        }
+    }
+    if ends_pending {
+        return body;
+    }
+    if let Some(prefix) = body.strip_suffix("\x1b[0m") {
+        let mut out = String::with_capacity(body.len() + bce_extra);
+        out.push_str(prefix);
+        out.push_str(bg_sgr);
+        out.push_str("\x1b[K\x1b[0m");
+        out
+    } else if body.len() + bce_empty_len <= max_bytes {
+        let mut out = String::with_capacity(body.len() + bce_empty_len);
+        out.push_str(&body);
+        out.push_str(bg_sgr);
+        out.push_str("\x1b[K\x1b[0m");
+        out
+    } else {
+        ell_row
+    }
+}
+
 fn is_markdown_fence_line(line: &str) -> bool {
     line.trim_start().starts_with("```")
 }
@@ -4367,9 +4945,18 @@ pub(crate) fn validate_osc8_url(url: &str) -> bool {
 }
 
 fn render_markdown_logical_line(line: &AssistantLine, theme: &UiTheme, p: ColorProfile) -> String {
+    // Unknown-context / markdown-disabled lines (e.g. post-lag when fence state
+    // is uncertain) MUST emit verbatim without synthetic indentation (`ACP-V13`).
     if line.markdown_disabled {
         return line.text.clone();
     }
+    let is_ag_dark = theme.preset == UiPreset::AntigravityDark;
+    // Preserve baseline no-color geometry under `ColorProfile::None` (`ACP-V13`).
+    let body_indent = if is_ag_dark && p.emits_styling() {
+        "  "
+    } else {
+        ""
+    };
     let t = &theme.tokens;
     let rst = sgr_reset(p);
     let ascii = matches!(theme.glyph_set, GlyphSet::Ascii);
@@ -4382,12 +4969,16 @@ fn render_markdown_logical_line(line: &AssistantLine, theme: &UiTheme, p: ColorP
         } else {
             format!("{bar} {lang} {bar}")
         };
-        return format!("{}{label}{rst}", t.thought.sgr(p));
+        return format!("{body_indent}{}{label}{rst}", t.thought.sgr(p));
     }
     if line.in_code_fence {
         // Inside fenced code block: ZERO Markdown inline parsing, ZERO OSC 8,
-        // ZERO synthetic line breaks so every script copies byte-identically!
+        // ZERO left indent, ZERO synthetic line breaks so every script copies
+        // byte-identically!
         return format!("{}{}{rst}", t.code_block.sgr(p), line.text);
+    }
+    if line.text.is_empty() {
+        return String::new();
     }
 
     let allow_osc8 = p.emits_styling() && !line.osc8_disabled;
@@ -4399,7 +4990,7 @@ fn render_markdown_logical_line(line: &AssistantLine, theme: &UiTheme, p: ColorP
         } else {
             "────────────────────"
         };
-        return format!("{}{hr}{rst}", t.hairline.sgr(p));
+        return format!("{body_indent}{}{hr}{rst}", t.hairline.sgr(p));
     }
 
     // Headings (`# `, `## `, `### `)
@@ -4407,7 +4998,7 @@ fn render_markdown_logical_line(line: &AssistantLine, theme: &UiTheme, p: ColorP
         if let Some(rest) = trimmed.strip_prefix(hashes) {
             let head_sgr = t.heading.sgr(p);
             let body = render_markdown_inline(rest, theme, p, allow_osc8, &head_sgr);
-            return format!("{head_sgr}{body}{rst}");
+            return format!("{body_indent}{head_sgr}{body}{rst}");
         }
     }
 
@@ -4417,7 +5008,7 @@ fn render_markdown_logical_line(line: &AssistantLine, theme: &UiTheme, p: ColorP
         let th_sgr = t.thought.sgr(p);
         let body = render_markdown_inline(rest, theme, p, allow_osc8, &th_sgr);
         let qbar = if ascii { "| " } else { "│ " };
-        return format!("{indent}{}{qbar}{th_sgr}{body}{rst}", t.hairline.sgr(p));
+        return format!("{body_indent}{indent}{}{qbar}{th_sgr}{body}{rst}", t.hairline.sgr(p));
     }
 
     // Bullet lists (`- ` or `* `)
@@ -4426,6 +5017,9 @@ fn render_markdown_logical_line(line: &AssistantLine, theme: &UiTheme, p: ColorP
         let base_sgr = t.assistant_text.sgr(p);
         let body = render_markdown_inline(rest, theme, p, allow_osc8, &base_sgr);
         let bullet = if ascii { "-" } else { "•" };
+        if is_ag_dark {
+            return format!("{body_indent}{indent}{base_sgr}{bullet} {body}{rst}");
+        }
         return format!(
             "{indent}{}{bullet}{rst} {base_sgr}{body}{rst}",
             t.external_badge.sgr(p)
@@ -4435,9 +5029,9 @@ fn render_markdown_logical_line(line: &AssistantLine, theme: &UiTheme, p: ColorP
     let base_sgr = t.assistant_text.sgr(p);
     let body = render_markdown_inline(&line.text, theme, p, allow_osc8, &base_sgr);
     if base_sgr.is_empty() {
-        body
+        format!("{body_indent}{body}")
     } else {
-        format!("{base_sgr}{body}{rst}")
+        format!("{body_indent}{base_sgr}{body}{rst}")
     }
 }
 
@@ -4450,6 +5044,11 @@ fn render_markdown_inline(
 ) -> String {
     let t = &theme.tokens;
     let rst = sgr_reset(p);
+    let ag_dark_bold = if p.emits_styling() && theme.preset == UiPreset::AntigravityDark {
+        Some(StyleSpec::fg(0xFF, 0xFF, 0xFF).bold().sgr(p))
+    } else {
+        None
+    };
     let mut out = String::with_capacity(text.len() + 32);
     let bytes = text.as_bytes();
     let mut i = 0usize;
@@ -4477,12 +5076,19 @@ fn render_markdown_inline(
             && rel_end > 0
         {
             let bold_body = &text[i + 2..i + 2 + rel_end];
-            if p.emits_styling() {
+            if let Some(ref bright) = ag_dark_bold {
+                out.push_str(bright);
+                out.push_str(bold_body);
+                out.push_str(rst);
+                if !base_sgr.is_empty() {
+                    out.push_str(base_sgr);
+                }
+            } else if p.emits_styling() {
                 out.push_str("\x1b[1m");
-            }
-            out.push_str(bold_body);
-            if p.emits_styling() {
+                out.push_str(bold_body);
                 out.push_str("\x1b[22m");
+            } else {
+                out.push_str(bold_body);
             }
             i += rel_end + 4;
             continue;
@@ -4643,6 +5249,7 @@ pub async fn attach_acp(
     let (mut input_rx, input_reader) = InputReader::start()?;
     let mut state = AcpTuiState::new(execution, chord)
         .with_color_profile(color_profile)
+        .with_width_model(crate::term_width::TermWidthModel::detect())
         .with_ui_theme(ui.theme)
         .with_initial_warning(ui.warning)
         .with_acp_v2(acp_v2);
@@ -4672,11 +5279,65 @@ pub async fn attach_acp(
         state.invalidate_render_cache();
     }
 
-    let (mut writer, mut reader) = stream.into_split();
+    let (writer, reader) = stream.into_split();
+    let spawn_usage_fetch = |req_id: u64| {
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let handle = tokio::spawn(async move { (req_id, fetch_runtime_usage(cancel_rx).await) });
+        (cancel_tx, handle)
+    };
+    let (outcome, pending_usage_cleanup) = run_attach_session_loop(
+        &mut state,
+        &mut detach,
+        writer,
+        reader,
+        &mut input_rx,
+        &mut rows,
+        &mut cols,
+        sync_wrap,
+        &mut sigwinch,
+        &mut sigterm,
+        &mut sighup,
+        &mut sigint,
+        output,
+        spawn_usage_fetch,
+    )
+    .await;
+
+    drop(input_reader);
+    drop(_raw);
+    osc.clear_now();
+    await_usage_task_cleanup(pending_usage_cleanup).await;
+    eprintln!("{}", format_attach_disconnect(execution, &outcome));
+    outcome.map(|_| ())
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_attach_session_loop<F, S>(
+    state: &mut AcpTuiState,
+    detach: &mut DetachFilter,
+    mut writer: sanctuary_transport::AttachClientWriter,
+    mut reader: sanctuary_transport::AttachClientReader,
+    input_rx: &mut tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    rows: &mut u16,
+    cols: &mut u16,
+    sync_wrap: bool,
+    sigwinch: &mut tokio::signal::unix::Signal,
+    sigterm: &mut tokio::signal::unix::Signal,
+    sighup: &mut tokio::signal::unix::Signal,
+    sigint: &mut tokio::signal::unix::Signal,
+    mut emit_output: F,
+    mut spawn_usage_fetch: S,
+) -> (Result<AttachExitReason>, Option<UsageCleanupHandle>)
+where
+    F: FnMut(&[u8]) -> Result<()>,
+    S: FnMut(u64) -> UsageFetchTask,
+{
     let mut anim_interval = tokio::time::interval(Duration::from_millis(120));
     anim_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut thought_tick_mod: u8 = 0;
     let mut esc_deadline: Option<tokio::time::Instant> = None;
+    let mut usage_task: Option<UsageFetchTask> = None;
+    let mut pending_usage_cleanup: Option<UsageCleanupHandle> = None;
 
     let outcome: Result<AttachExitReason> = 'attach: loop {
         let anim_active = state.has_active_turn() || state.has_active_thought();
@@ -4689,7 +5350,24 @@ pub async fn attach_acp(
                 if state.has_active_thought() && thought_tick_mod.is_multiple_of(2) {
                     state.bump_thought_tick();
                 }
-                if output(&state.render_optimal(rows, cols, sync_wrap)).is_err() {
+                if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
+                    state.invalidate_render_cache();
+                }
+            }
+            usage_res = async {
+                match usage_task.as_mut() {
+                    Some((_, handle)) => handle.await,
+                    None => std::future::pending().await,
+                }
+            }, if usage_task.is_some() => {
+                usage_task = None;
+                if let Ok((req_id, outcome)) = usage_res
+                    && let Some(TuiAction::FetchRuntimeUsage { req_id: next_req }) =
+                        state.apply_runtime_usage_result(req_id, outcome)
+                {
+                    usage_task = Some(spawn_usage_fetch(next_req));
+                }
+                if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                     state.invalidate_render_cache();
                 }
             }
@@ -4700,26 +5378,34 @@ pub async fn attach_acp(
                 }
             }, if esc_deadline.is_some() => {
                 esc_deadline = None;
-                let (actions, detached) = state.flush_standalone_esc_timeout(Some(&mut detach));
+                let (actions, detached) = state.flush_standalone_esc_timeout(Some(detach));
+                if detached && pending_usage_cleanup.is_none() {
+                    pending_usage_cleanup = begin_usage_task_cancel(usage_task.take());
+                }
                 for action in actions {
-                    let TuiAction::SendFrame(af) = action;
-                    if let Err(err) = writer.send_frame(&af).await {
-                        break 'attach Err(err.into());
+                    match action {
+                        TuiAction::SendFrame(af) => {
+                            if let Err(err) = writer.send_frame(&af).await {
+                                break 'attach Err(err.into());
+                            }
+                        }
+                        TuiAction::FetchRuntimeUsage { req_id } => {
+                            if !detached && usage_task.is_none() {
+                                usage_task = Some(spawn_usage_fetch(req_id));
+                            }
+                        }
                     }
                 }
-                if output(&state.render_optimal(rows, cols, sync_wrap)).is_err() {
+                if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                     state.invalidate_render_cache();
                 }
                 if detached {
-                    let _ = writer
-                        .send_frame(&AttachFrame {
-                            kind: "detach".to_owned(),
-                            ..AttachFrame::default()
-                        })
-                        .await;
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(250),
-                        reader.recv_frame(),
+                    initiate_local_detach_with_cancel(
+                        &mut writer,
+                        &mut reader,
+                        &mut usage_task,
+                        &mut pending_usage_cleanup,
+                        250,
                     )
                     .await;
                     break Ok(AttachExitReason::Detached);
@@ -4730,7 +5416,7 @@ pub async fn attach_acp(
                     "acp_event" => {
                         if let Ok(ev) = serde_json::from_slice::<AcpAttachEvent>(&f.data) {
                             state.apply_event(ev);
-                            if output(&state.render_optimal(rows, cols, sync_wrap)).is_err() {
+                            if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                                 state.invalidate_render_cache();
                             }
                         }
@@ -4744,51 +5430,66 @@ pub async fn attach_acp(
             },
             chunk = input_rx.recv() => match chunk {
                 None => {
-                    let (actions, _) = state.flush_eof_with_detach(&mut detach);
-                    for action in actions {
-                        let TuiAction::SendFrame(af) = action;
-                        let _ = writer.send_frame(&af).await;
+                    // Signal usage cancellation IMMEDIATELY on local stdin EOF
+                    // before flushing frames or awaiting the peer handshake!
+                    if pending_usage_cleanup.is_none() {
+                        pending_usage_cleanup = begin_usage_task_cancel(usage_task.take());
                     }
-                    let _ = writer
-                        .send_frame(&AttachFrame {
-                            kind: "detach".to_owned(),
-                            ..AttachFrame::default()
-                        })
-                        .await;
-                    let _ = tokio::time::timeout(
-                        Duration::from_millis(200),
-                        reader.recv_frame(),
+                    let (actions, _) = state.flush_eof_with_detach(detach);
+                    for action in actions {
+                        if let TuiAction::SendFrame(af) = action {
+                            let _ = writer.send_frame(&af).await;
+                        }
+                    }
+                    initiate_local_detach_with_cancel(
+                        &mut writer,
+                        &mut reader,
+                        &mut usage_task,
+                        &mut pending_usage_cleanup,
+                        200,
                     )
                     .await;
                     break Ok(AttachExitReason::Detached);
                 }
                 Some(Err(err)) => break Err(err.into()),
                 Some(Ok(bytes)) => {
-                    let (actions, detached) = state.feed_input_with_detach(&bytes, &mut detach);
+                    let (actions, detached) = state.feed_input_with_detach(&bytes, detach);
+                    // Signal usage cancellation IMMEDIATELY upon detecting local
+                    // detach BEFORE awaiting peer writes or rendering, and
+                    // suppress new usage fetch spawns in the detaching chunk
+                    // (`HS-ACP-012` R3 P2-4)!
+                    if detached && pending_usage_cleanup.is_none() {
+                        pending_usage_cleanup = begin_usage_task_cancel(usage_task.take());
+                    }
                     esc_deadline = if state.has_pending_esc() {
                         Some(tokio::time::Instant::now() + Duration::from_millis(40))
                     } else {
                         None
                     };
                     for action in actions {
-                        let TuiAction::SendFrame(af) = action;
-                        if let Err(err) = writer.send_frame(&af).await {
-                            break 'attach Err(err.into());
+                        match action {
+                            TuiAction::SendFrame(af) => {
+                                if let Err(err) = writer.send_frame(&af).await {
+                                    break 'attach Err(err.into());
+                                }
+                            }
+                            TuiAction::FetchRuntimeUsage { req_id } => {
+                                if !detached && usage_task.is_none() {
+                                    usage_task = Some(spawn_usage_fetch(req_id));
+                                }
+                            }
                         }
                     }
-                    if output(&state.render_optimal(rows, cols, sync_wrap)).is_err() {
+                    if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                         state.invalidate_render_cache();
                     }
                     if detached {
-                        let _ = writer
-                            .send_frame(&AttachFrame {
-                                kind: "detach".to_owned(),
-                                ..AttachFrame::default()
-                            })
-                            .await;
-                        let _ = tokio::time::timeout(
-                            Duration::from_millis(250),
-                            reader.recv_frame(),
+                        initiate_local_detach_with_cancel(
+                            &mut writer,
+                            &mut reader,
+                            &mut usage_task,
+                            &mut pending_usage_cleanup,
+                            250,
                         )
                         .await;
                         break Ok(AttachExitReason::Detached);
@@ -4797,20 +5498,20 @@ pub async fn attach_acp(
             },
             _ = sigwinch.recv() => {
                 let (new_rows, new_cols) = size();
-                if (new_rows, new_cols) != (rows, cols) {
-                    rows = new_rows;
-                    cols = new_cols;
-                    state.set_terminal_size(rows, cols);
+                if (new_rows, new_cols) != (*rows, *cols) {
+                    *rows = new_rows;
+                    *cols = new_cols;
+                    state.set_terminal_size(*rows, *cols);
                     state.invalidate_render_cache();
                     let _ = writer
                         .send_frame(&AttachFrame {
                             kind: "resize".to_owned(),
-                            rows,
-                            cols,
+                            rows: *rows,
+                            cols: *cols,
                             ..AttachFrame::default()
                         })
                         .await;
-                    if output(&state.render_optimal(rows, cols, sync_wrap)).is_err() {
+                    if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                         state.invalidate_render_cache();
                     }
                 }
@@ -4821,11 +5522,48 @@ pub async fn attach_acp(
         }
     };
 
-    drop(input_reader);
-    drop(_raw);
-    osc.clear_now();
-    eprintln!("{}", format_attach_disconnect(execution, &outcome));
-    outcome.map(|_| ())
+    // Ensure any active usage fetch is cancelled immediately on any remaining
+    // exit path (signals, remote exit, stream errors), returning full cleanup
+    // ownership so caller awaits teardown after restoring TTY state (`HS-ACP-012`).
+    if pending_usage_cleanup.is_none() {
+        pending_usage_cleanup = begin_usage_task_cancel(usage_task.take());
+    }
+    (outcome, pending_usage_cleanup)
+}
+
+type UsageCleanupHandle = tokio::task::JoinHandle<(u64, RuntimeUsageOutcome)>;
+type UsageFetchTask = (watch::Sender<bool>, UsageCleanupHandle);
+
+fn begin_usage_task_cancel(task: Option<UsageFetchTask>) -> Option<UsageCleanupHandle> {
+    task.map(|(cancel_tx, handle)| {
+        let _ = cancel_tx.send_replace(true);
+        handle
+    })
+}
+
+async fn initiate_local_detach_with_cancel(
+    writer: &mut sanctuary_transport::AttachClientWriter,
+    reader: &mut sanctuary_transport::AttachClientReader,
+    usage_task: &mut Option<UsageFetchTask>,
+    pending_cleanup: &mut Option<UsageCleanupHandle>,
+    wait_ms: u64,
+) {
+    if pending_cleanup.is_none() {
+        *pending_cleanup = begin_usage_task_cancel(usage_task.take());
+    }
+    let _ = writer
+        .send_frame(&AttachFrame {
+            kind: "detach".to_owned(),
+            ..AttachFrame::default()
+        })
+        .await;
+    let _ = tokio::time::timeout(Duration::from_millis(wait_ms), reader.recv_frame()).await;
+}
+
+async fn await_usage_task_cleanup(handle: Option<UsageCleanupHandle>) {
+    if let Some(handle) = handle {
+        let _ = handle.await;
+    }
 }
 
 #[cfg(test)]
@@ -4839,7 +5577,10 @@ mod tests {
     struct VirtualTerm {
         rows: usize,
         cols: usize,
+        width_fn: fn(char) -> usize,
         cells: Vec<Vec<char>>,
+        cell_bgs: Vec<Vec<Option<String>>>,
+        cur_bg: Option<String>,
         soft_wrapped: Vec<bool>,
         top_margin: usize,
         bottom_margin: usize,
@@ -4853,10 +5594,17 @@ mod tests {
 
     impl VirtualTerm {
         fn new(rows: usize, cols: usize) -> Self {
+            Self::with_width_fn(rows, cols, display_width_char)
+        }
+
+        fn with_width_fn(rows: usize, cols: usize, width_fn: fn(char) -> usize) -> Self {
             Self {
                 rows,
                 cols,
+                width_fn,
                 cells: vec![vec![' '; cols]; rows],
+                cell_bgs: vec![vec![None; cols]; rows],
+                cur_bg: None,
                 soft_wrapped: vec![false; rows],
                 top_margin: 0,
                 bottom_margin: rows.saturating_sub(1),
@@ -4931,6 +5679,7 @@ mod tests {
                 b'J' if params == "2" => {
                     for r in 0..self.rows {
                         self.cells[r].fill(' ');
+                        self.cell_bgs[r].fill(self.cur_bg.clone());
                         self.soft_wrapped[r] = false;
                     }
                     self.transcript_writing = false;
@@ -4976,12 +5725,64 @@ mod tests {
                                 // VT100: when pending_wrap is true, col == cols - 1 is erased!
                                 let start = self.col.min(self.cols.saturating_sub(1));
                                 self.cells[self.row][start..].fill(' ');
+                                self.cell_bgs[self.row][start..].fill(self.cur_bg.clone());
                             }
                             2 => {
                                 self.cells[self.row].fill(' ');
+                                self.cell_bgs[self.row].fill(self.cur_bg.clone());
                                 self.soft_wrapped[self.row] = false;
                             }
                             _ => {}
+                        }
+                    }
+                }
+                b'm' => {
+                    if params.is_empty() || params == "0" {
+                        self.cur_bg = None;
+                    } else {
+                        let nums: Vec<usize> = params
+                            .split(';')
+                            .filter_map(|p| p.parse::<usize>().ok())
+                            .collect();
+                        let mut idx = 0usize;
+                        while idx < nums.len() {
+                            match nums[idx] {
+                                0 | 49 => {
+                                    self.cur_bg = None;
+                                    idx += 1;
+                                }
+                                48 => {
+                                    if nums.get(idx + 1) == Some(&2) && idx + 4 < nums.len() {
+                                        self.cur_bg = Some(format!(
+                                            "rgb({},{},{})",
+                                            nums[idx + 2],
+                                            nums[idx + 3],
+                                            nums[idx + 4]
+                                        ));
+                                        idx += 5;
+                                    } else if nums.get(idx + 1) == Some(&5) && idx + 2 < nums.len()
+                                    {
+                                        self.cur_bg = Some(format!("256({})", nums[idx + 2]));
+                                        idx += 3;
+                                    } else {
+                                        idx += 1;
+                                    }
+                                }
+                                40..=47 | 100..=107 => {
+                                    self.cur_bg = Some(format!("16({})", nums[idx]));
+                                    idx += 1;
+                                }
+                                38 => {
+                                    if nums.get(idx + 1) == Some(&2) {
+                                        idx += 5;
+                                    } else if nums.get(idx + 1) == Some(&5) {
+                                        idx += 3;
+                                    } else {
+                                        idx += 1;
+                                    }
+                                }
+                                _ => idx += 1,
+                            }
                         }
                     }
                 }
@@ -4995,9 +5796,11 @@ mod tests {
             if self.row == self.bottom_margin {
                 for r in self.top_margin..self.bottom_margin {
                     self.cells[r] = self.cells[r + 1].clone();
+                    self.cell_bgs[r] = self.cell_bgs[r + 1].clone();
                     self.soft_wrapped[r] = self.soft_wrapped[r + 1];
                 }
                 self.cells[self.bottom_margin] = vec![' '; self.cols];
+                self.cell_bgs[self.bottom_margin] = vec![None; self.cols];
                 self.soft_wrapped[self.bottom_margin] = false;
             } else if self.row + 1 < self.rows {
                 self.row += 1;
@@ -5005,7 +5808,7 @@ mod tests {
         }
 
         fn put_char(&mut self, ch: char) {
-            let w = display_width_char(ch);
+            let w = (self.width_fn)(ch);
             if w == 0 {
                 return;
             }
@@ -5029,8 +5832,10 @@ mod tests {
                     self.transcript_writing = true;
                 }
                 self.cells[self.row][self.col] = ch;
+                self.cell_bgs[self.row][self.col] = self.cur_bg.clone();
                 if w == 2 && self.col + 1 < self.cols {
                     self.cells[self.row][self.col + 1] = '\0';
+                    self.cell_bgs[self.row][self.col + 1] = self.cur_bg.clone();
                 }
             }
             if self.col + w >= self.cols {
@@ -5153,7 +5958,7 @@ mod tests {
     {
         // 1. Wide-glyph cell placement: 19 ASCII + 1 wide glyph + 19 ASCII at cols=20 -> 3 visual rows!
         let wide_line = format!("{}界{}", "a".repeat(19), "b".repeat(19));
-        let idx = index_visual_rows(&wide_line, 20);
+        let idx = index_visual_rows(&wide_line, 20, crate::term_width::TermWidthModel::Unicode16);
         assert_eq!(idx.len(), 3, "19 ASCII + wide + 19 ASCII at width 20 must take 3 visual rows");
 
         // 2. Visual-row scrolling inside an 8-row single logical line:
@@ -5474,21 +6279,25 @@ mod tests {
         assert!(expanded.contains("▾ Thought for 4s"));
         assert!(expanded.contains("secret reasoning detail"));
 
-        // `/usage` runs locally without sending a prompt frame!
+        // `/usage` runs locally without sending a prompt frame and triggers async runtime quota fetch!
         let usage_actions = tui.feed_input(b"/usage\r");
-        assert!(usage_actions.is_empty());
+        assert_eq!(usage_actions.len(), 1);
+        assert!(matches!(usage_actions[0], TuiAction::FetchRuntimeUsage { req_id: 1 }));
         let after_usage = String::from_utf8(tui.render(24, 100, false))
             .map_err(|e| CliError::runtime(e.to_string()))?;
         assert!(after_usage.contains("model=model-alpha"));
         assert!(after_usage.contains("in:100 cached:40 out:25"));
         assert!(after_usage.contains("72% remaining"));
+        assert!(after_usage.contains("fetching live provider quotas"));
 
         // `/model` opens interactive selector; Down + Enter emits `set_model` frame for `model-beta`!
         let open_actions = tui.feed_input(b"/model\r");
         assert!(open_actions.is_empty());
         let sel_actions = tui.feed_input(b"\x1b[B\r");
         assert_eq!(sel_actions.len(), 1);
-        let TuiAction::SendFrame(mf) = &sel_actions[0];
+        let TuiAction::SendFrame(mf) = &sel_actions[0] else {
+            return Err(CliError::runtime("expected SendFrame"));
+        };
         assert_eq!(mf.kind, "set_model");
         let parsed: AcpSetModelSubmit = serde_json::from_slice(&mf.data)?;
         assert_eq!(parsed.model_id, "model-beta");
@@ -5498,7 +6307,9 @@ mod tests {
         assert_eq!(tui.draft(), "/compact");
         let compact_actions = tui.feed_input(b"\r");
         assert_eq!(compact_actions.len(), 1);
-        let TuiAction::SendFrame(cf) = &compact_actions[0];
+        let TuiAction::SendFrame(cf) = &compact_actions[0] else {
+            return Err(CliError::runtime("expected SendFrame"));
+        };
         assert_eq!(cf.kind, "prompt");
 
         // Thought ticker MUST terminate immediately on `Unknown` fence / live `Idle` status!
@@ -5565,7 +6376,9 @@ mod tests {
 
         let actions = tui.feed_input(b"the diff\r");
         assert_eq!(actions.len(), 1);
-        let TuiAction::SendFrame(frame) = &actions[0];
+        let TuiAction::SendFrame(frame) = &actions[0] else {
+            return Err(CliError::runtime("expected SendFrame"));
+        };
         assert_eq!(frame.kind, "prompt");
         let parsed: AcpPromptSubmit = serde_json::from_slice(&frame.data)?;
         assert_eq!(parsed.text, "please review the diff");
@@ -5588,7 +6401,9 @@ mod tests {
         let _ = tui.feed_input(b"secret command");
         let actions = tui.feed_input(b"\r");
         assert_eq!(actions.len(), 1);
-        let TuiAction::SendFrame(frame) = &actions[0];
+        let TuiAction::SendFrame(frame) = &actions[0] else {
+            return Err(CliError::runtime("expected SendFrame"));
+        };
         let parsed: AcpPromptSubmit = serde_json::from_slice(&frame.data)?;
 
         tui.apply_event(AcpAttachEvent::prompt_ack(
@@ -6526,7 +7341,9 @@ mod tests {
 
         let prm_acts = q_tui.feed_input(b"\x1bm");
         assert_eq!(prm_acts.len(), 1);
-        let TuiAction::SendFrame(pf) = &prm_acts[0];
+        let TuiAction::SendFrame(pf) = &prm_acts[0] else {
+            return Err(CliError::runtime("expected SendFrame"));
+        };
         assert_eq!(pf.kind, "promote_queued");
         let parsed_prm: AcpPromoteQueuedSubmit = serde_json::from_slice(&pf.data)?;
         assert_eq!(parsed_prm.item_id, "h-4");
@@ -6909,6 +7726,1061 @@ mod tests {
             if r >= 4 {
                 assert_eq!(l.transcript_rows + l.dock_rows, usize::from(r));
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn dir287_antigravity_dark_pixel_parity_wide_bce_and_preset_isolation() -> Result<()> {
+        let bar_bg = Some("rgb(42,43,46)".to_owned());
+
+        // 1. Wide-glyph pending-wrap & interior gap exact repros at cols=20 (`HS-ACP-011`):
+        //    Case A: `> ` (2) + 17 ASCII + `界` (2) + 18 ASCII = total width 39,
+        //    row 0 occupies 19 cells (interior gap at col 19 painted `#2A2B2E`!) and
+        //    row 1 occupies ALL 20 cells (`pending_wrap == true` -> final EL0 omitted,
+        //    last char 'Z' preserved intact!).
+        let text_39 = format!("{}界{}Z", "a".repeat(17), "b".repeat(17));
+        let mut tui_39 = AcpTuiState::new("seat-bce", "ctrl-] d")
+            .with_color_profile(ColorProfile::TrueColor);
+        tui_39.apply_event(AcpAttachEvent::TurnStart {
+            seq: 1,
+            turn_id: "t-39".into(),
+            source: "human".into(),
+            text: text_39,
+            continuation: false,
+        });
+        let raw_39 = String::from_utf8(tui_39.render(12, 20, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let mut vt_39 = VirtualTerm::new(12, 20);
+        vt_39.feed(&raw_39);
+        assert_eq!(vt_39.cells[1][19], 'Z', "pending-wrap EL0 must NOT erase last char Z");
+        for (r, row) in vt_39.cell_bgs.iter().enumerate().take(2) {
+            for (c, bg) in row.iter().enumerate().take(20) {
+                assert_eq!(
+                    bg, &bar_bg,
+                    "Case A row={r} col={c} must have full-width #2A2B2E bg"
+                );
+            }
+        }
+        assert!(vt_39.soft_wrapped[0], "wide wrap must preserve native soft-wrap");
+
+        //    Case B: `> ` (2) + 17 ASCII + `界` (2) + 19 ASCII = total width 40,
+        //    row 2 holds 1 cell 'Q' (`pending_wrap == false` -> final EL0 emitted,
+        //    painting cols 1..20 with #2A2B2E!).
+        let text_40 = format!("{}界{}ZQ", "a".repeat(17), "b".repeat(17));
+        let mut tui_40 = AcpTuiState::new("seat-bce40", "ctrl-] d")
+            .with_color_profile(ColorProfile::TrueColor);
+        tui_40.apply_event(AcpAttachEvent::TurnStart {
+            seq: 1,
+            turn_id: "t-40".into(),
+            source: "human".into(),
+            text: text_40,
+            continuation: false,
+        });
+        let raw_40 = String::from_utf8(tui_40.render(12, 20, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let mut vt_40 = VirtualTerm::new(12, 20);
+        vt_40.feed(&raw_40);
+        assert_eq!(vt_40.cells[1][19], 'Z');
+        assert_eq!(vt_40.cells[2][0], 'Q');
+        for (r, row) in vt_40.cell_bgs.iter().enumerate().take(3) {
+            for (c, bg) in row.iter().enumerate().take(20) {
+                assert_eq!(
+                    bg, &bar_bg,
+                    "Case B row={r} col={c} must have full-width #2A2B2E bg"
+                );
+            }
+        }
+
+        //    Case C: Exact multiple with combining marks (`> ` + 17 ASCII + `e\u{0301}` = 20 cols exact!)
+        let text_comb = format!("{}e\u{0301}", "x".repeat(17));
+        let mut tui_comb = AcpTuiState::new("seat-comb", "ctrl-] d")
+            .with_color_profile(ColorProfile::TrueColor);
+        tui_comb.apply_event(AcpAttachEvent::TurnStart {
+            seq: 1,
+            turn_id: "t-c".into(),
+            source: "human".into(),
+            text: text_comb,
+            continuation: false,
+        });
+        let raw_comb = String::from_utf8(tui_comb.render(10, 20, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let mut vt_comb = VirtualTerm::new(10, 20);
+        vt_comb.feed(&raw_comb);
+        assert_eq!(vt_comb.cells[0][19], 'e', "exact-width combining mark line must preserve final cell");
+        for bg in vt_comb.cell_bgs[0].iter().take(20) {
+            assert_eq!(bg, &bar_bg);
+        }
+
+        //    Case D: Top/bottom clipping of multi-row wide-glyph user prompt (`scroll_offset = 1`)
+        tui_40.scroll_up(1);
+        let raw_clip = String::from_utf8(tui_40.render(6, 20, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let mut vt_clip = VirtualTerm::new(6, 20);
+        vt_clip.feed(&raw_clip);
+        for (c, (b0, b1)) in vt_clip.cell_bgs[0]
+            .iter()
+            .zip(vt_clip.cell_bgs[1].iter())
+            .enumerate()
+            .take(20)
+        {
+            assert_eq!(b0, &bar_bg, "clipped row 0 col {c} bg");
+            assert_eq!(b1, &bar_bg, "clipped row 1 col {c} bg");
+        }
+
+        // 2. AntigravityDark assistant body, neutral bullets, bright bold, warm gold tools & dim thoughts:
+        let mut ag = AcpTuiState::new("seat-ag", "ctrl-] d")
+            .with_color_profile(ColorProfile::TrueColor);
+        ag.apply_event(AcpAttachEvent::TurnStart {
+            seq: 1,
+            turn_id: "t-1".into(),
+            source: "human".into(),
+            text: "how do messages look?".into(),
+            continuation: false,
+        });
+        ag.apply_event(AcpAttachEvent::ToolCall {
+            seq: 2,
+            turn_id: "t-1".into(),
+            tool_call_id: "tc-1".into(),
+            kind: "execute".into(),
+            title: "cargo test".into(),
+            status: "completed".into(),
+            detail: String::new(),
+        });
+        ag.apply_event(AcpAttachEvent::AssistantChunk {
+            seq: 3,
+            turn_id: "t-1".into(),
+            text: "Normal body.\n- **Bold** item\n```sh\necho unbroken\n```\n".into(),
+        });
+        let ag_out = String::from_utf8(ag.render(20, 80, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        // User bar uses `#2A2B2E` (48;2;42;43;46), non-bold `#E5E7EB` (38;2;229;231;235)
+        assert!(ag_out.contains("48;2;42;43;46"));
+        assert!(ag_out.contains("38;2;229;231;235"));
+        assert!(!ag_out.contains("\x1b[1;38;2;229;231;235"), "user text must be non-bold");
+        // Assistant body: 2-space indent + softer `#CFD3DA` (38;2;207;211;218) + bright `#FFFFFF` bold ONLY on **Bold**
+        assert!(ag_out.contains("  \x1b[38;2;207;211;218mNormal body."));
+        assert!(ag_out.contains("  \x1b[38;2;207;211;218m• \x1b[1;38;2;255;255;255mBold\x1b[0m"));
+        assert!(!ag_out.contains("38;2;88;166;255m•"), "blue bullet #58A6FF must NEVER appear");
+        // Fenced code stays column-0 (zero leading 2-space indent!)
+        assert!(ag_out.contains("\r\n\x1b[38;2;165;214;255mecho unbroken\x1b[0m"));
+        // Tool call dot + verb in warm gold `#D7A657` (38;2;215;166;87)
+        assert!(ag_out.contains("\x1b[38;2;215;166;87m● Ran\x1b[0m"));
+
+        // 3. Preset isolation: Light, HighContrast, Mono, and explicit `bg: null` override remain preserved!
+        for preset in [UiPreset::Light, UiPreset::HighContrast, UiPreset::Mono] {
+            let mut other = AcpTuiState::new("seat-iso", "ctrl-] d")
+                .with_color_profile(ColorProfile::TrueColor)
+                .with_ui_theme(UiTheme::preset(preset));
+            other.apply_event(AcpAttachEvent::TurnStart {
+                seq: 1,
+                turn_id: "t-iso".into(),
+                source: "human".into(),
+                text: "hello".into(),
+                continuation: false,
+            });
+            other.apply_event(AcpAttachEvent::ToolCall {
+                seq: 2,
+                turn_id: "t-iso".into(),
+                tool_call_id: "tc-iso".into(),
+                kind: "execute".into(),
+                title: "ls".into(),
+                status: "completed".into(),
+                detail: String::new(),
+            });
+            other.apply_event(AcpAttachEvent::AssistantChunk {
+                seq: 3,
+                turn_id: "t-iso".into(),
+                text: "Body line\n- **Bold** bullet\n".into(),
+            });
+            let out = String::from_utf8(other.render(20, 80, false))
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            let mut vt = VirtualTerm::new(20, 80);
+            vt.feed(&out);
+            assert!(
+                !out.contains("48;2;42;43;46"),
+                "{preset:?} must never inherit AntigravityDark #2A2B2E bar"
+            );
+            assert!(
+                vt.row_text(2).starts_with("Body line"),
+                "{preset:?} assistant body must stay unindented col-0: {:?}",
+                vt.row_text(2)
+            );
+            assert!(
+                !out.contains("1;38;2;255;255;255mBold") && out.contains("\x1b[1mBold\x1b[22m"),
+                "{preset:?} must keep existing \\x1b[1m bold without white-on-light: {out:?}"
+            );
+        }
+
+        // Explicit `bg: null` override on AntigravityDark suppresses BCE EL0 fill cleanly!
+        let mut no_bg_theme = UiTheme::preset(UiPreset::AntigravityDark);
+        no_bg_theme.tokens.user_prompt.bg = None;
+        let mut no_bg = AcpTuiState::new("seat-nobg", "ctrl-] d")
+            .with_color_profile(ColorProfile::TrueColor)
+            .with_ui_theme(no_bg_theme);
+        no_bg.apply_event(AcpAttachEvent::TurnStart {
+            seq: 1,
+            turn_id: "t-nb".into(),
+            source: "human".into(),
+            text: "hi".into(),
+            continuation: false,
+        });
+        let nb_out = String::from_utf8(no_bg.render(12, 40, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let mut vt_nb = VirtualTerm::new(12, 40);
+        vt_nb.feed(&nb_out);
+        assert_eq!(vt_nb.cell_bgs[0][35], None, "bg: null must suppress BCE fill");
+
+        // 4. Independent terminal-width BCE regressions (`HS-ACP-011` Gate-2 P1 #4 / R2 P1 #5):
+        //    Test with TWO independent ground-truth width classifiers (NOT sharing
+        //    production `display_width_char`!):
+        //      - `indep_u16_width`: Unicode 16.0 (Mc `U+093E`=1, `U+D7B0`=0, `U+0E32`=1, `✅`=2)
+        //      - `indep_wc_width`:  macOS BSD `wcwidth` (Mc `U+093E`=0, `U+D7B0`=1, `U+0E32`=1, `✅`=2)
+        //    Trailing `EL0` MUST NEVER erase final cell `Z` under EITHER terminal model!
+        fn indep_u16_width(ch: char) -> usize {
+            match ch {
+                '\u{093E}' | '\u{0E01}' | '\u{0E32}' | '\u{0915}' => 1,
+                '\u{D7B0}' | '\u{0301}' | '\u{3099}' => 0,
+                '✅' | '界' => 2,
+                c if (c as u32) < 0x20 => 0,
+                _ => 1,
+            }
+        }
+        fn indep_wc_width(ch: char) -> usize {
+            match ch {
+                '\u{093E}' | '\u{0301}' | '\u{3099}' => 0,
+                '\u{D7B0}' | '\u{0E01}' | '\u{0E32}' | '\u{0915}' => 1,
+                '✅' | '界' => 2,
+                c if (c as u32) < 0x20 => 0,
+                _ => 1,
+            }
+        }
+        for (label, text_20, check_u16_z, check_wc_z) in [
+            ("thai-sara-aa", format!("{}กาZ", "a".repeat(15)), Some((0usize, 19usize)), Some((0usize, 19usize))),
+            ("emoji-check", format!("{}✅Z", "a".repeat(15)), Some((0, 19)), Some((0, 19))),
+            // Devanagari `काZ`: 21 cells under Unicode 16 (`Z` wraps to (1,0)), 20 cells under macOS wcwidth (`Z` at (0,19)!)
+            ("devanagari-mc", format!("{}काZ", "a".repeat(16)), Some((1, 0)), Some((0, 19))),
+            // Extended Hangul Jamo `U+D7B0` + `Z`: 19 cells under Unicode 16 (`Z` at (0,18)), 20 cells under macOS wcwidth (`Z` at (0,19)!)
+            ("hangul-ext-jamo", format!("{}\u{D7B0}Z", "a".repeat(16)), Some((0, 18)), Some((0, 19))),
+        ] {
+            let mut tui_w = AcpTuiState::new("seat-w", "ctrl-] d")
+                .with_color_profile(ColorProfile::TrueColor);
+            tui_w.apply_event(AcpAttachEvent::TurnStart {
+                seq: 1,
+                turn_id: "t-w".into(),
+                source: "human".into(),
+                text: text_20,
+                continuation: false,
+            });
+            let raw_w = String::from_utf8(tui_w.render(10, 20, false))
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            let first_line = raw_w
+                .split("\r\n")
+                .next()
+                .ok_or_else(|| CliError::runtime("missing first line"))?;
+            assert!(
+                !first_line.contains("\x1b[K"),
+                "{label}: pending-wrap under either model must omit trailing EL0: {first_line:?}"
+            );
+            if let Some((r, c)) = check_u16_z {
+                let mut vt_u16 = VirtualTerm::with_width_fn(10, 20, indep_u16_width);
+                vt_u16.feed(&raw_w);
+                assert_eq!(
+                    vt_u16.cells[r][c], 'Z',
+                    "{label}: Unicode-16 terminal must preserve 'Z' at ({r},{c})"
+                );
+            }
+            if let Some((r, c)) = check_wc_z {
+                let mut vt_wc = VirtualTerm::with_width_fn(10, 20, indep_wc_width);
+                vt_wc.feed(&raw_w);
+                assert_eq!(
+                    vt_wc.cells[r][c], 'Z',
+                    "{label}: macOS wcwidth terminal must preserve 'Z' at ({r},{c})"
+                );
+                for bg in vt_wc.cell_bgs[0].iter().take(20) {
+                    assert_eq!(bg, &bar_bg, "{label}: wcwidth row 0 bg must be #2A2B2E");
+                }
+            }
+        }
+
+        // 4b. Interior wide-glyph BCE safety + consistent terminal geometry across
+        //     ALL THREE width models (`Unicode16`, `WcwidthCompat`, `ConservativeDual`),
+        //     including clipped slices (`HS-ACP-011` / `ACP-V13` R3 P1-6 & P2-5)!
+        use crate::term_width::TermWidthModel;
+        for (label, text, u16_rows, u16_z, u16_wide, wc_rows, wc_z, wc_wide) in [
+            // Devanagari `काZ`: 21 cells (2 rows) on Unicode-16, 20 cells (1 row) on macOS wcwidth.
+            (
+                "devanagari-mc",
+                format!("{}काZ", "a".repeat(16)),
+                2usize,
+                (1usize, 0usize),
+                None::<(usize, usize)>,
+                1usize,
+                (0usize, 19usize),
+                None::<(usize, usize)>,
+            ),
+            // Extended Hangul Jamo `U+D7B0` + `Z`: 19 cells (1 row) on Unicode-16, 20 cells (1 row) on macOS wcwidth.
+            (
+                "hangul-ext-jamo",
+                format!("{}\u{D7B0}Z", "a".repeat(16)),
+                1,
+                (0, 18),
+                None,
+                1,
+                (0, 19),
+                None,
+            ),
+            // P1-6 exact counterexample: `> ` + 16 ASCII + `U+D7B0` + `Z界` at 20 cols!
+            // Before `界`: Unicode-16 is at col 19 (`!pending_wrap`), macOS wcwidth is at col 20 (`pending_wrap`).
+            (
+                "hangul-ext-jamo-wide",
+                format!("{}\u{D7B0}Z界", "a".repeat(16)),
+                2,
+                (0, 18),
+                Some((1, 0)),
+                2,
+                (0, 19),
+                Some((1, 0)),
+            ),
+            // Divergent Devanagari followed by wide glyph: `> ` + 16 ASCII + `काZ界` at 20 cols!
+            (
+                "devanagari-mc-wide",
+                format!("{}काZ界", "a".repeat(16)),
+                2,
+                (1, 0),
+                Some((1, 1)),
+                2,
+                (0, 19),
+                Some((1, 0)),
+            ),
+        ] {
+            // (a) ConservativeDual (unknown/tmux terminal): MUST erase ZERO chars under BOTH classifiers!
+            let mut dual = AcpTuiState::new("seat-dual", "ctrl-] d")
+                .with_color_profile(ColorProfile::TrueColor)
+                .with_width_model(TermWidthModel::ConservativeDual);
+            dual.apply_event(AcpAttachEvent::TurnStart {
+                seq: 1,
+                turn_id: "t-d".into(),
+                source: "human".into(),
+                text: text.clone(),
+                continuation: false,
+            });
+            let raw_dual = String::from_utf8(dual.render(10, 20, false))
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            let mut vt_d_u16 = VirtualTerm::with_width_fn(10, 20, indep_u16_width);
+            vt_d_u16.feed(&raw_dual);
+            assert_eq!(
+                vt_d_u16.cells[u16_z.0][u16_z.1], 'Z',
+                "{label} [ConservativeDual->u16]: must preserve 'Z' at {u16_z:?}"
+            );
+            if let Some((wr, wc)) = u16_wide {
+                assert_eq!(vt_d_u16.cells[wr][wc], '界', "{label} [ConservativeDual->u16]: wide");
+            }
+            let mut vt_d_wc = VirtualTerm::with_width_fn(10, 20, indep_wc_width);
+            vt_d_wc.feed(&raw_dual);
+            assert_eq!(
+                vt_d_wc.cells[wc_z.0][wc_z.1], 'Z',
+                "{label} [ConservativeDual->wc]: must preserve 'Z' at {wc_z:?} (no interior/trailing EL0 erasure!)"
+            );
+            if let Some((wr, wc)) = wc_wide {
+                assert_eq!(vt_d_wc.cells[wr][wc], '界', "{label} [ConservativeDual->wc]: wide");
+            }
+
+            // (b) Resolved Unicode16 terminal: MUST preserve EVERY char AND paint EVERY occupied physical row!
+            let mut u16_tui = AcpTuiState::new("seat-u16", "ctrl-] d")
+                .with_color_profile(ColorProfile::TrueColor)
+                .with_width_model(TermWidthModel::Unicode16);
+            u16_tui.apply_event(AcpAttachEvent::TurnStart {
+                seq: 1,
+                turn_id: "t-u16".into(),
+                source: "human".into(),
+                text: text.clone(),
+                continuation: false,
+            });
+            let raw_u16 = String::from_utf8(u16_tui.render(10, 20, false))
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            let mut vt_u16 = VirtualTerm::with_width_fn(10, 20, indep_u16_width);
+            vt_u16.feed(&raw_u16);
+            assert_eq!(vt_u16.cells[u16_z.0][u16_z.1], 'Z', "{label} [Unicode16]: Z");
+            if let Some((wr, wc)) = u16_wide {
+                assert_eq!(vt_u16.cells[wr][wc], '界', "{label} [Unicode16]: wide");
+            }
+            for (row_i, row_bgs) in vt_u16.cell_bgs.iter().enumerate().take(u16_rows) {
+                for (col_i, bg) in row_bgs.iter().take(20).enumerate() {
+                    assert_eq!(
+                        bg, &bar_bg,
+                        "{label} [Unicode16]: occupied row {row_i} col {col_i} must have #2A2B2E bg"
+                    );
+                }
+            }
+
+            // (c) Resolved WcwidthCompat terminal: MUST preserve EVERY char AND paint EVERY occupied physical row!
+            let mut wc_tui = AcpTuiState::new("seat-wc", "ctrl-] d")
+                .with_color_profile(ColorProfile::TrueColor)
+                .with_width_model(TermWidthModel::WcwidthCompat);
+            wc_tui.apply_event(AcpAttachEvent::TurnStart {
+                seq: 1,
+                turn_id: "t-wc".into(),
+                source: "human".into(),
+                text,
+                continuation: false,
+            });
+            let raw_wc = String::from_utf8(wc_tui.render(10, 20, false))
+                .map_err(|e| CliError::runtime(e.to_string()))?;
+            let mut vt_wc = VirtualTerm::with_width_fn(10, 20, indep_wc_width);
+            vt_wc.feed(&raw_wc);
+            assert_eq!(vt_wc.cells[wc_z.0][wc_z.1], 'Z', "{label} [WcwidthCompat]: Z");
+            if let Some((wr, wc)) = wc_wide {
+                assert_eq!(vt_wc.cells[wr][wc], '界', "{label} [WcwidthCompat]: wide");
+            }
+            for (row_i, row_bgs) in vt_wc.cell_bgs.iter().enumerate().take(wc_rows) {
+                for (col_i, bg) in row_bgs.iter().take(20).enumerate() {
+                    assert_eq!(
+                        bg, &bar_bg,
+                        "{label} [WcwidthCompat]: occupied row {row_i} col {col_i} must have #2A2B2E bg"
+                    );
+                }
+            }
+        }
+
+        // Clipped slice containing divergent width + wide glyph on continuation row!
+        let ag_theme_clip = UiTheme::preset(UiPreset::AntigravityDark);
+        let prompt_sgr_c = ag_theme_clip.tokens.user_prompt.sgr(ColorProfile::TrueColor);
+        let bar_sgr_c = ag_theme_clip.tokens.user_bar.sgr(ColorProfile::TrueColor);
+        let bg_sgr_c = bg_only_sgr(ag_theme_clip.tokens.user_prompt, ColorProfile::TrueColor)
+            .ok_or_else(|| CliError::runtime("missing bg"))?;
+        let clipped_source = format!(
+            "{bar_sgr_c}> \x1b[0m{prompt_sgr_c}{}{}\u{D7B0}Z界\x1b[0m",
+            "x".repeat(18),
+            "a".repeat(18)
+        );
+        for (model, width_fn, expected_z, expected_wide, occ_rows) in [
+            (
+                TermWidthModel::Unicode16,
+                indep_u16_width as fn(char) -> usize,
+                (0usize, 18usize),
+                (1usize, 0usize),
+                2usize,
+            ),
+            (
+                TermWidthModel::WcwidthCompat,
+                indep_wc_width as fn(char) -> usize,
+                (0usize, 19usize),
+                (1usize, 0usize),
+                2usize,
+            ),
+        ] {
+            let bounds = index_visual_rows(&clipped_source, 20, model);
+            assert!(bounds.len() >= 3, "{model:?} should wrap across >=3 rows");
+            let slice = extract_visual_row_slice(&clipped_source, &bounds, 1, bounds.len(), true);
+            let emitted = finalize_line_with_bce(&slice, Some(&bg_sgr_c), 20, 4096, true, model);
+            let mut vt_sl = VirtualTerm::with_width_fn(6, 20, width_fn);
+            vt_sl.feed(&emitted);
+            assert_eq!(vt_sl.cells[expected_z.0][expected_z.1], 'Z', "clipped {model:?}: Z");
+            assert_eq!(vt_sl.cells[expected_wide.0][expected_wide.1], '界', "clipped {model:?}: 界");
+            for (r, row_bgs) in vt_sl.cell_bgs.iter().enumerate().take(occ_rows) {
+                for (c, bg) in row_bgs.iter().take(20).enumerate() {
+                    assert_eq!(bg, &bar_bg, "clipped {model:?}: row {r} col {c} bg");
+                }
+            }
+        }
+        // ConservativeDual on clipped continuation slice preserves Z & 界 under BOTH classifiers!
+        let dual_bounds = index_visual_rows(&clipped_source, 20, TermWidthModel::ConservativeDual);
+        let dual_slice =
+            extract_visual_row_slice(&clipped_source, &dual_bounds, 1, dual_bounds.len(), true);
+        let dual_emitted = finalize_line_with_bce(
+            &dual_slice,
+            Some(&bg_sgr_c),
+            20,
+            4096,
+            true,
+            TermWidthModel::ConservativeDual,
+        );
+        let mut vt_dsl_u16 = VirtualTerm::with_width_fn(6, 20, indep_u16_width);
+        vt_dsl_u16.feed(&dual_emitted);
+        assert_eq!(vt_dsl_u16.cells[0][18], 'Z');
+        assert_eq!(vt_dsl_u16.cells[1][0], '界');
+        let mut vt_dsl_wc = VirtualTerm::with_width_fn(6, 20, indep_wc_width);
+        vt_dsl_wc.feed(&dual_emitted);
+        assert_eq!(vt_dsl_wc.cells[0][19], 'Z');
+        assert_eq!(vt_dsl_wc.cells[1][0], '界');
+
+        // 5. Exact-fit, 1-byte-under, and EVERY reservation-boundary budget in
+        //    `finalize_line_with_bce` + `select_viewport_lines_bounded` (`ACP-V13` R3 P2-6):
+        let ag_theme = UiTheme::preset(UiPreset::AntigravityDark);
+        let prompt_sgr = ag_theme.tokens.user_prompt.sgr(ColorProfile::TrueColor);
+        let bar_sgr = ag_theme.tokens.user_bar.sgr(ColorProfile::TrueColor);
+        let bg_sgr = bg_only_sgr(ag_theme.tokens.user_prompt, ColorProfile::TrueColor)
+            .ok_or_else(|| CliError::runtime("missing user_prompt bg"))?;
+        let exact_20 = format!("{bar_sgr}> \x1b[0m{prompt_sgr}{}Z\x1b[0m", "a".repeat(17));
+        let exact_len = exact_20.len();
+        // Exact-fit pending-wrap line MUST be preserved 100% intact (0 truncation)!
+        let fit = finalize_line_with_bce(
+            &exact_20,
+            Some(&bg_sgr),
+            20,
+            exact_len,
+            true,
+            TermWidthModel::ConservativeDual,
+        );
+        assert_eq!(fit, exact_20, "exact-fit pending-wrap line must not be truncated");
+        let mut vt_fit = VirtualTerm::new(4, 20);
+        vt_fit.feed(&fit);
+        assert_eq!(vt_fit.cells[0][19], 'Z');
+        for bg in vt_fit.cell_bgs[0].iter().take(20) {
+            assert_eq!(bg, &bar_bg);
+        }
+        // 1-byte-under truncates cleanly < exact_len and paints EVERY cell #2A2B2E!
+        let under = finalize_line_with_bce(
+            &exact_20,
+            Some(&bg_sgr),
+            20,
+            exact_len - 1,
+            true,
+            TermWidthModel::ConservativeDual,
+        );
+        assert!(under.len() < exact_len);
+        let mut vt_under = VirtualTerm::new(4, 20);
+        vt_under.feed(&under);
+        for bg in vt_under.cell_bgs[0].iter().take(20) {
+            assert_eq!(bg, &bar_bg, "truncated BCE line must paint full row #2A2B2E");
+        }
+        // Tiny budgets `< 23` (cannot fit bg+EL0+reset) MUST omit row cleanly (0 unpainted text)!
+        for tiny_b in [0usize, 15, 22] {
+            let omitted = finalize_line_with_bce(
+                &exact_20,
+                Some(&bg_sgr),
+                20,
+                tiny_b,
+                true,
+                TermWidthModel::ConservativeDual,
+            );
+            assert!(
+                omitted.is_empty(),
+                "budget {tiny_b} (< 23) must omit row instead of emitting unpainted text: {omitted:?}"
+            );
+        }
+        // Budgets `23..=25` emit painted blank bar; budget `26` MUST emit explicit
+        // painted ellipsis `…` (`{bg_sgr}…\x1b[K\x1b[0m`) AND paint all 20 cells!
+        for bce_b in [23usize, 25, 26] {
+            let painted = finalize_line_with_bce(
+                &exact_20,
+                Some(&bg_sgr),
+                20,
+                bce_b,
+                true,
+                TermWidthModel::ConservativeDual,
+            );
+            assert!(
+                !painted.is_empty() && painted.len() <= bce_b,
+                "budget {bce_b} must emit painted row <= {bce_b} B: {painted:?}"
+            );
+            let mut vt_b = VirtualTerm::new(4, 20);
+            vt_b.feed(&painted);
+            if bce_b == 26 {
+                assert_eq!(
+                    vt_b.cells[0][0], '…',
+                    "budget 26 must render explicit painted ellipsis glyph, got {painted:?}"
+                );
+            }
+            for bg in vt_b.cell_bgs[0].iter().take(20) {
+                assert_eq!(bg, &bar_bg, "budget {bce_b} must paint every physical cell #2A2B2E");
+            }
+        }
+        // Complete viewport selection MUST skip omitted rows (`< 23 B`) without
+        // emitting bare `\r\n` separators (`ACP-V13` R3 P2-6)!
+        let vp_lines = vec![
+            (exact_20.clone(), Some(bg_sgr.as_str())),
+            ("tail-line".to_owned(), None),
+        ];
+        // Budget = 9 ("tail-line") + 2 ("\r\n") + 22 (< 23 B for older user bar) = 33 B!
+        let selected_omitted = select_viewport_lines_bounded(
+            &vp_lines,
+            20,
+            33,
+            true,
+            TermWidthModel::ConservativeDual,
+        );
+        assert_eq!(
+            selected_omitted,
+            vec!["tail-line".to_owned()],
+            "omitted older row (< 23 B) must not push empty line or emit bare CRLF"
+        );
+        // Budget = 9 + 2 + 26 = 37 B -> emits BOTH painted ellipsis row AND "tail-line"!
+        let selected_ell = select_viewport_lines_bounded(
+            &vp_lines,
+            20,
+            37,
+            true,
+            TermWidthModel::ConservativeDual,
+        );
+        assert_eq!(selected_ell.len(), 2);
+        assert_eq!(selected_ell[0], format!("{bg_sgr}…\x1b[K\x1b[0m"));
+        assert_eq!(selected_ell[1], "tail-line");
+
+        // 6. Preserved `ColorProfile::None` baseline geometry AND post-lag (`markdown_disabled`)
+        //    verbatim code-copy fidelity (`ACP-V13` P2 #3):
+        let mut nocolor = AcpTuiState::new("seat-nc", "ctrl-] d")
+            .with_color_profile(ColorProfile::None);
+        nocolor.apply_event(AcpAttachEvent::TurnStart {
+            seq: 1,
+            turn_id: "t-nc".into(),
+            source: "human".into(),
+            text: "hi".into(),
+            continuation: false,
+        });
+        nocolor.apply_event(AcpAttachEvent::AssistantChunk {
+            seq: 2,
+            turn_id: "t-nc".into(),
+            text: "plain baseline\n".into(),
+        });
+        let nc_out = String::from_utf8(nocolor.render(12, 60, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let mut vt_nc = VirtualTerm::new(12, 60);
+        vt_nc.feed(&nc_out);
+        assert!(
+            vt_nc.row_text(1).starts_with("plain baseline"),
+            "ColorProfile::None must preserve col-0 baseline geometry: {:?}",
+            vt_nc.row_text(1)
+        );
+
+        let mut lagged = AcpTuiState::new("seat-lag", "ctrl-] d")
+            .with_color_profile(ColorProfile::TrueColor);
+        lagged.apply_event(AcpAttachEvent::TurnStart {
+            seq: 1,
+            turn_id: "t-lag".into(),
+            source: "human".into(),
+            text: "go".into(),
+            continuation: false,
+        });
+        // Transcript lag notice triggers `mark_stream_discontinuity` -> unknown fence context!
+        lagged.apply_event(AcpAttachEvent::SystemNotice {
+            seq: 2,
+            level: "warn".into(),
+            text: "attach transcript lagged (5 events)".into(),
+        });
+        lagged.apply_event(AcpAttachEvent::AssistantChunk {
+            seq: 3,
+            turn_id: "t-lag".into(),
+            text: "echo verbatim-post-lag\n".into(),
+        });
+        let lag_out = String::from_utf8(lagged.render(12, 60, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let mut vt_lag = VirtualTerm::new(12, 60);
+        vt_lag.feed(&lag_out);
+        assert!(
+            (0..8).any(|r| vt_lag.row_text(r).starts_with("echo verbatim-post-lag"))
+                && !lag_out.contains("  echo verbatim-post-lag"),
+            "post-lag unknown-context lines must emit verbatim at col 0: {lag_out:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn dir287_live_usage_view_gen_coalescing_clear_and_accounting() -> Result<()> {
+        let mut tui = AcpTuiState::new("seat-usage", "ctrl-] d");
+
+        // 1. First `/usage` starts fetch req_id=1; duplicate `/usage` in same view coalesces
+        //    BOTH the fetch AND the placeholder (zero entry multiplication on 2,000 repeats)!
+        let a1 = tui.feed_input(b"/usage\r");
+        assert_eq!(a1, vec![TuiAction::FetchRuntimeUsage { req_id: 1 }]);
+        for _ in 0..2_000 {
+            let a_dup = tui.feed_input(b"/usage\r");
+            assert!(a_dup.is_empty(), "duplicate /usage in same view gen must coalesce");
+        }
+        let placeholder_count = tui
+            .entries
+            .iter()
+            .filter(|e| matches!(e, TranscriptEntry::UsageReport { req_id: 1, .. }))
+            .count();
+        assert_eq!(
+            placeholder_count, 1,
+            "repeated /usage while in flight must keep strictly 1 coalesced placeholder"
+        );
+
+        // 2. Typing while `/usage` is in flight stays 100% responsive and unaffected!
+        let _ = tui.feed_input(b"still typing");
+        assert_eq!(tui.draft(), "still typing");
+
+        // 3. `/clear` + `/usage` while req 1 (gen 0) is still in flight queues gen-1 refresh!
+        let _ = tui.feed_input(&[0x15]); // Ctrl+U clear draft
+        let _ = tui.feed_input(b"/clear\r");
+        let a2 = tui.feed_input(b"/usage\r");
+        assert!(a2.is_empty(), "second /usage waits for stale req 1 before spawning");
+
+        // 4. Stale req 1 completion is discarded AND triggers fresh req 2 for gen 1!
+        let stale_report = crate::runtime_usage::parse_runtime_usage_json(
+            br#"{"schema":"curator-runtime-usage/v1","providers":[{"id":"stale-prov","status":"ok","windows":[]}]}"#,
+        )
+        .map_err(CliError::runtime)?;
+        let followup = tui.apply_runtime_usage_result(1, RuntimeUsageOutcome::Live(stale_report));
+        assert_eq!(followup, Some(TuiAction::FetchRuntimeUsage { req_id: 2 }));
+        let mid_screen = String::from_utf8(tui.render(20, 80, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(!mid_screen.contains("stale-prov"), "stale gen-0 result must be discarded");
+
+        // 5. Gen-1 completion updates UsageReport in place, bumps transcript_rev, and keeps display_bytes accurate!
+        let rev_before = tui.transcript_rev;
+        let live_report = crate::runtime_usage::parse_runtime_usage_json(
+            br#"{"schema":"curator-runtime-usage/v1","providers":[{"id":"agy","status":"ok","windows":[{"pool":"Gemini Models","window_label":"5h","remaining_pct":93.2}]}]}"#,
+        )
+        .map_err(CliError::runtime)?;
+        assert_eq!(
+            tui.apply_runtime_usage_result(2, RuntimeUsageOutcome::Live(live_report)),
+            None
+        );
+        assert!(tui.transcript_rev > rev_before, "in-place update must bump transcript_rev");
+        let expected_bytes: usize = tui.entries.iter().map(AcpTuiState::entry_bytes).sum();
+        assert_eq!(tui.display_bytes, expected_bytes, "display_bytes must match exact entry sum");
+        let final_screen = String::from_utf8(tui.render(20, 100, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(final_screen.contains("agy:"));
+        assert!(final_screen.contains("93.2% left"));
+        assert!(!final_screen.contains("fetching live provider quotas"));
+
+        // 6. Maximum valid report (32 providers x 32 windows) stays strictly <= MAX_DISPLAY_BYTES!
+        let a_big = tui.feed_input(b"/usage\r");
+        assert_eq!(a_big, vec![TuiAction::FetchRuntimeUsage { req_id: 3 }]);
+        let mut big_providers = Vec::with_capacity(32);
+        for p_idx in 0..32usize {
+            let mut wins = Vec::with_capacity(32);
+            for w_idx in 0..32usize {
+                wins.push(crate::runtime_usage::RuntimeUsageWindow {
+                    id: format!("w-{w_idx}"),
+                    label: String::new(),
+                    pool: format!("pool-{w_idx}"),
+                    window_label: format!("win-{w_idx}"),
+                    kind: String::new(),
+                    window_minutes: Some(300),
+                    used_pct: Some(12.5),
+                    remaining_pct: Some(87.5),
+                    reset_at: "2027-01-01T00:00:00Z".to_owned(),
+                });
+            }
+            big_providers.push(crate::runtime_usage::RuntimeUsageProvider {
+                id: format!("prov-{p_idx}"),
+                vendor: String::new(),
+                harness: String::new(),
+                plan: "pro".to_owned(),
+                status: "ok".to_owned(),
+                stale: false,
+                error_code: String::new(),
+                windows: wins,
+                credits: None,
+            });
+        }
+        let max_report = crate::runtime_usage::RuntimeUsageReport {
+            partial: false,
+            truncated: false,
+            providers: big_providers,
+        };
+        assert_eq!(
+            tui.apply_runtime_usage_result(3, RuntimeUsageOutcome::Live(max_report)),
+            None
+        );
+        assert!(
+            tui.display_bytes <= MAX_DISPLAY_BYTES,
+            "max valid report exceeded display budget: {}",
+            tui.display_bytes
+        );
+        let sum_after_big: usize = tui.entries.iter().map(AcpTuiState::entry_bytes).sum();
+        assert_eq!(tui.display_bytes, sum_after_big);
+
+        // 7. Fail-soft unavailable outcome renders closed error code cleanly!
+        let a4 = tui.feed_input(b"/usage\r");
+        assert_eq!(a4, vec![TuiAction::FetchRuntimeUsage { req_id: 4 }]);
+        assert_eq!(
+            tui.apply_runtime_usage_result(
+                4,
+                RuntimeUsageOutcome::Unavailable {
+                    code: "usage_timeout",
+                    cleanup_resolved: true,
+                },
+            ),
+            None
+        );
+        let err_screen = String::from_utf8(tui.render(20, 100, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(err_screen.contains("unavailable (usage_timeout; session metering only)"));
+
+        // 8. Unresolved cleanup (`cleanup_resolved: false`) on a stale-gen fetch
+        //    MUST NEVER release single-fetch ownership AND MUST convert the queued
+        //    visible placeholder in place IMMEDIATELY (`HS-ACP-012` R3 P2-3)!
+        let a5 = tui.feed_input(b"/usage\r");
+        assert_eq!(a5, vec![TuiAction::FetchRuntimeUsage { req_id: 5 }]);
+        let _ = tui.feed_input(b"/clear\r");
+        let a_q = tui.feed_input(b"/usage\r");
+        assert!(a_q.is_empty());
+        let rev_before_unres = tui.transcript_rev;
+        let follow_unres = tui.apply_runtime_usage_result(
+            5,
+            RuntimeUsageOutcome::Unavailable {
+                code: "usage_timeout",
+                cleanup_resolved: false,
+            },
+        );
+        assert_eq!(
+            follow_unres, None,
+            "unresolved cleanup must NOT launch queued refresh subprocess"
+        );
+        // IMMEDIATELY after stale completion (BEFORE any extra `/usage`!),
+        // the queued placeholder must ALREADY display `usage_cleanup_unresolved`!
+        assert!(
+            tui.transcript_rev > rev_before_unres,
+            "in-place queued placeholder update must bump transcript_rev"
+        );
+        let sum_after_unres: usize = tui.entries.iter().map(AcpTuiState::entry_bytes).sum();
+        assert_eq!(tui.display_bytes, sum_after_unres);
+        let immediate_screen = String::from_utf8(tui.render(20, 100, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(
+            immediate_screen.contains("usage_cleanup_unresolved"),
+            "queued placeholder must immediately convert to usage_cleanup_unresolved: {immediate_screen:?}"
+        );
+        assert!(
+            !immediate_screen.contains("fetching live provider quotas"),
+            "stale cleanup failure must not leave permanent fetching placeholder: {immediate_screen:?}"
+        );
+        let a_after = tui.feed_input(b"/usage\r");
+        assert!(
+            a_after.is_empty(),
+            "subsequent /usage after unresolved cleanup must NOT spawn another subprocess"
+        );
+        let pois_screen = String::from_utf8(tui.render(20, 100, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(pois_screen.contains("usage_cleanup_unresolved"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir287_detach_cancels_usage_immediately_before_delayed_peer_and_retains_cleanup()
+    -> Result<()> {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        // Real delayed attach peer socket: responds ok to `attach`, then stalls
+        // indefinitely without replying to `detach` (`HS-ACP-012` Gate-2 R2 P2 #3).
+        let tmp = tempfile::tempdir()?;
+        let sock_path = tmp.path().join("attach-delay.sock");
+        let listener = UnixListener::bind(&sock_path)?;
+        let peer_task = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let (r, mut w) = stream.into_split();
+                let mut line = String::new();
+                let _ = BufReader::new(r).read_line(&mut line).await;
+                let resp = serde_json::json!({
+                    "code": "ok",
+                    "state": {
+                        "version": 1,
+                        "execution": "seat-delay",
+                        "epoch": 1,
+                        "fence": "open",
+                        "input_state": "idle",
+                        "interactive_backend": "acp"
+                    }
+                });
+                let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                // Hold connection open silently so detach handshake hits its 250ms timeout!
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }
+        });
+
+        let client = ControlClient::unix(&sock_path, Duration::from_secs(2));
+        let (_resp, stream) = client.attach_stream("seat-delay", 24, 80).await?;
+        let (mut writer, mut reader) = stream.into_split();
+
+        let cancelled_at = Arc::new(std::sync::Mutex::new(None::<Instant>));
+        let cancelled_bg = Arc::clone(&cancelled_at);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+        let (cancel_tx, mut cancel_rx) = watch::channel(false);
+        let handle = tokio::spawn(async move {
+            let _ = cancel_rx.wait_for(|&v| v).await;
+            if let Ok(mut guard) = cancelled_bg.lock() {
+                *guard = Some(Instant::now());
+            }
+            tokio::time::sleep(Duration::from_millis(350)).await;
+            finished_bg.store(true, Ordering::Release);
+            (
+                1u64,
+                RuntimeUsageOutcome::Cancelled {
+                    cleanup_resolved: true,
+                },
+            )
+        });
+
+        let mut usage_task = Some((cancel_tx, handle));
+        let mut pending_cleanup = None;
+        let t_detach = Instant::now();
+        initiate_local_detach_with_cancel(
+            &mut writer,
+            &mut reader,
+            &mut usage_task,
+            &mut pending_cleanup,
+            250,
+        )
+        .await;
+        assert!(usage_task.is_none());
+        let cancel_elapsed = cancelled_at
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .ok_or_else(|| CliError::runtime("usage cancel did not fire"))?
+            .saturating_duration_since(t_detach);
+        assert!(
+            cancel_elapsed < Duration::from_millis(120),
+            "local detach must cancel usage IMMEDIATELY before 250ms peer timeout: {cancel_elapsed:?}"
+        );
+        assert!(
+            !finished.load(Ordering::Acquire),
+            "teardown must still be running during 250ms peer wait"
+        );
+        await_usage_task_cleanup(pending_cleanup).await;
+        assert!(
+            finished.load(Ordering::Acquire),
+            "detach cleanup MUST await full bounded teardown completion before returning"
+        );
+        peer_task.abort();
+
+        // 2. End-to-end attach-loop test with combined input chunk (`prompt\r\x1dd`
+        //    AND `/usage\r\x1dd`, `HS-ACP-012` R3 P2-4):
+        //    (a) With an active usage task, `hello\r\x1dd` in ONE read signals
+        //        usage cancellation IMMEDIATELY before the 250ms peer detach wait!
+        //    (b) With NO active usage task, `/usage\r\x1dd` in ONE read suppresses
+        //        spawning a new usage fetch (0 spawns)!
+        for (label, prime_usage, combined_chunk, expected_spawns) in [
+            ("prompt_and_detach", true, b"hello\r\x1dd".as_slice(), 1usize),
+            ("usage_and_detach_suppressed", false, b"/usage\r\x1dd".as_slice(), 0usize),
+        ] {
+            let sock2 = tmp.path().join(format!("attach-loop-{label}.sock"));
+            let listener2 = UnixListener::bind(&sock2)?;
+            let peer2 = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener2.accept().await {
+                    let (r, mut w) = stream.into_split();
+                    let mut line = String::new();
+                    let _ = BufReader::new(r).read_line(&mut line).await;
+                    let resp = serde_json::json!({
+                        "code": "ok",
+                        "state": {
+                            "version": 1,
+                            "execution": "seat-loop",
+                            "epoch": 1,
+                            "fence": "open",
+                            "input_state": "idle",
+                            "interactive_backend": "acp"
+                        }
+                    });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            });
+
+            let client2 = ControlClient::unix(&sock2, Duration::from_secs(2));
+            let (_resp2, stream2) = client2.attach_stream("seat-loop", 24, 80).await?;
+            let (writer2, reader2) = stream2.into_split();
+            let mut tui2 = AcpTuiState::new("seat-loop", "ctrl-] d");
+            let mut detach2 = DetachFilter::new("ctrl-] d")?;
+            let (input_tx, mut input_rx) =
+                tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
+            let mut sigwinch = signal(SignalKind::window_change())?;
+            let mut sigterm = signal(SignalKind::terminate())?;
+            let mut sighup = signal(SignalKind::hangup())?;
+            let mut sigint = signal(SignalKind::interrupt())?;
+            let mut rows = 24u16;
+            let mut cols = 80u16;
+
+            let spawns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let spawns_bg = Arc::clone(&spawns);
+            let cancel_ts = Arc::new(std::sync::Mutex::new(None::<Instant>));
+            let cancel_ts_bg = Arc::clone(&cancel_ts);
+            let teardown_done = Arc::new(AtomicBool::new(false));
+            let teardown_done_bg = Arc::clone(&teardown_done);
+
+            let send_time = Arc::new(std::sync::Mutex::new(None::<Instant>));
+            let send_time_bg = Arc::clone(&send_time);
+            let chunk_vec = combined_chunk.to_vec();
+            let feeder = tokio::spawn(async move {
+                if prime_usage {
+                    let _ = input_tx.send(Ok(b"/usage\r".to_vec())).await;
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                }
+                if let Ok(mut g) = send_time_bg.lock() {
+                    *g = Some(Instant::now());
+                }
+                let _ = input_tx.send(Ok(chunk_vec)).await;
+            });
+
+            let (loop_res, cleanup2) = run_attach_session_loop(
+                &mut tui2,
+                &mut detach2,
+                writer2,
+                reader2,
+                &mut input_rx,
+                &mut rows,
+                &mut cols,
+                false,
+                &mut sigwinch,
+                &mut sigterm,
+                &mut sighup,
+                &mut sigint,
+                |_| Ok(()),
+                move |req_id| {
+                    spawns_bg.fetch_add(1, Ordering::SeqCst);
+                    let (tx, mut rx) = watch::channel(false);
+                    let cts = Arc::clone(&cancel_ts_bg);
+                    let td = Arc::clone(&teardown_done_bg);
+                    let h = tokio::spawn(async move {
+                        let _ = rx.wait_for(|&v| v).await;
+                        if let Ok(mut g) = cts.lock() {
+                            *g = Some(Instant::now());
+                        }
+                        tokio::time::sleep(Duration::from_millis(300)).await;
+                        td.store(true, Ordering::Release);
+                        (
+                            req_id,
+                            RuntimeUsageOutcome::Cancelled {
+                                cleanup_resolved: true,
+                            },
+                        )
+                    });
+                    (tx, h)
+                },
+            )
+            .await;
+            let _ = feeder.await;
+            assert!(
+                matches!(loop_res, Ok(AttachExitReason::Detached)),
+                "{label}: expected Detached, got {loop_res:?}"
+            );
+            assert_eq!(
+                spawns.load(Ordering::SeqCst),
+                expected_spawns,
+                "{label}: unexpected usage spawn count"
+            );
+            if prime_usage {
+                let t0 = send_time
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .ok_or_else(|| CliError::runtime("missing send time"))?;
+                let t_cancel = cancel_ts
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .ok_or_else(|| CliError::runtime("cancel did not fire"))?;
+                let lag = t_cancel.saturating_duration_since(t0);
+                assert!(
+                    lag < Duration::from_millis(120),
+                    "{label}: detach must signal usage cancel immediately before peer timeout: {lag:?}"
+                );
+                await_usage_task_cleanup(cleanup2).await;
+                assert!(teardown_done.load(Ordering::Acquire));
+            }
+            peer2.abort();
         }
         Ok(())
     }

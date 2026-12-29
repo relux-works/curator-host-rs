@@ -218,9 +218,9 @@ impl LaunchSpec {
                 n.mode
             )));
         }
-        if !matches!(n.backend.as_str(), "" | "native" | "tmux") {
+        if !matches!(n.backend.as_str(), "" | "native" | "tmux" | "acp") {
             return Err(invalid(format!(
-                "invalid backend {:?} (want native or tmux)",
+                "invalid backend {:?} (want native, tmux, or acp)",
                 n.backend
             )));
         }

@@ -1107,7 +1107,7 @@ fn up_rebuilds_the_launch_after_the_old_host_quarantines_during_stop() -> Res<()
     listener.set_nonblocking(true)?;
     let old_host = std::thread::spawn(move || -> std::io::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(10);
-        for expected in ["status", "stop"] {
+        for expected in ["hook.list", "stop"] {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
@@ -1893,5 +1893,582 @@ fn up_live_tmux_ownership_and_restart() -> Res<()> {
         assert_eq!(sb.run(&["stop", "--execution", seat])?.status.code(), Some(0));
         sb.wait_host_gone(seat)?;
     }
+    Ok(())
+}
+
+#[test]
+fn dir287_up_acp_backend_dry_run_headless_refusal_and_cross_backend_preflight() -> Res<()> {
+    let sb = Sandbox::new()?;
+    let work = sb.path("work");
+    std::fs::create_dir_all(&work)?;
+    let work_s = work.to_str().ok_or("utf8")?;
+    let fake = sb.fake_str()?;
+
+    // 1. Valid interactive ACP LaunchSpec with opaque `ui.preset` + `--fresh` -> `--fresh-acp-session`!
+    sb.write_seat(
+        "acp-one",
+        &json!({
+            "version": "launch-spec/v1",
+            "seat": "acp-one",
+            "harness": "antigravity",
+            "mode": "interactive",
+            "backend": "acp",
+            "cwd": work_s,
+            "ui": {"preset": "antigravity-dark"}
+        }),
+        None,
+    )?;
+    let dry = sb.up(&["acp-one", "--dry-run", "--json", "--haligward-bin", &fake])?;
+    assert!(dry.status.success(), "{}", text(&dry));
+    let report: Value = serde_json::from_slice(&dry.stdout)?;
+    let seat_r = seat_report(&report, "acp-one")?;
+    assert_eq!(seat_r["ok"], true);
+    let sargs = seat_r["sanctuary_args"].as_array().ok_or("sanctuary_args")?;
+    assert!(sargs.windows(2).any(|w| w[0] == "--interactive-backend" && w[1] == "acp"));
+    assert!(!sargs.iter().any(|a| a == "--fresh-acp-session"));
+
+    let dry_fresh = sb.up(&[
+        "acp-one",
+        "--fresh",
+        "--dry-run",
+        "--json",
+        "--haligward-bin",
+        &fake,
+    ])?;
+    assert!(dry_fresh.status.success(), "{}", text(&dry_fresh));
+    let report_f: Value = serde_json::from_slice(&dry_fresh.stdout)?;
+    let sargs_f = seat_report(&report_f, "acp-one")?["sanctuary_args"]
+        .as_array()
+        .ok_or("sanctuary_args")?;
+    assert!(sargs_f.iter().any(|a| a == "--fresh-acp-session"));
+
+    // 2. Headless LaunchSpec with `backend: "acp"` MUST fail closed (`invalid_seat_launch_spec`)!
+    sb.write_seat(
+        "headless-acp",
+        &json!({
+            "version": "launch-spec/v1",
+            "seat": "headless-acp",
+            "harness": "antigravity",
+            "mode": "headless",
+            "backend": "acp",
+            "cwd": work_s
+        }),
+        None,
+    )?;
+    let bad_h = sb.up(&["headless-acp", "--dry-run", "--json", "--haligward-bin", &fake])?;
+    assert_eq!(bad_h.status.code(), Some(1));
+    let report_h: Value = serde_json::from_slice(&bad_h.stdout)?;
+    assert_eq!(
+        seat_report(&report_h, "headless-acp")?["code"].as_str(),
+        Some("invalid_seat_launch_spec")
+    );
+
+    // 3. Authoritative persisted-state preflight MUST refuse `reconciliation_required`
+    //    (including on `--fresh`, syntactically valid `{}` failing `validate_state`,
+    //    `state.pending`, and `custody.unresolved`) BEFORE clearing `runtime.json`!
+    let state_dir = sb.dir.path().join("sessions").join("acp-one");
+    let rt_path = state_dir.join("runtime.json");
+    let orig_rt = json!({
+        "version": "seat-runtime/v1",
+        "seat": "acp-one",
+        "last_conversation_id": "conv-keep-me"
+    });
+    std::fs::write(&rt_path, orig_rt.to_string())?;
+    std::fs::set_permissions(&rt_path, std::fs::Permissions::from_mode(0o600))?;
+
+    // 3a. Syntactically valid `{}` state.json (fails authoritative `validate_state`)
+    std::fs::write(state_dir.join("state.json"), b"{}")?;
+    std::fs::set_permissions(state_dir.join("state.json"), std::fs::Permissions::from_mode(0o600))?;
+    let pre_empty = sb.up(&["acp-one", "--fresh", "--json", "--haligward-bin", &fake])?;
+    assert_eq!(pre_empty.status.code(), Some(1));
+    let rep_empty: Value = serde_json::from_slice(&pre_empty.stdout)?;
+    assert_eq!(
+        seat_report(&rep_empty, "acp-one")?["code"].as_str(),
+        Some("reconciliation_required"),
+        "{rep_empty}"
+    );
+    assert!(
+        std::fs::read_to_string(&rt_path)?.contains("conv-keep-me"),
+        "refused preflight must NOT clear runtime.json"
+    );
+    std::fs::remove_file(state_dir.join("state.json"))?;
+
+    // 3b. Surviving `state.pending` marker
+    std::fs::write(state_dir.join("state.pending"), b"update-in-progress\n")?;
+    std::fs::set_permissions(state_dir.join("state.pending"), std::fs::Permissions::from_mode(0o600))?;
+    let pre_pend = sb.up(&["acp-one", "--fresh", "--json", "--haligward-bin", &fake])?;
+    assert_eq!(pre_pend.status.code(), Some(1));
+    let rep_pend: Value = serde_json::from_slice(&pre_pend.stdout)?;
+    assert_eq!(
+        seat_report(&rep_pend, "acp-one")?["code"].as_str(),
+        Some("reconciliation_required"),
+        "{rep_pend}"
+    );
+    assert!(std::fs::read_to_string(&rt_path)?.contains("conv-keep-me"));
+    std::fs::remove_file(state_dir.join("state.pending"))?;
+
+    // 3c. Surviving `custody.unresolved` marker
+    std::fs::write(state_dir.join("custody.unresolved"), b"pid=999\n")?;
+    std::fs::set_permissions(state_dir.join("custody.unresolved"), std::fs::Permissions::from_mode(0o600))?;
+    let pre_cust = sb.up(&["acp-one", "--fresh", "--json", "--haligward-bin", &fake])?;
+    assert_eq!(pre_cust.status.code(), Some(1));
+    let rep_cust: Value = serde_json::from_slice(&pre_cust.stdout)?;
+    assert_eq!(
+        seat_report(&rep_cust, "acp-one")?["code"].as_str(),
+        Some("reconciliation_required"),
+        "{rep_cust}"
+    );
+    assert!(std::fs::read_to_string(&rt_path)?.contains("conv-keep-me"));
+    std::fs::remove_file(state_dir.join("custody.unresolved"))?;
+
+    // 4. Live ACP seat with active `acp_inflight` turn MUST refuse cross-backend
+    //    `up --restart --backend tmux` AND `up --fresh --backend tmux` atomically
+    //    with `reconciliation_required`, leaving live workload & `runtime.json` untouched!
+    let mock_acp_py = sb.path("mock-acp-inflight.py");
+    std::fs::write(
+        &mock_acp_py,
+        r#"import json, sys, time
+sid = "acp-bb-inflight"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock","version":"1"},"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif m in ("session/new", "session/load"):
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid}}) + "\n")
+        sys.stdout.flush()
+    elif m == "session/prompt":
+        # Hold turn in-flight indefinitely until cancelled/stopped.
+        time.sleep(60)
+"#,
+    )?;
+    let fake_acp_launcher = sb.path("fake-acp-launcher");
+    std::fs::write(
+        &fake_acp_launcher,
+        format!(
+            "#!/bin/sh\nexec /usr/bin/env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin python3 '{}'\n",
+            mock_acp_py.display()
+        ),
+    )?;
+    std::fs::set_permissions(&fake_acp_launcher, std::fs::Permissions::from_mode(0o755))?;
+    let fake_acp_s = fake_acp_launcher.to_str().ok_or("utf8")?;
+
+    sb.write_seat(
+        "acp-live",
+        &json!({
+            "version": "launch-spec/v1",
+            "seat": "acp-live",
+            "harness": "antigravity",
+            "mode": "interactive",
+            "backend": "acp",
+            "cwd": work_s,
+            "ui": {"preset": "antigravity-dark"}
+        }),
+        Some(&json!({
+            "version": "seat-runtime/v1",
+            "seat": "acp-live",
+            "last_conversation_id": "conv-live-keep"
+        })),
+    )?;
+    sb.track("acp-live");
+    let up_live = sb.up(&["acp-live", "--json", "--haligward-bin", fake_acp_s])?;
+    assert!(up_live.status.success(), "{}", text(&up_live));
+    let st_before = sb.status("acp-live")?;
+    assert_eq!(st_before["state"]["interactive_backend"], "acp");
+    let live_pid = st_before["state"]["runner_pid"].as_i64().ok_or("runner_pid")?;
+
+    // Enqueue a notice so the mock ACP server enters & holds `acp_inflight`!
+    let enq = sb.run(&[
+        "enqueue",
+        "--execution",
+        "acp-live",
+        "--id",
+        "hold-1",
+        "--prompt",
+        "hold turn inflight",
+    ])?;
+    assert!(enq.status.success(), "{}", text(&enq));
+    let wait_dl = Instant::now() + Duration::from_secs(8);
+    let mut saw_inflight = false;
+    while Instant::now() < wait_dl {
+        let st = sb.status("acp-live")?;
+        if !st["state"]["acp_inflight"].is_null() {
+            saw_inflight = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_inflight, "live ACP seat did not enter acp_inflight");
+
+    for (extra_flag, target_be) in [
+        ("--restart", "tmux"),
+        ("--fresh", "tmux"),
+        ("--restart", "acp"),
+        ("--fresh", "acp"),
+    ] {
+        let switch = sb.up(&[
+            "acp-live",
+            extra_flag,
+            "--backend",
+            target_be,
+            "--json",
+            "--haligward-bin",
+            fake_acp_s,
+        ])?;
+        assert_eq!(switch.status.code(), Some(1), "{}", text(&switch));
+        let sw_rep: Value = serde_json::from_slice(&switch.stdout)?;
+        assert_eq!(
+            seat_report(&sw_rep, "acp-live")?["code"].as_str(),
+            Some("reconciliation_required"),
+            "{extra_flag} --backend {target_be} must refuse with live acp_inflight: {sw_rep}"
+        );
+        // Verify live workload & runtime.json remain completely intact!
+        let st_after = sb.status("acp-live")?;
+        assert_eq!(st_after["state"]["runner_pid"].as_i64(), Some(live_pid));
+        assert!(!st_after["state"]["acp_inflight"].is_null());
+        let live_rt = std::fs::read_to_string(
+            sb.dir.path().join("sessions").join("acp-live").join("runtime.json"),
+        )?;
+        assert!(live_rt.contains("conv-live-keep"));
+    }
+
+    assert_eq!(sb.run(&["stop", "--execution", "acp-live"])?.status.code(), Some(0));
+    sb.wait_host_gone("acp-live")?;
+
+    // 5. Full idle same-backend ACP restart (`up --restart --backend acp` and
+    //    `up --fresh --backend acp`) completes stop -> replacement startup cleanly!
+    sb.write_seat(
+        "acp-restart-ok",
+        &json!({
+            "version": "launch-spec/v1",
+            "seat": "acp-restart-ok",
+            "harness": "antigravity",
+            "mode": "interactive",
+            "backend": "acp",
+            "cwd": work_s,
+            "ui": {"preset": "antigravity-dark"}
+        }),
+        Some(&json!({
+            "version": "seat-runtime/v1",
+            "seat": "acp-restart-ok",
+            "last_conversation_id": "conv-old-idle"
+        })),
+    )?;
+    sb.track("acp-restart-ok");
+    let st0 = sb.up(&["acp-restart-ok", "--json", "--haligward-bin", fake_acp_s])?;
+    assert!(st0.status.success(), "{}", text(&st0));
+    let pid0 = sb.status("acp-restart-ok")?["state"]["runner_pid"]
+        .as_i64()
+        .ok_or("pid0")?;
+    let st1 = sb.up(&[
+        "acp-restart-ok",
+        "--restart",
+        "--backend",
+        "acp",
+        "--json",
+        "--haligward-bin",
+        fake_acp_s,
+    ])?;
+    assert!(st1.status.success(), "{}", text(&st1));
+    let snap1 = sb.status("acp-restart-ok")?;
+    assert_eq!(snap1["state"]["fence"], "open");
+    assert_eq!(snap1["state"]["stop_requested"], false);
+    assert_ne!(snap1["state"]["runner_pid"].as_i64(), Some(pid0));
+    let st2 = sb.up(&[
+        "acp-restart-ok",
+        "--fresh",
+        "--backend",
+        "acp",
+        "--json",
+        "--haligward-bin",
+        fake_acp_s,
+    ])?;
+    assert!(st2.status.success(), "{}", text(&st2));
+    let snap2 = sb.status("acp-restart-ok")?;
+    assert_eq!(snap2["state"]["fence"], "open");
+    assert_eq!(snap2["state"]["stop_requested"], false);
+    assert_eq!(sb.run(&["stop", "--execution", "acp-restart-ok"])?.status.code(), Some(0));
+    sb.wait_host_gone("acp-restart-ok")?;
+
+    // 6. R3 P1-2: Pending `startup.log` refresh MUST NOT overwrite corrupt
+    //    `state.json` during `up --restart` / `up --fresh` preflight!
+    sb.write_seat(
+        "corrupt-startup-log",
+        &json!({
+            "version": "launch-spec/v1",
+            "seat": "corrupt-startup-log",
+            "harness": "antigravity",
+            "mode": "interactive",
+            "backend": "native",
+            "cwd": work_s
+        }),
+        None,
+    )?;
+    sb.track("corrupt-startup-log");
+    let up_c = sb.up(&["corrupt-startup-log", "--json", "--haligward-bin", &fake])?;
+    assert!(up_c.status.success(), "{}", text(&up_c));
+    let c_pid = sb.status("corrupt-startup-log")?["state"]["runner_pid"]
+        .as_i64()
+        .ok_or("c_pid")?;
+    let c_dir = sb.dir.path().join("sessions").join("corrupt-startup-log");
+    // Tamper on-disk state.json to `{}` AND write a brand-new changed startup.log!
+    std::fs::write(c_dir.join("state.json"), b"{}")?;
+    std::fs::set_permissions(c_dir.join("state.json"), std::fs::Permissions::from_mode(0o600))?;
+    let fresh_log = json!({
+        "seat": "corrupt-startup-log",
+        "overall_status": "ok",
+        "attachments": [{"slot": "board", "status": "ok"}]
+    });
+    std::fs::write(c_dir.join("startup.log"), format!("{fresh_log}\n"))?;
+    for flag in ["--restart", "--fresh"] {
+        let res = sb.up(&[
+            "corrupt-startup-log",
+            flag,
+            "--backend",
+            "acp",
+            "--json",
+            "--haligward-bin",
+            fake_acp_s,
+        ])?;
+        assert_eq!(res.status.code(), Some(1), "{flag}: {}", text(&res));
+        let rep: Value = serde_json::from_slice(&res.stdout)?;
+        assert_eq!(
+            seat_report(&rep, "corrupt-startup-log")?["code"].as_str(),
+            Some("reconciliation_required"),
+            "{flag}: {rep}"
+        );
+        assert_eq!(
+            std::fs::read(c_dir.join("state.json"))?,
+            b"{}",
+            "{flag}: non-refreshing hook.list probe must NOT overwrite corrupt state.json via startup.log"
+        );
+    }
+    // Check live host PID still running via non-refreshing inspect/hook.list!
+    let hl_out = sb.run(&["hooks", "list", "--execution", "corrupt-startup-log"])?;
+    assert!(hl_out.status.success(), "{}", text(&hl_out));
+    assert_eq!(
+        sb.status("corrupt-startup-log")?["state"]["runner_pid"].as_i64(),
+        Some(c_pid)
+    );
+    assert_eq!(sb.run(&["stop", "--execution", "corrupt-startup-log"])?.status.code(), Some(0));
+    sb.wait_host_gone("corrupt-startup-log")?;
+
+    // 7. R3 P1-3: Targeted ACP restart MUST refuse a live seat in
+    //    `--input-state security-stop` (non-resumable latch) BEFORE stopping it!
+    sb.write_seat(
+        "acp-secstop",
+        &json!({
+            "version": "launch-spec/v1",
+            "seat": "acp-secstop",
+            "harness": "antigravity",
+            "mode": "interactive",
+            "backend": "acp",
+            "cwd": work_s
+        }),
+        None,
+    )?;
+    sb.track("acp-secstop");
+    let start_sec = sb.run(&[
+        "start",
+        "--detach",
+        "--execution",
+        "acp-secstop",
+        "--mode",
+        "interactive",
+        "--interactive-backend",
+        "acp",
+        "--input-state",
+        "security-stop",
+        "--workspace",
+        work_s,
+        "--cmd",
+        fake_acp_s,
+    ])?;
+    assert!(start_sec.status.success(), "{}", text(&start_sec));
+    let sec_before = sb.status("acp-secstop")?;
+    let sec_pid = sec_before["state"]["runner_pid"].as_i64().ok_or("sec_pid")?;
+    assert_eq!(sec_before["state"]["input_state"], "security-stop");
+    assert_eq!(sec_before["state"]["security_stopped"], true);
+    let restart_sec = sb.up(&[
+        "acp-secstop",
+        "--restart",
+        "--backend",
+        "acp",
+        "--json",
+        "--haligward-bin",
+        fake_acp_s,
+    ])?;
+    assert_eq!(restart_sec.status.code(), Some(1), "{}", text(&restart_sec));
+    let rep_sec: Value = serde_json::from_slice(&restart_sec.stdout)?;
+    assert_eq!(
+        seat_report(&rep_sec, "acp-secstop")?["code"].as_str(),
+        Some("reconciliation_required"),
+        "{rep_sec}"
+    );
+    let sec_after = sb.status("acp-secstop")?;
+    assert_eq!(sec_after["state"]["runner_pid"].as_i64(), Some(sec_pid));
+    assert_eq!(sec_after["state"]["stop_requested"], false);
+    assert_eq!(sec_after["state"]["security_stopped"], true);
+    assert_eq!(sb.run(&["stop", "--execution", "acp-secstop"])?.status.code(), Some(0));
+    sb.wait_host_gone("acp-secstop")?;
+    Ok(())
+}
+
+#[test]
+fn dir287_up_managed_tmux_to_acp_restart_retires_owned_session_and_refuses_foreign() -> Res<()> {
+    let Some(sb) = Sandbox::with_tmux()? else {
+        eprintln!("SKIPPED: tmux is not installed on this host");
+        return Ok(());
+    };
+    let work = sb.path("work");
+    std::fs::create_dir_all(&work)?;
+    let work_s = work.to_str().ok_or("utf8")?;
+    let fake = sb.fake_str()?;
+
+    let mock_acp_py = sb.path("mock-acp-tmux-switch.py");
+    std::fs::write(
+        &mock_acp_py,
+        r#"import json, sys
+sid = "acp-after-tmux"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    m = msg.get("method", "")
+    rid = msg.get("id")
+    if m == "initialize":
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"protocolVersion":1,"agentInfo":{"name":"mock","version":"1"},"agentCapabilities":{"loadSession":True}}}) + "\n")
+        sys.stdout.flush()
+    elif m in ("session/new", "session/load"):
+        sys.stdout.write(json.dumps({"jsonrpc":"2.0","id":rid,"result":{"sessionId":sid}}) + "\n")
+        sys.stdout.flush()
+"#,
+    )?;
+    let fake_acp = sb.path("fake-acp-tmux-switch");
+    std::fs::write(
+        &fake_acp,
+        format!(
+            "#!/bin/sh\nexec /usr/bin/env PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin python3 '{}'\n",
+            mock_acp_py.display()
+        ),
+    )?;
+    std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755))?;
+    let fake_acp_s = fake_acp.to_str().ok_or("utf8")?;
+
+    // 1. Start seat via `up --backend tmux`, verify owned tmux session & capture pane PID.
+    sb.write_seat(
+        "tmux2acp",
+        &json!({
+            "version": "launch-spec/v1",
+            "seat": "tmux2acp",
+            "harness": "antigravity",
+            "mode": "interactive",
+            "backend": "tmux",
+            "cwd": work_s
+        }),
+        None,
+    )?;
+    sb.track("tmux2acp");
+    let up_tmux = sb.up(&["tmux2acp", "--json", "--haligward-bin", &fake])?;
+    assert!(up_tmux.status.success(), "{}", text(&up_tmux));
+    let calls = sb.wait_invocations(1)?;
+    let first_pid = calls.first().map(|(p, ..)| *p).ok_or("missing tmux pane pid")?;
+    assert!(sb.tmux_cmd(&["has-session", "-t", "=tmux2acp"])?.status.success());
+
+    // 2. Switch via `up --restart --backend acp`: MUST retire owned tmux session
+    //    AND extinguish original pane PID (`ESRCH`) before launching ACP (`R3 P1-4`)!
+    let up_acp = sb.up(&[
+        "tmux2acp",
+        "--restart",
+        "--backend",
+        "acp",
+        "--json",
+        "--haligward-bin",
+        fake_acp_s,
+    ])?;
+    assert!(up_acp.status.success(), "{}", text(&up_acp));
+    let rep: Value = serde_json::from_slice(&up_acp.stdout)?;
+    assert_eq!(seat_report(&rep, "tmux2acp")?["action"].as_str(), Some("restarted"));
+    assert!(
+        !sb.tmux_cmd(&["has-session", "-t", "=tmux2acp"])?.status.success(),
+        "managed tmux session must be retired before launching ACP"
+    );
+    // Original pane PID MUST already be dead (`ESRCH`)!
+    sb.wait_dead(first_pid)?;
+    let st_acp = sb.status("tmux2acp")?;
+    assert_eq!(st_acp["state"]["interactive_backend"], "acp");
+    assert_eq!(st_acp["state"]["acp_session_id"], "acp-after-tmux");
+    assert_eq!(sb.run(&["stop", "--execution", "tmux2acp"])?.status.code(), Some(0));
+    sb.wait_host_gone("tmux2acp")?;
+
+    // 3. Negative control: unowned foreign tmux session supervised by a host MUST
+    //    refuse `up --restart --backend acp` with `reconciliation_required` WITHOUT
+    //    stopping the host or killing the foreign tmux session!
+    sb.write_seat(
+        "foreign-tmux",
+        &json!({
+            "version": "launch-spec/v1",
+            "seat": "foreign-tmux",
+            "harness": "antigravity",
+            "mode": "interactive",
+            "backend": "tmux",
+            "cwd": work_s
+        }),
+        None,
+    )?;
+    let made = sb.tmux_cmd(&["new-session", "-d", "-s", "foreign-tmux", "/bin/sleep 30"])?;
+    assert!(made.status.success(), "{}", text(&made));
+    sb.track("foreign-tmux");
+    let start_ft = sb.run(&[
+        "start",
+        "--detach",
+        "--execution",
+        "foreign-tmux",
+        "--mode",
+        "interactive",
+        "--interactive-backend",
+        "tmux",
+        "--tmux-session",
+        "foreign-tmux",
+        "--workspace",
+        work_s,
+    ])?;
+    assert!(start_ft.status.success(), "{}", text(&start_ft));
+    let ft_pid = sb.status("foreign-tmux")?["state"]["runner_pid"]
+        .as_i64()
+        .ok_or("ft_pid")?;
+    let refuse_ft = sb.up(&[
+        "foreign-tmux",
+        "--restart",
+        "--backend",
+        "acp",
+        "--json",
+        "--haligward-bin",
+        fake_acp_s,
+    ])?;
+    assert_eq!(refuse_ft.status.code(), Some(1), "{}", text(&refuse_ft));
+    let rep_ft: Value = serde_json::from_slice(&refuse_ft.stdout)?;
+    assert_eq!(
+        seat_report(&rep_ft, "foreign-tmux")?["code"].as_str(),
+        Some("reconciliation_required"),
+        "{rep_ft}"
+    );
+    assert!(
+        sb.tmux_cmd(&["has-session", "-t", "=foreign-tmux"])?.status.success(),
+        "foreign tmux session must remain untouched"
+    );
+    assert_eq!(
+        sb.status("foreign-tmux")?["state"]["runner_pid"].as_i64(),
+        Some(ft_pid),
+        "live host supervising foreign tmux session must stay alive"
+    );
+    assert_eq!(sb.run(&["stop", "--execution", "foreign-tmux"])?.status.code(), Some(0));
+    sb.wait_host_gone("foreign-tmux")?;
     Ok(())
 }

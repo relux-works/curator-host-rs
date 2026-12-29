@@ -265,7 +265,7 @@ pub(crate) fn render_subcommand_help(
             "Usage: curator-host doctor [--home DIR] [--execution SEAT] [--active-only] [--json] [--strict]\n".to_owned()
         }
         ("up", None) => {
-            "Usage: curator-host up [SEAT | --seat SEAT | --all] [--tag TAG] [--backend native|tmux] [--restart] [--fresh] [--dry-run] [--json]\n".to_owned()
+            "Usage: curator-host up [SEAT | --seat SEAT | --all] [--tag TAG] [--backend native|tmux|acp] [--restart] [--fresh] [--dry-run] [--json]\n".to_owned()
         }
         ("observe", None) => format!(
             "Usage: curator-host observe --execution {execution} [--offset N] [--timeout 5s]\n"

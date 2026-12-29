@@ -443,14 +443,58 @@ fn acp_v08_pty_split_draft_non_interference_sanitize_and_reattach() -> R {
     let obs = run_json(home, &["observe", "--execution", "acp-seat"])?;
     assert_eq!(obs["code"], "ok");
 
-    // 9. `up --backend acp` fails closed (`unsupported_interactive_backend`) without mutating anything.
-    let up_out = cli(
+    // 9. `up --backend acp --dry-run` plans ACP interactive seats cleanly (`HS-ACP-001`),
+    //    while unknown backends still fail closed with `unsupported_interactive_backend`.
+    let acp_up_dir = home.join("sessions").join("acp-up-seat");
+    std::fs::create_dir_all(&acp_up_dir)?;
+    std::fs::write(
+        acp_up_dir.join("launch.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "version": "launch-spec/v1",
+            "seat": "acp-up-seat",
+            "harness": "antigravity",
+            "mode": "interactive",
+            "backend": "acp",
+            "ui": {"preset": "antigravity-dark"}
+        }))?,
+    )?;
+    let up_acp = cli(
         home,
-        &["up", "--seat", "fake-up", "--backend", "acp", "--dry-run", "--json"],
+        &[
+            "up",
+            "--seat",
+            "acp-up-seat",
+            "--backend",
+            "acp",
+            "--haligward-bin",
+            BIN,
+            "--dry-run",
+            "--json",
+        ],
     )
     .output()?;
-    assert_eq!(up_out.status.code(), Some(2));
-    let up_val: Value = serde_json::from_slice(&up_out.stdout)?;
+    assert!(
+        up_acp.status.success(),
+        "up --backend acp --dry-run must succeed: {}",
+        String::from_utf8_lossy(&up_acp.stderr)
+    );
+    let up_acp_val: Value = serde_json::from_slice(&up_acp.stdout)?;
+    assert_eq!(up_acp_val["seats"][0]["ok"], true);
+    let sargs = up_acp_val["seats"][0]["sanctuary_args"]
+        .as_array()
+        .ok_or("missing sanctuary_args")?;
+    assert!(
+        sargs.windows(2).any(|w| w[0] == "--interactive-backend" && w[1] == "acp"),
+        "expected --interactive-backend acp in up dry-run: {sargs:?}"
+    );
+
+    let up_bad = cli(
+        home,
+        &["up", "--seat", "fake-up", "--backend", "bogus", "--dry-run", "--json"],
+    )
+    .output()?;
+    assert_eq!(up_bad.status.code(), Some(2));
+    let up_val: Value = serde_json::from_slice(&up_bad.stdout)?;
     assert_eq!(up_val["ok"], false);
     assert_eq!(up_val["error"], "unsupported_interactive_backend");
 

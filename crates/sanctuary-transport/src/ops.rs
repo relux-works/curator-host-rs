@@ -992,6 +992,7 @@ pub fn build_up_launch_with_plan(
                 reason: rt.quarantined_reason.clone(),
                 quarantined_at: rt.quarantined_at.clone(),
             });
+        let fresh_acp_session = resume.as_slice() == ["--resume", "new"];
         let run_args = haligward_args_with_resume(spec, resume);
         let mut harness_argv = vec![haligward_bin.to_owned()];
         harness_argv.extend(run_args.iter().cloned());
@@ -1025,6 +1026,20 @@ pub fn build_up_launch_with_plan(
                 ]);
             }
             "tmux".to_owned()
+        } else if backend == "acp" {
+            args.extend(["--mode", "interactive", "--interactive-backend", "acp"].map(str::to_owned));
+            push_seat_flags(&mut args, spec);
+            if !spec.interactive_delivery.is_empty() {
+                args.extend([
+                    "--interactive-delivery".to_owned(),
+                    spec.interactive_delivery.clone(),
+                ]);
+            }
+            if fresh_acp_session {
+                args.push("--fresh-acp-session".to_owned());
+            }
+            args.extend(["--cmd".to_owned(), shell_join(&harness_argv)]);
+            "acp".to_owned()
         } else {
             args.extend(["--mode", "interactive", "--interactive-backend", "native"].map(str::to_owned));
             push_seat_flags(&mut args, spec);
@@ -1220,27 +1235,58 @@ async fn stop_for_restart(
     paths: &sanctuary_store::SessionPaths,
     expected_execution: &str,
     state: &State,
-) -> Result<(), String> {
+    target_mode: &str,
+    target_backend: &str,
+) -> Result<(), (&'static str, String)> {
     if state.execution != expected_execution {
-        return Err(format!(
-            "execution_mismatch: socket {} serves {:?}, expected {:?}",
-            paths.host_socket.display(),
-            state.execution,
-            expected_execution
+        return Err((
+            "restart_stop_failed",
+            format!(
+                "execution_mismatch: socket {} serves {:?}, expected {:?}",
+                paths.host_socket.display(),
+                state.execution,
+                expected_execution
+            ),
         ));
     }
     let stop = Request {
         op: "stop".to_owned(),
         execution: state.execution.clone(),
         epoch: state.epoch,
+        mode: target_mode.to_owned(),
+        interactive_backend: if target_mode == LAUNCH_MODE_HEADLESS {
+            String::new()
+        } else {
+            target_backend.to_owned()
+        },
+        // Positively negotiate atomic target + persisted-state stop checks:
+        // older daemons with `deny_unknown_fields` reject this field cleanly
+        // with `invalid_frame` (or `invalid_request`) before mutating or
+        // stopping the live seat (`HS-ACP-001`).
+        require_stop_target_check: true,
         ..Request::default()
     };
     let response = ControlClient::unix(&paths.host_socket, UP_STOP_TIMEOUT)
         .request(&stop)
         .await
-        .map_err(|e| format!("stop failed: {e}"))?;
+        .map_err(|e| ("restart_stop_failed", format!("stop failed: {e}")))?;
+    if response.code == "reconciliation_required" {
+        return Err((
+            "reconciliation_required",
+            "live host refused conditional stop: unresolved workload or corrupt persisted state requires reconciliation".to_owned(),
+        ));
+    }
+    if matches!(response.code.as_str(), "invalid_frame" | "invalid_request") {
+        return Err((
+            "reconciliation_required",
+            format!(
+                "live host does not support atomic conditional-stop verification ({}; mixed-version refusal)",
+                response.code
+            ),
+        ));
+    }
     if response.code != "ok" {
-        return Err(format!("stop refused: {}", response.code));
+        return Err(("restart_stop_failed", format!("stop refused: {}", response.code)));
     }
     let deadline = std::time::Instant::now() + UP_STOP_TIMEOUT;
     loop {
@@ -1259,10 +1305,13 @@ async fn stop_for_restart(
         }
         if std::time::Instant::now() >= deadline {
             let why: Vec<String> = [socket, lock].into_iter().flatten().collect();
-            return Err(format!(
-                "host did not exit within {}s: {}",
-                UP_STOP_TIMEOUT.as_secs(),
-                why.join("; ")
+            return Err((
+                "restart_stop_failed",
+                format!(
+                    "host did not exit within {}s: {}",
+                    UP_STOP_TIMEOUT.as_secs(),
+                    why.join("; ")
+                ),
             ));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1505,6 +1554,160 @@ async fn ensure_tmux_session(
     }
 }
 
+fn previous_tmux_session(seat: &str, state: &State) -> Option<String> {
+    if state.mode != Some(sanctuary_wire::WireMode::Headless)
+        && state.interactive_backend == Some(sanctuary_wire::WireInteractiveBackend::Tmux)
+    {
+        if !state.tmux_session.is_empty() {
+            Some(state.tmux_session.clone())
+        } else {
+            Some(tmux_session_name(seat))
+        }
+    } else {
+        None
+    }
+}
+
+/// Checks whether a previously managed tmux session is absent or positively
+/// tagged `TMUX_HOME_OPTION=<canonical(home)>` BEFORE stopping a live host
+/// during a backend switch away from tmux (`HS-ACP-001` R3 P1-4).
+async fn preflight_owned_tmux_retirement(
+    tmux_name: &str,
+    home: &Path,
+) -> Result<bool, (&'static str, String)> {
+    let fail = |why: String| ("reconciliation_required", why);
+    let canonical = std::fs::canonicalize(home)
+        .map_err(|e| fail(format!("home cannot be resolved for tmux retirement: {e}")))?;
+    let canonical = canonical
+        .to_str()
+        .ok_or_else(|| fail("home is not valid UTF-8 for tmux retirement".to_owned()))?
+        .to_owned();
+    let session = format!("={tmux_name}");
+    let present = tmux_call(&["has-session", "-t", &session])
+        .await
+        .map_err(|e| fail(format!("cannot inspect previous tmux session {tmux_name:?}: {e}")))?
+        .status
+        .success();
+    if !present {
+        return Ok(false);
+    }
+    let options = format!("={tmux_name}:");
+    let owner = tmux_call(&["show-option", "-t", &options, "-qv", TMUX_HOME_OPTION])
+        .await
+        .map_err(|e| fail(format!("cannot inspect tmux ownership for {tmux_name:?}: {e}")))?;
+    let owned = owner.status.success() && tmux_option_value(&owner).is_ok_and(|v| v == canonical);
+    if !owned {
+        return Err(fail(format!(
+            "previous tmux session {tmux_name:?} is not tagged {TMUX_HOME_OPTION}={canonical}; reconcile manually before switching backend"
+        )));
+    }
+    Ok(true)
+}
+
+/// Retires a positively owned managed tmux session (`TMUX_HOME_OPTION ==
+/// canonical(home)`) when transitioning a seat away from `tmux` so two
+/// workloads can never run concurrently (`HS-ACP-001` R3 P1-4), and waits
+/// until both the tmux session and its recorded pane PID(s) are `ESRCH`.
+async fn retire_owned_tmux_session(
+    tmux_name: &str,
+    home: &Path,
+) -> Result<(), (&'static str, String)> {
+    let fail = |why: String| ("reconciliation_required", why);
+    let canonical = std::fs::canonicalize(home)
+        .map_err(|e| fail(format!("home cannot be resolved for tmux retirement: {e}")))?;
+    let canonical = canonical
+        .to_str()
+        .ok_or_else(|| fail("home is not valid UTF-8 for tmux retirement".to_owned()))?
+        .to_owned();
+    let session = format!("={tmux_name}");
+    let present = tmux_call(&["has-session", "-t", &session])
+        .await
+        .map_err(|e| fail(format!("cannot inspect previous tmux session {tmux_name:?}: {e}")))?
+        .status
+        .success();
+    if !present {
+        return Ok(());
+    }
+    let win_target = format!("={tmux_name}:");
+    let id_out = tmux_call(&["display-message", "-p", "-t", &win_target, "#{session_id}"])
+        .await
+        .map_err(|e| fail(format!("cannot query tmux session id for {tmux_name:?}: {e}")))?;
+    if !id_out.status.success() {
+        // Session may have exited concurrently; confirm absence before succeeding.
+        let still = tmux_call(&["has-session", "-t", &session])
+            .await
+            .map_err(|e| fail(format!("has-session recheck failed: {e}")))?;
+        if !still.status.success() {
+            return Ok(());
+        }
+        return Err(fail(format!(
+            "cannot query tmux session id for {tmux_name:?}: {}",
+            failure_text(&id_out)
+        )));
+    }
+    let session_id = parse_tmux_session_id(&id_out).map_err(fail)?;
+    let id_options = format!("{session_id}:");
+    let owner = tmux_call(&["show-option", "-t", &id_options, "-qv", TMUX_HOME_OPTION])
+        .await
+        .map_err(|e| fail(format!("cannot verify tmux ownership for {session_id}: {e}")))?;
+    let owned = owner.status.success() && tmux_option_value(&owner).is_ok_and(|v| v == canonical);
+    if !owned {
+        return Err(fail(format!(
+            "tmux session {tmux_name:?} ({session_id}) is not tagged {TMUX_HOME_OPTION}={canonical}"
+        )));
+    }
+    let mut pane_pids: Vec<i32> = Vec::new();
+    if let Ok(panes) = tmux_call(&["list-panes", "-s", "-t", &session_id, "-F", "#{pane_pid}"]).await
+        && panes.status.success()
+        && !panes.stdout_truncated
+    {
+        for line in String::from_utf8_lossy(&panes.stdout_raw).lines() {
+            if let Ok(pid) = line.trim().parse::<i32>()
+                && pid > 1
+            {
+                pane_pids.push(pid);
+            }
+        }
+    }
+    let killed = tmux_call(&["kill-session", "-t", &session_id])
+        .await
+        .map_err(|e| fail(format!("kill-session {session_id} failed: {e}")))?;
+    if !killed.status.success() {
+        let still = tmux_call(&["has-session", "-t", &session_id])
+            .await
+            .map_err(|e| fail(format!("has-session recheck failed: {e}")))?;
+        if still.status.success() {
+            return Err(fail(format!(
+                "kill-session {session_id} failed: {}",
+                failure_text(&killed)
+            )));
+        }
+    }
+    let deadline = tokio::time::Instant::now() + UP_TMUX_TIMEOUT;
+    loop {
+        let session_gone = match tmux_call(&["has-session", "-t", &session_id]).await {
+            Ok(out) => !out.status.success(),
+            Err(_) => false,
+        };
+        let panes_gone = pane_pids.iter().all(|&pid| {
+            matches!(
+                nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+                Err(nix::errno::Errno::ESRCH)
+            )
+        });
+        if session_gone && panes_gone {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(fail(format!(
+                "retired tmux session {tmux_name:?} ({session_id}) or its pane process did not exit within {}s",
+                UP_TMUX_TIMEOUT.as_secs()
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// Three-state liveness of one seat host (Go `HostProbe` parity). Only
 /// `Gone` may be cold-started.
 enum HostProbe {
@@ -1641,6 +1844,73 @@ async fn lock_seat_for_up(
     }
 }
 
+pub(crate) fn check_state_cross_backend(
+    target_mode: &str,
+    target_backend: &str,
+    state: &State,
+    will_stop: bool,
+) -> Result<(), (&'static str, String)> {
+    // ANY unresolved `acp_inflight` turn blocks targeted restart/switch —
+    // INCLUDING same-backend `acp -> acp`, because `resume_stopped_state`
+    // refuses to clear `stop_requested` alongside `acp_inflight` (`HS-ACP-001`).
+    if state.acp_inflight.is_some() {
+        return Err((
+            "reconciliation_required",
+            "unresolved acp_inflight turn blocks restarting or switching seat".to_owned(),
+        ));
+    }
+    let target_is_acp = target_mode != LAUNCH_MODE_HEADLESS && target_backend == "acp";
+    if target_is_acp
+        && (state.pending_pty_submit.is_some() || !state.pending_pty_submits.is_empty())
+    {
+        return Err((
+            "reconciliation_required",
+            "unresolved pending_pty_submit blocks switching to acp backend".to_owned(),
+        ));
+    }
+    // Stopping a seat for an ACP replacement persists `stop_requested = true`,
+    // which the new ACP host can clear ONLY if `is_stop_resumable(state)` holds;
+    // refusing upfront preserves security and unknown-fence latches (`HS-ACP-001`).
+    if target_is_acp
+        && (will_stop || state.stop_requested)
+        && !crate::host::is_stop_resumable(state)
+    {
+        return Err((
+            "reconciliation_required",
+            "non-resumable security or fence latch blocks ACP restart/resume".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+/// Preflights live or inactive persisted state before stopping, resetting
+/// resume, or bootstrapping tmux (`HS-ACP-001`, `HS-ACP-004`). Never exempts
+/// `opts.fresh` (since `up --fresh` preserves host state via
+/// `--resume-stopped=true`). For inactive seats (`live.is_none()`), enforces
+/// authoritative storage privacy, custody/pending absence, 65,536-byte size
+/// limit, JSON decode, and `validate_state` parity with `SessionStore::read`.
+fn check_up_cross_backend_preflight(
+    target_mode: &str,
+    target_backend: &str,
+    live: Option<&State>,
+    state_dir: &Path,
+) -> Result<Option<State>, (&'static str, String)> {
+    if let Some(live_state) = live {
+        check_state_cross_backend(target_mode, target_backend, live_state, true)?;
+        return Ok(None);
+    }
+    let persisted = sanctuary_store::preflight_read_state(state_dir).map_err(|err| {
+        (
+            "reconciliation_required",
+            format!("persisted state preflight failed ({err})"),
+        )
+    })?;
+    if let Some(persisted_state) = persisted.as_ref() {
+        check_state_cross_backend(target_mode, target_backend, persisted_state, false)?;
+    }
+    Ok(persisted)
+}
+
 fn checked_up_plan(launch: &UpLaunch) -> Result<Option<Vec<u8>>, (&'static str, String)> {
     let Some(plan) = &launch.runner_plan else {
         if launch.mode == LAUNCH_MODE_HEADLESS {
@@ -1686,8 +1956,10 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
     let explicit = !opts.seats.is_empty();
     let current_dir = std::env::current_dir()?;
     let effective_restart = opts.restart || opts.fresh;
-    // Selector-free hook.list returns a snapshot without refreshing startup.log.
-    let probe = if opts.dry_run {
+    // Selector-free hook.list returns a snapshot without refreshing startup.log,
+    // preventing a pending startup.log refresh from overwriting corrupt state.json
+    // before conditional-stop validation runs (`HS-ACP-001` R3 P1-2).
+    let probe = if opts.dry_run || effective_restart {
         Request { op: "hook.list".into(), ..Request::default() }
     } else {
         status_req()
@@ -1756,7 +2028,7 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             .map(|b| b.as_str().to_owned())
             .or_else(|| (!spec.backend.is_empty()).then(|| spec.backend.clone()))
             .unwrap_or_else(|| "native".to_owned());
-        if !matches!(backend.as_str(), "native" | "tmux") {
+        if !matches!(backend.as_str(), "native" | "tmux" | "acp") {
             out.push(result(&name, "error", false, "invalid_interactive_backend", backend));
             continue;
         }
@@ -1864,6 +2136,39 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
             continue;
         }
         let action = if live.is_some() { "restarted" } else { "started" };
+        // Cross-backend preflight (`HS-ACP-001` / `HS-ACP-004`): check live or
+        // inactive persisted state BEFORE stopping a live workload, resetting
+        // resume state, or bootstrapping tmux (never exempting `--fresh`).
+        let persisted_before = match check_up_cross_backend_preflight(
+            &planned.mode,
+            &planned.backend,
+            live.as_deref(),
+            &paths.state_dir,
+        ) {
+            Ok(persisted) => persisted,
+            Err((code, why)) => {
+                out.push(with_live(result(&name, action, false, code, why), &planned));
+                continue;
+            }
+        };
+        let mut prev_tmux_session = live
+            .as_deref()
+            .and_then(|s| previous_tmux_session(&name, s))
+            .or_else(|| {
+                persisted_before
+                    .as_ref()
+                    .and_then(|s| previous_tmux_session(&name, s))
+            });
+        // When switching a seat away from a managed tmux session, preflight
+        // `@sanctuary_home` ownership BEFORE stopping the live host so foreign
+        // sessions fail closed without disrupting the live workload (`P1-4`).
+        if planned.backend != "tmux"
+            && let Some(prev_tmux) = prev_tmux_session.as_deref()
+            && let Err((code, why)) = preflight_owned_tmux_retirement(prev_tmux, &opts.home_dir).await
+        {
+            out.push(with_live(result(&name, action, false, code, why), &planned));
+            continue;
+        }
         // Preflight & resolve the interactive launcher binary inside the seat's
         // actual launch cwd BEFORE stopping a healthy live session or clearing
         // `--fresh` resume state, and carry that validated absolute path into
@@ -1887,10 +2192,49 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
         } else {
             haligward_bin.clone()
         };
-        if let Some(state) = &live
-            && let Err(e) = stop_for_restart(&paths, &name, state).await
+        if let Some(state) = &live {
+            if let Err((code, why)) = stop_for_restart(
+                &paths,
+                &name,
+                state,
+                &planned.mode,
+                &planned.backend,
+            )
+            .await
+            {
+                out.push(with_live(result(&name, action, false, code, why), &planned));
+                continue;
+            }
+            // Re-verify authoritative persisted state after the old host releases
+            // `host.lock` so shutdown custody failures or legacy daemons never
+            // advance into `clear_resume` or tmux bootstrap (`HS-ACP-001`).
+            match check_up_cross_backend_preflight(
+                &planned.mode,
+                &planned.backend,
+                None,
+                &paths.state_dir,
+            ) {
+                Ok(persisted_after) => {
+                    if prev_tmux_session.is_none() {
+                        prev_tmux_session = persisted_after
+                            .as_ref()
+                            .and_then(|s| previous_tmux_session(&name, s));
+                    }
+                }
+                Err((code, why)) => {
+                    out.push(with_live(result(&name, action, false, code, why), &planned));
+                    continue;
+                }
+            }
+        }
+        // Retire the positively identified owned tmux session (confirming pane
+        // PID extinction) BEFORE clearing resume or starting a non-tmux backend
+        // so two workloads can never run concurrently (`HS-ACP-001` R3 P1-4).
+        if planned.backend != "tmux"
+            && let Some(prev_tmux) = prev_tmux_session.as_deref()
+            && let Err((code, why)) = retire_owned_tmux_session(prev_tmux, &opts.home_dir).await
         {
-            out.push(with_live(result(&name, action, false, "restart_stop_failed", e), &planned));
+            out.push(with_live(result(&name, action, false, code, why), &planned));
             continue;
         }
         if opts.fresh {
@@ -3356,5 +3700,280 @@ mod tests {
         let oob = make_state(99, WireGoalState::Active, false);
         let g_oob = render_guide(Some(&oob), Path::new("/tmp"), "seat-a");
         assert!(g_oob.contains("- **Goal**: `active` step 3/3: ALPHA_STEP_ONE\n"), "{g_oob}");
+    }
+
+    #[test]
+    fn dir287_build_up_launch_acp_backend_fresh_session_argv_roundtrip_and_cross_backend_preflight()
+    -> std::io::Result<()> {
+        let base_spec = LaunchSpec {
+            version: sanctuary_wire::LAUNCH_SPEC_VERSION.into(),
+            seat: "acp-seat".into(),
+            harness: "antigravity".into(),
+            model: "gemini-4-neon-xhigh".into(),
+            cwd: "/tmp/work dir".into(),
+            backend: "acp".into(),
+            mode: "interactive".into(),
+            extra_args: GoSlice::from(vec!["acp".to_owned(), "--stdio".to_owned(), "a'b".to_owned()]),
+            ui: Some(serde_json::json!({"preset": "antigravity-dark"})),
+            ..Default::default()
+        };
+        let validated = base_spec.validate().map_err(std::io::Error::other)?;
+        assert_eq!(validated.backend, "acp");
+        assert_eq!(
+            validated.ui,
+            Some(serde_json::json!({"preset": "antigravity-dark"}))
+        );
+
+        // Ordinary resume -> emits `--interactive-backend acp`, omits `--fresh-acp-session`,
+        // and `--cmd` round-trips cleanly through `crate::acp::parse_acp_argv`!
+        let ordinary = build_up_launch_with_plan(
+            Path::new("/tmp/home"),
+            "/usr/local/bin/curator",
+            &validated,
+            "acp",
+            None,
+            Path::new("/tmp"),
+            None,
+        );
+        assert_eq!(ordinary.backend, "acp");
+        assert!(ordinary.tmux_command.is_empty());
+        assert!(ordinary.sanctuary_args.windows(2).any(|w| w == ["--interactive-backend", "acp"]));
+        assert!(!ordinary.sanctuary_args.iter().any(|a| a == "--fresh-acp-session"));
+        let cmd_pos = ordinary
+            .sanctuary_args
+            .iter()
+            .position(|a| a == "--cmd")
+            .ok_or_else(|| std::io::Error::other("missing --cmd"))?;
+        let raw_cmd = ordinary
+            .sanctuary_args
+            .get(cmd_pos + 1)
+            .ok_or_else(|| std::io::Error::other("missing --cmd value"))?;
+        let parsed_argv = crate::acp::parse_acp_argv(raw_cmd).map_err(std::io::Error::other)?;
+        let mut expected_argv = vec!["/usr/local/bin/curator".to_owned()];
+        expected_argv.extend(ordinary.haligward_args.iter().cloned());
+        assert_eq!(parsed_argv, expected_argv);
+
+        // Explicit `resume = "new"` -> emits `--fresh-acp-session`!
+        let mut fresh_spec = validated.clone();
+        fresh_spec.resume = "new".into();
+        let fresh_launch = build_up_launch_with_plan(
+            Path::new("/tmp/home"),
+            "/usr/local/bin/curator",
+            &fresh_spec,
+            "acp",
+            None,
+            Path::new("/tmp"),
+            None,
+        );
+        assert!(fresh_launch.sanctuary_args.iter().any(|a| a == "--fresh-acp-session"));
+
+        // Quarantined runtime -> also resolves `["--resume", "new"]` -> emits `--fresh-acp-session`!
+        let mut cont_spec = validated.clone();
+        cont_spec.resume = "last".into();
+        let quarantined_rt = RuntimeSnapshot {
+            version: sanctuary_wire::SEAT_RUNTIME_VERSION.into(),
+            seat: "acp-seat".into(),
+            last_conversation_id: "conv-bad".into(),
+            quarantined_conversation_id: "conv-bad".into(),
+            quarantined_reason: "poisoned".into(),
+            ..Default::default()
+        };
+        let quar_launch = build_up_launch_with_plan(
+            Path::new("/tmp/home"),
+            "/usr/local/bin/curator",
+            &cont_spec,
+            "acp",
+            Some(&quarantined_rt),
+            Path::new("/tmp"),
+            None,
+        );
+        assert!(quar_launch.sanctuary_args.iter().any(|a| a == "--fresh-acp-session"));
+
+        // Headless LaunchSpec MUST reject non-empty `backend = "acp"`!
+        let mut headless_acp = base_spec.clone();
+        headless_acp.mode = "headless".into();
+        assert!(headless_acp.validate().is_err());
+
+        // Cross-backend preflight: blocks ACP -> tmux with `acp_inflight`, native -> ACP with
+        // `pending_pty_submit`, and enforces authoritative storage privacy, custody/pending
+        // markers, 65,536 B ceiling, and `validate_state` parity (`HS-ACP-001`)!
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir()?;
+        let state_dir = tmp.path().join("seat-dir");
+        std::fs::create_dir_all(&state_dir)?;
+        std::fs::set_permissions(&state_dir, std::fs::Permissions::from_mode(0o700))?;
+        let state_path = state_dir.join("state.json");
+        let acp_live = State {
+            execution: "acp-seat".into(),
+            acp_inflight: Some(sanctuary_wire::AcpInflightTurn {
+                item_id: "h-1".into(),
+                item_rev: 1,
+                source: "human".into(),
+                acp_session_id: "sid-1".into(),
+                rpc_id: 3,
+                started_at: String::new(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_up_cross_backend_preflight("interactive", "tmux", Some(&acp_live), &state_dir)
+                .err()
+                .map(|(c, _)| c),
+            Some("reconciliation_required")
+        );
+        assert_eq!(
+            check_up_cross_backend_preflight("interactive", "acp", Some(&acp_live), &state_dir)
+                .err()
+                .map(|(c, _)| c),
+            Some("reconciliation_required"),
+            "same-backend ACP restart with acp_inflight must also refuse so seat is never stranded"
+        );
+
+        let pty_live = State {
+            execution: "acp-seat".into(),
+            pending_pty_submit: Some(sanctuary_wire::PendingPtySubmit {
+                token: 1,
+                items: vec![sanctuary_wire::PendingPtySubmitItem {
+                    id: "i-1".into(),
+                    rev: 1,
+                    ..Default::default()
+                }],
+                phase: sanctuary_wire::PendingSubmitPhase::Submit,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            check_up_cross_backend_preflight("interactive", "acp", Some(&pty_live), &state_dir)
+                .err()
+                .map(|(c, _)| c),
+            Some("reconciliation_required")
+        );
+
+        // Cold uninitialized dir passes cleanly.
+        assert!(
+            check_up_cross_backend_preflight("interactive", "acp", None, &state_dir).is_ok()
+        );
+
+        // Syntactically valid `{}` state.json MUST fail `validate_state`!
+        std::fs::write(&state_path, b"{}")?;
+        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(
+            check_up_cross_backend_preflight("interactive", "acp", None, &state_dir)
+                .err()
+                .map(|(c, _)| c),
+            Some("reconciliation_required")
+        );
+
+        // Oversized (> 65,536 B) state.json MUST fail closed!
+        std::fs::write(&state_path, vec![b' '; sanctuary_wire::MAX_FRAME_BYTES + 1])?;
+        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(
+            check_up_cross_backend_preflight("interactive", "acp", None, &state_dir)
+                .err()
+                .map(|(c, _)| c),
+            Some("reconciliation_required")
+        );
+
+        // Remove state.json; `state.pending` marker MUST fail closed!
+        std::fs::remove_file(&state_path)?;
+        let pending_path = state_dir.join("state.pending");
+        std::fs::write(&pending_path, b"update-in-progress\n")?;
+        std::fs::set_permissions(&pending_path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(
+            check_up_cross_backend_preflight("interactive", "acp", None, &state_dir)
+                .err()
+                .map(|(c, _)| c),
+            Some("reconciliation_required")
+        );
+        std::fs::remove_file(&pending_path)?;
+
+        // `custody.unresolved` marker MUST fail closed!
+        let custody_path = state_dir.join("custody.unresolved");
+        std::fs::write(&custody_path, b"pid=123\n")?;
+        std::fs::set_permissions(&custody_path, std::fs::Permissions::from_mode(0o600))?;
+        assert_eq!(
+            check_up_cross_backend_preflight("interactive", "acp", None, &state_dir)
+                .err()
+                .map(|(c, _)| c),
+            Some("reconciliation_required")
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir287_stop_for_restart_refuses_mixed_version_peer_without_conditional_stop()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        // Simulate a base-OID daemon (`ec39612e`, `server.rs:443-447`) whose
+        // `Request` decoder rejects unknown field `require_stop_target_check`
+        // with `invalid_frame` (as well as any peer returning `invalid_request`)
+        // before running `op_stop` (`HS-ACP-001` R3 P2-1).
+        for peer_code in ["invalid_frame", "invalid_request"] {
+            let tmp = tempfile::tempdir()?;
+            let sock_path = tmp.path().join("host.sock");
+            let listener = UnixListener::bind(&sock_path)?;
+            let seen_req = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+            let seen_bg = std::sync::Arc::clone(&seen_req);
+            let req_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let count_bg = std::sync::Arc::clone(&req_count);
+            let peer_code_s = peer_code.to_owned();
+
+            let peer_task = tokio::spawn(async move {
+                if let Ok((stream, _)) = listener.accept().await {
+                    count_bg.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let (r, mut w) = stream.into_split();
+                    let mut line = String::new();
+                    let _ = BufReader::new(r).read_line(&mut line).await;
+                    if let Ok(mut guard) = seen_bg.lock() {
+                        *guard = line;
+                    }
+                    let resp = serde_json::json!({
+                        "code": peer_code_s,
+                        "state": State {
+                            execution: "mixed-seat".into(),
+                            epoch: 2,
+                            ..Default::default()
+                        }
+                    });
+                    let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                }
+            });
+
+            let paths = sanctuary_store::SessionPaths {
+                home_dir: tmp.path().to_path_buf(),
+                session_dir: tmp.path().to_path_buf(),
+                state_dir: tmp.path().to_path_buf(),
+                host_socket: sock_path,
+                runner_socket: tmp.path().join("runner.sock"),
+                output_log: tmp.path().join("output.log"),
+            };
+            let live_state = State {
+                execution: "mixed-seat".into(),
+                epoch: 2,
+                ..Default::default()
+            };
+            let err = stop_for_restart(&paths, "mixed-seat", &live_state, "interactive", "acp")
+                .await
+                .err()
+                .ok_or("expected mixed-version refusal")?;
+            let _ = peer_task.await;
+            assert_eq!(err.0, "reconciliation_required", "peer_code={peer_code}");
+            assert!(err.1.contains("mixed-version"), "peer_code={peer_code}: {}", err.1);
+            assert!(err.1.contains(peer_code), "peer_code={peer_code}: {}", err.1);
+            assert_eq!(
+                req_count.load(std::sync::atomic::Ordering::SeqCst),
+                1,
+                "must NOT retry an unconditional stop after {peer_code}"
+            );
+            let captured = seen_req.lock().map_err(|e| e.to_string())?.clone();
+            assert!(
+                captured.contains("\"require_stop_target_check\":true"),
+                "stop_for_restart must negotiate require_stop_target_check: {captured}"
+            );
+        }
+        Ok(())
     }
 }

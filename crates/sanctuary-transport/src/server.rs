@@ -348,7 +348,14 @@ pub(crate) async fn execute(
         ControlOp::Enqueue => host.op_enqueue(req).await.map(|p| interrupted = p),
         ControlOp::Hold => host.op_fence(false).await,
         ControlOp::Release => host.op_fence(true).await,
-        ControlOp::Stop => match host.op_stop().await {
+        ControlOp::Stop => match host
+            .op_stop_for_target(
+                &req.mode,
+                &req.interactive_backend,
+                req.require_stop_target_check,
+            )
+            .await
+        {
             Ok(r) => {
                 let stopped = r.code == "stopped";
                 runner = Some(r);
@@ -358,7 +365,14 @@ pub(crate) async fn execute(
                     Err(coded("stop_unknown"))
                 }
             }
-            Err(err) if err.code() == "acp_cleanup_failed" => Err(err),
+            Err(err)
+                if matches!(
+                    err.code(),
+                    "acp_cleanup_failed" | "reconciliation_required" | "invalid_request"
+                ) =>
+            {
+                Err(err)
+            }
             Err(_) => Err(coded("stop_unknown")),
         },
         ControlOp::GoalSet => host.op_goal_set_at(req, Some((req.execution.as_str(), req.epoch))),

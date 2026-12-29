@@ -1215,6 +1215,18 @@ pub(crate) fn guard_of(s: &State) -> SessionGuardState {
     }
 }
 
+/// Whether a persisted `stop_requested` latch on `s` (or the prospective stop
+/// state produced by `core::request_stop`) can be cleared by `--resume-stopped`
+/// without violating security or reconciliation latches (`HS-ACP-001`).
+pub(crate) fn is_stop_resumable(s: &State) -> bool {
+    let fence = s.fence.unwrap_or(WireFence::Unknown);
+    !(s.security_stopped
+        || s.input_state == Some(WireInputState::SecurityStop)
+        || fence == WireFence::Unknown
+        || (s.frozen && s.pre_freeze_fence.unwrap_or(fence) == WireFence::Unknown)
+        || s.acp_inflight.is_some())
+}
+
 /// `--resume-stopped`: clears an ordinary persisted `stop` latch so a
 /// restarted seat accepts and delivers notices again. Goals, reminders,
 /// WakeHooks, records and the sequence are untouched; the caller still
@@ -1224,14 +1236,7 @@ pub(crate) fn guard_of(s: &State) -> SessionGuardState {
 /// (`Host::new` refuses others), so the synthetic input state is reset to
 /// `idle`. Returns whether the latch was cleared.
 pub(crate) fn resume_stopped_state(s: &mut State) -> bool {
-    let fence = s.fence.unwrap_or(WireFence::Unknown);
-    if !s.stop_requested
-        || s.security_stopped
-        || s.input_state == Some(WireInputState::SecurityStop)
-        || fence == WireFence::Unknown
-        || (s.frozen && s.pre_freeze_fence.unwrap_or(fence) == WireFence::Unknown)
-        || s.acp_inflight.is_some()
-    {
+    if !s.stop_requested || !is_stop_resumable(s) {
         return false;
     }
     s.stop_requested = false;
@@ -9339,7 +9344,41 @@ impl Host {
 
     /// `stop`: core `request_stop`, stop runner (term -> SIGTERM -> SIGKILL)
     /// and any native PTY or ACP child, then exit the host loop.
+    #[cfg(test)]
     pub(crate) async fn op_stop(&self) -> Result<RunnerResponse, TransportError> {
+        self.op_stop_for_target("", "", false).await
+    }
+
+    /// `stop` with optional atomic cross-backend restart compatibility and
+    /// persisted-state guard (`HS-ACP-001`, `HS-ACP-004`). When
+    /// `require_target_check` is true (or `target_mode` / `target_backend` is
+    /// non-empty), validates BOTH on-disk `state.json` integrity via the
+    /// owning `SessionStore` AND target compatibility INSIDE the serialized
+    /// commit transition BEFORE setting `stop_requested` or overwriting disk.
+    pub(crate) async fn op_stop_for_target(
+        &self,
+        target_mode: &str,
+        target_backend: &str,
+        require_target_check: bool,
+    ) -> Result<RunnerResponse, TransportError> {
+        let check_target =
+            require_target_check || !target_mode.is_empty() || !target_backend.is_empty();
+        if check_target {
+            let mode_ok = matches!(target_mode, "interactive" | "headless");
+            let backend_ok = if target_mode == "headless" {
+                target_backend.is_empty()
+            } else {
+                matches!(target_backend, "native" | "tmux" | "acp")
+            };
+            if !mode_ok || !backend_ok {
+                return Err(TransportError::coded(
+                    "invalid_request",
+                    format!(
+                        "invalid stop restart target mode={target_mode:?} backend={target_backend:?}"
+                    ),
+                ));
+            }
+        }
         let lifecycle = self.mode_freeze_lock.lock().await;
         // Publish `acp_retiring = true` atomically ONLY after `request_stop`
         // persists durably so a definite pre-publication `StateWriteFailed`
@@ -9350,6 +9389,30 @@ impl Host {
             .commit_transition(
                 CommitKind::Recoverable,
                 |_, s| {
+                    if check_target {
+                        let persisted = {
+                            let store_guard = lock(&self.store);
+                            let Some(store) = store_guard.as_ref() else {
+                                return Err(coded("host_unavailable"));
+                            };
+                            store.verify_persisted_state_readable().map_err(|err| {
+                                TransportError::coded(
+                                    "reconciliation_required",
+                                    format!("persisted state verification failed ({err})"),
+                                )
+                            })?
+                        };
+                        for candidate in [s as &State, &persisted] {
+                            if let Err((code, why)) = crate::ops::check_state_cross_backend(
+                                target_mode,
+                                target_backend,
+                                candidate,
+                                true,
+                            ) {
+                                return Err(TransportError::coded(code, why));
+                            }
+                        }
+                    }
                     apply_guard(s, core::request_stop(guard_of(s)));
                     Ok(())
                 },
@@ -24905,6 +24968,284 @@ mod tests {
         drop(_wd_runner);
         rhost.close().await;
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir287_atomic_stop_for_target_refuses_both_cross_backend_inflight_directions()
+    -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        // 1. Live ACP inflight turn MUST refuse `op_stop_for_target` for EVERY
+        //    restart target (tmux, headless, AND same-backend `acp` — since
+        //    `resume_stopped_state` refuses to clear `stop_requested` alongside
+        //    `acp_inflight`, `HS-ACP-001` / `HS-ACP-004`)!
+        let mut cfg1 = HostConfig::for_session(dir.path(), "dir287-atomic-acp")?;
+        cfg1.mode = WireMode::Interactive;
+        cfg1.interactive_backend = WireInteractiveBackend::Acp;
+        let host1 = open_host_with_cfg(cfg1.clone())?;
+        set_state(&host1, |s| {
+            s.pending_interactive.make_mut().push(InteractiveQueueItem {
+                id: "acp-1".into(),
+                rev: 1,
+                source: "human".into(),
+                prompt: "hello".into(),
+                ..InteractiveQueueItem::default()
+            });
+            s.acp_inflight = Some(AcpInflightTurn {
+                item_id: "acp-1".into(),
+                item_rev: 1,
+                source: "human".into(),
+                acp_session_id: "sid-atomic".into(),
+                rpc_id: 7,
+                started_at: String::new(),
+            });
+        })?;
+        for (m, b) in [
+            ("interactive", "tmux"),
+            ("headless", ""),
+            ("interactive", "acp"),
+        ] {
+            let err = host1
+                .op_stop_for_target(m, b, true)
+                .await
+                .err()
+                .ok_or_else(|| format!("expected reconciliation_required for ACP -> ({m}, {b})"))?;
+            assert_eq!(err.code(), "reconciliation_required");
+            assert!(
+                !host1.snapshot().stop_requested,
+                "refused stop ({m}, {b}) must leave stop_requested=false"
+            );
+        }
+        // Clear `acp_inflight` (idle seat): same-backend ACP stop succeeds cleanly,
+        // AND reopening with `resume_stopped = true` clears the stop latch & reaches `open`!
+        set_state(&host1, |s| {
+            s.acp_inflight = None;
+        })?;
+        let ok_acp = host1.op_stop_for_target("interactive", "acp", true).await?;
+        assert_eq!(ok_acp.code, "stopped");
+        host1.close().await;
+        let mut cfg1_reopen = cfg1;
+        cfg1_reopen.resume_stopped = true;
+        let host1_reopened = open_host_with_cfg(cfg1_reopen)?;
+        let reopened_snap = host1_reopened.snapshot();
+        assert!(!reopened_snap.stop_requested, "reopened ACP seat must clear stop_requested");
+        assert_eq!(reopened_snap.fence, Some(WireFence::Open));
+        host1_reopened.close().await;
+
+        // 2. Live PTY pending submit MUST refuse `op_stop_for_target("interactive", "acp")`
+        //    atomically without stopping the host, while same-backend `"native"` succeeds!
+        let mut cfg2 = HostConfig::for_session(dir.path(), "dir287-atomic-pty")?;
+        cfg2.mode = WireMode::Interactive;
+        cfg2.interactive_backend = WireInteractiveBackend::Native;
+        let host2 = open_host_with_cfg(cfg2)?;
+        set_state(&host2, |s| {
+            s.pending_pty_submit = Some(PendingPtySubmit {
+                token: 1,
+                items: vec![PendingPtySubmitItem {
+                    id: "pty-1".into(),
+                    rev: 1,
+                    ..Default::default()
+                }],
+                phase: PendingSubmitPhase::Submit,
+                ..Default::default()
+            });
+        })?;
+        let err_acp = host2
+            .op_stop_for_target("interactive", "acp", true)
+            .await
+            .err()
+            .ok_or("expected reconciliation_required for PTY -> ACP")?;
+        assert_eq!(err_acp.code(), "reconciliation_required");
+        assert!(!host2.snapshot().stop_requested, "refused PTY->ACP stop must leave host live");
+        let ok_native = host2.op_stop_for_target("interactive", "native", true).await?;
+        assert_eq!(ok_native.code, "stopped");
+        host2.close().await;
+
+        // 3. Live idle host with tampered `{}` / oversized / deleted on-disk `state.json`
+        //    MUST refuse `op_stop_for_target` with `reconciliation_required` WITHOUT
+        //    overwriting the corrupt on-disk evidence (`HS-ACP-001` Gate-2 R2 P1 #2)!
+        let mut cfg3 = HostConfig::for_session(dir.path(), "dir287-corrupt-live")?;
+        cfg3.mode = WireMode::Interactive;
+        cfg3.interactive_backend = WireInteractiveBackend::Native;
+        let state_file = cfg3.state_dir.join("state.json");
+        let host3 = open_host_with_cfg(cfg3)?;
+        // 3a. Tampered `{}` snapshot
+        std::fs::write(&state_file, b"{}")?;
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600))?;
+        let err_c = host3
+            .op_stop_for_target("interactive", "acp", true)
+            .await
+            .err()
+            .ok_or("expected reconciliation_required for corrupt live state.json")?;
+        assert_eq!(err_c.code(), "reconciliation_required");
+        assert!(!host3.snapshot().stop_requested);
+        assert_eq!(
+            std::fs::read(&state_file)?,
+            b"{}",
+            "refused stop must NOT overwrite corrupt on-disk state.json"
+        );
+        // 3b. Oversized (> 65,536 B) snapshot
+        let big = vec![b' '; sanctuary_wire::MAX_FRAME_BYTES + 1];
+        std::fs::write(&state_file, &big)?;
+        std::fs::set_permissions(&state_file, std::fs::Permissions::from_mode(0o600))?;
+        let err_big = host3
+            .op_stop_for_target("interactive", "acp", true)
+            .await
+            .err()
+            .ok_or("expected reconciliation_required for oversized live state.json")?;
+        assert_eq!(err_big.code(), "reconciliation_required");
+        assert_eq!(std::fs::read(&state_file)?.len(), big.len());
+        // 3c. Deleted snapshot
+        std::fs::remove_file(&state_file)?;
+        let err_del = host3
+            .op_stop_for_target("interactive", "acp", true)
+            .await
+            .err()
+            .ok_or("expected reconciliation_required for missing live state.json")?;
+        assert_eq!(err_del.code(), "reconciliation_required");
+        assert!(!state_file.exists());
+        host3.close().await;
+
+        // 4. Divergent, structurally valid on-disk `state.json` containing
+        //    `pending_pty_submit` or `acp_inflight` absent from memory MUST be
+        //    refused atomically without overwriting the persisted marker
+        //    (`HS-ACP-001` Gate-2 R3 P1-1)!
+        let mut cfg4 = HostConfig::for_session(dir.path(), "dir287-divergent-disk")?;
+        cfg4.mode = WireMode::Interactive;
+        cfg4.interactive_backend = WireInteractiveBackend::Native;
+        let state_file4 = cfg4.state_dir.join("state.json");
+        let host4 = open_host_with_cfg(cfg4)?;
+        let mut disk_pty = host4.snapshot();
+        disk_pty.pending_pty_submit = Some(PendingPtySubmit {
+            token: 9,
+            items: vec![PendingPtySubmitItem {
+                id: "disk-pty-1".into(),
+                rev: 1,
+                ..Default::default()
+            }],
+            phase: PendingSubmitPhase::Submit,
+            ..Default::default()
+        });
+        let raw_disk_pty = serde_json::to_vec(&disk_pty)?;
+        std::fs::write(&state_file4, &raw_disk_pty)?;
+        std::fs::set_permissions(&state_file4, std::fs::Permissions::from_mode(0o600))?;
+        let err_div_pty = host4
+            .op_stop_for_target("interactive", "acp", true)
+            .await
+            .err()
+            .ok_or("expected reconciliation_required for divergent disk pending_pty_submit")?;
+        assert_eq!(err_div_pty.code(), "reconciliation_required");
+        assert!(!host4.snapshot().stop_requested);
+        assert_eq!(
+            std::fs::read(&state_file4)?,
+            raw_disk_pty,
+            "refused stop must preserve valid on-disk pending_pty_submit"
+        );
+
+        let mut disk_acp = host4.snapshot();
+        disk_acp.pending_interactive.make_mut().push(InteractiveQueueItem {
+            id: "disk-acp-1".into(),
+            rev: 1,
+            source: "human".into(),
+            prompt: "hi".into(),
+            ..InteractiveQueueItem::default()
+        });
+        disk_acp.acp_inflight = Some(AcpInflightTurn {
+            item_id: "disk-acp-1".into(),
+            item_rev: 1,
+            source: "human".into(),
+            acp_session_id: "sid-disk".into(),
+            rpc_id: 3,
+            started_at: String::new(),
+        });
+        let raw_disk_acp = serde_json::to_vec(&disk_acp)?;
+        std::fs::write(&state_file4, &raw_disk_acp)?;
+        std::fs::set_permissions(&state_file4, std::fs::Permissions::from_mode(0o600))?;
+        for (m, b) in [("interactive", "acp"), ("interactive", "tmux")] {
+            let err_div_acp = host4
+                .op_stop_for_target(m, b, true)
+                .await
+                .err()
+                .ok_or("expected reconciliation_required for divergent disk acp_inflight")?;
+            assert_eq!(err_div_acp.code(), "reconciliation_required");
+            assert!(!host4.snapshot().stop_requested);
+            assert_eq!(std::fs::read(&state_file4)?, raw_disk_acp);
+        }
+        host4.close().await;
+
+        // 5. Targeted ACP restart MUST refuse non-resumable security and fence
+        //    latches BEFORE persisting `stop_requested` (`HS-ACP-001` R3 P1-3),
+        //    while allowing a frozen seat whose `pre_freeze_fence` is `Open`!
+        let mut cfg5 = HostConfig::for_session(dir.path(), "dir287-non-resumable")?;
+        cfg5.mode = WireMode::Interactive;
+        cfg5.interactive_backend = WireInteractiveBackend::Acp;
+        let host5 = open_host_with_cfg(cfg5)?;
+        for (label, mutate) in [
+            (
+                "input_state=security_stop",
+                Box::new(|s: &mut State| {
+                    s.security_stopped = true;
+                    s.input_state = Some(WireInputState::SecurityStop);
+                    s.fence = Some(WireFence::Open);
+                    s.frozen = false;
+                    s.pre_freeze_fence = None;
+                }) as Box<dyn Fn(&mut State)>,
+            ),
+            (
+                "security_stopped=true",
+                Box::new(|s: &mut State| {
+                    s.security_stopped = true;
+                    s.input_state = Some(WireInputState::Idle);
+                    s.fence = Some(WireFence::Held);
+                    s.frozen = false;
+                    s.pre_freeze_fence = None;
+                }),
+            ),
+            (
+                "fence=unknown",
+                Box::new(|s: &mut State| {
+                    s.security_stopped = false;
+                    s.input_state = Some(WireInputState::Idle);
+                    s.fence = Some(WireFence::Unknown);
+                    s.frozen = false;
+                    s.pre_freeze_fence = None;
+                }),
+            ),
+            (
+                "frozen_unknown_pre_freeze_fence",
+                Box::new(|s: &mut State| {
+                    s.security_stopped = false;
+                    s.input_state = Some(WireInputState::Idle);
+                    s.fence = Some(WireFence::Held);
+                    s.frozen = true;
+                    s.pre_freeze_fence = Some(WireFence::Unknown);
+                }),
+            ),
+        ] {
+            set_state(&host5, |s| mutate(s))?;
+            let err_nr = host5
+                .op_stop_for_target("interactive", "acp", true)
+                .await
+                .err()
+                .ok_or_else(|| format!("expected reconciliation_required for {label}"))?;
+            assert_eq!(err_nr.code(), "reconciliation_required", "{label}");
+            assert!(
+                !host5.snapshot().stop_requested,
+                "{label}: refused stop must not set stop_requested"
+            );
+        }
+        // Positive control: frozen with `pre_freeze_fence == Open` IS resumable!
+        set_state(&host5, |s| {
+            s.security_stopped = false;
+            s.input_state = Some(WireInputState::Idle);
+            s.fence = Some(WireFence::Held);
+            s.frozen = true;
+            s.pre_freeze_fence = Some(WireFence::Open);
+        })?;
+        let ok_frozen = host5.op_stop_for_target("interactive", "acp", true).await?;
+        assert_eq!(ok_frozen.code, "stopped");
+        host5.close().await;
         Ok(())
     }
 }

@@ -792,14 +792,7 @@ async fn plan_up(f: &Flags, home_dir: &std::path::Path, dry_run: bool, fresh: bo
         tag: f.optional("tag"),
         backend: f
             .optional("backend")
-            .map(|b| {
-                let parsed =
-                    enum_flag::<WireInteractiveBackend>(&b, "unsupported_interactive_backend")?;
-                if parsed == WireInteractiveBackend::Acp {
-                    return Err(CliError::args("unsupported_interactive_backend"));
-                }
-                Ok(parsed)
-            })
+            .map(|b| enum_flag::<WireInteractiveBackend>(&b, "unsupported_interactive_backend"))
             .transpose()?,
         restart: f.boolean("restart", false),
         fresh,
