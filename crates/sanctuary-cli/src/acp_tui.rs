@@ -13,6 +13,10 @@
 pub use crate::ui_theme::ColorProfile;
 use crate::{
     CliError, Result,
+    local_media::{
+        LOCAL_IMAGE_LOAD_TIMEOUT, LocalImageError, LocalImageLoader, StagedLocalImage,
+        detect_pasted_image_path, parse_attach_path_arg,
+    },
     runtime_usage::{RuntimeUsageOutcome, fetch_runtime_usage, format_runtime_usage_lines},
     terminal::{
         AttachExitReason, DetachFilter, InputReader, Osc7501Emitter, Osc7501Mode, RawTerminal,
@@ -25,10 +29,14 @@ use crate::{
 };
 use sanctuary_transport::ControlClient;
 use sanctuary_wire::{
-    AcpAttachEvent, AcpPromoteQueuedSubmit, AcpPromptSubmit, AcpSetModelSubmit, AttachFrame,
-    ModelOption, QueuedPromptPreview, SlashCommand, TerminalSanitizer, TurnUsage, WireInputState,
-    encode_acp_promote_frame, encode_acp_prompt_frame, encode_acp_set_model_frame,
-    sanitize_terminal_text, validate_acp_model_id,
+    AcpAttachEvent, AcpAttachmentSummary, AcpImageAttachment, AcpMediaAbort, AcpMediaBegin,
+    AcpMediaChunk, AcpMediaEnd, AcpPromoteQueuedSubmit, AcpPromptSubmit, AcpSetModelSubmit,
+    AttachFrame, MAX_ACP_IMAGE_BYTES, MAX_ACP_MEDIA_CHUNK_BYTES, MAX_ACP_TURN_IMAGE_BYTES,
+    MAX_ACP_TURN_IMAGES, ModelOption, QueuedPromptPreview, SlashCommand, TerminalSanitizer,
+    TurnUsage, WireInputState, encode_acp_media_abort_frame, encode_acp_media_begin_frame,
+    encode_acp_media_chunk_frame, encode_acp_media_end_frame, encode_acp_promote_frame,
+    encode_acp_prompt_frame, encode_acp_set_model_frame, interactive_attachment_accounting_bytes,
+    sanitize_terminal_text, validate_acp_media_id, validate_acp_model_id,
 };
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -62,6 +70,48 @@ const SPINNER_ASCII: [&str; 4] = ["|", "/", "-", "\\"];
 pub enum TuiAction {
     SendFrame(AttachFrame),
     FetchRuntimeUsage { req_id: u64 },
+    LoadLocalImage {
+        load_gen: u64,
+        path: String,
+        max_remaining_bytes: usize,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum UploadPhase {
+    WaitingBegin {
+        req_id: String,
+        upload_id: String,
+    },
+    WaitingChunk {
+        req_id: String,
+        upload_id: String,
+        media_id: String,
+        next_seq: u32,
+        total_chunks: u32,
+    },
+    WaitingEnd {
+        req_id: String,
+        upload_id: String,
+        media_id: String,
+    },
+    Aborting {
+        req_id: String,
+        upload_id: String,
+        remaining_abort_upload_ids: Vec<String>,
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct PendingMediaUpload {
+    composer_rev: u64,
+    text: String,
+    attachments: Vec<StagedLocalImage>,
+    current_idx: usize,
+    staged_media_ids: Vec<String>,
+    staged_upload_ids: Vec<String>,
+    phase: UploadPhase,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -85,6 +135,7 @@ enum TranscriptEntry {
         is_human: bool,
         badge: String,
         text: String,
+        attachments: Vec<AcpAttachmentSummary>,
     },
     Thought {
         turn_id: String,
@@ -169,6 +220,7 @@ struct LayoutGeometry {
     has_spinner_row: bool,
     has_warning_row: bool,
     queued_rows: usize,
+    has_attachment_row: bool,
     has_rules: bool,
     input_rows: usize,
     has_middle_rule: bool,
@@ -245,6 +297,11 @@ pub struct AcpTuiState {
     ui_theme: UiTheme,
     acp_v2: bool,
     daemon_supports_promote_queued: bool,
+    daemon_supports_image_attachments: bool,
+    agent_supports_images: bool,
+    max_image_bytes: usize,
+    max_turn_images: usize,
+    max_turn_image_bytes: usize,
     acp_session_id: String,
     current_model: String,
     available_models: Vec<ModelOption>,
@@ -293,10 +350,18 @@ pub struct AcpTuiState {
     cursor: usize,
     preferred_cursor_col: Option<usize>,
     input_scroll_row: usize,
-    draft_rev: u64,
+    composer_rev: u64,
+    composer_attachments: Vec<StagedLocalImage>,
+    image_load_seq: u64,
+    image_loader_busy: bool,
+    image_load_expected_gen: Option<u64>,
+    image_loader_poisoned: bool,
+    pending_paste_fallback: Option<(u64, String, usize)>,
+    pending_upload: Option<PendingMediaUpload>,
     req_seq: u64,
     model_info_rev: u64,
     pending_submit: Option<(String, u64)>,
+    pending_submit_upload_ids: Vec<String>,
     pending_model_req: Option<(String, u64)>,
     pending_promote_req: Option<String>,
     usage_req_seq: u64,
@@ -334,6 +399,11 @@ impl AcpTuiState {
             ui_theme,
             acp_v2: true,
             daemon_supports_promote_queued: false,
+            daemon_supports_image_attachments: false,
+            agent_supports_images: false,
+            max_image_bytes: MAX_ACP_IMAGE_BYTES,
+            max_turn_images: MAX_ACP_TURN_IMAGES,
+            max_turn_image_bytes: MAX_ACP_TURN_IMAGE_BYTES,
             acp_session_id: String::new(),
             current_model: String::new(),
             available_models: Vec::new(),
@@ -380,10 +450,18 @@ impl AcpTuiState {
             cursor: 0,
             preferred_cursor_col: None,
             input_scroll_row: 0,
-            draft_rev: 0,
+            composer_rev: 0,
+            composer_attachments: Vec::new(),
+            image_load_seq: 0,
+            image_loader_busy: false,
+            image_load_expected_gen: None,
+            image_loader_poisoned: false,
+            pending_paste_fallback: None,
+            pending_upload: None,
             req_seq: 0,
             model_info_rev: 0,
             pending_submit: None,
+            pending_submit_upload_ids: Vec::new(),
             pending_model_req: None,
             pending_promote_req: None,
             usage_req_seq: 0,
@@ -448,7 +526,61 @@ impl AcpTuiState {
     }
 
     pub fn draft_rev(&self) -> u64 {
-        self.draft_rev
+        self.composer_rev
+    }
+
+    pub fn composer_rev(&self) -> u64 {
+        self.composer_rev
+    }
+
+    pub fn composer_attachments(&self) -> &[StagedLocalImage] {
+        &self.composer_attachments
+    }
+
+    pub fn is_uploading_media(&self) -> bool {
+        self.pending_upload.is_some()
+    }
+
+    pub fn is_image_load_inflight(&self) -> bool {
+        self.image_load_expected_gen.is_some()
+    }
+
+    pub fn daemon_supports_image_attachments(&self) -> bool {
+        self.daemon_supports_image_attachments
+    }
+
+    pub fn agent_supports_images(&self) -> bool {
+        self.agent_supports_images
+    }
+
+    fn effective_max_image_bytes(&self) -> usize {
+        if self.max_image_bytes == 0 {
+            MAX_ACP_IMAGE_BYTES
+        } else {
+            self.max_image_bytes.min(MAX_ACP_IMAGE_BYTES)
+        }
+    }
+
+    fn effective_max_turn_images(&self) -> usize {
+        if self.max_turn_images == 0 {
+            MAX_ACP_TURN_IMAGES
+        } else {
+            self.max_turn_images.min(MAX_ACP_TURN_IMAGES)
+        }
+    }
+
+    fn effective_max_turn_image_bytes(&self) -> usize {
+        if self.max_turn_image_bytes == 0 {
+            MAX_ACP_TURN_IMAGE_BYTES
+        } else {
+            self.max_turn_image_bytes.min(MAX_ACP_TURN_IMAGE_BYTES)
+        }
+    }
+
+    fn composer_attachments_bytes(&self) -> usize {
+        self.composer_attachments
+            .iter()
+            .fold(0usize, |acc, img| acc.saturating_add(img.byte_len as usize))
     }
 
     pub fn scroll_offset(&self) -> usize {
@@ -562,8 +694,17 @@ impl AcpTuiState {
                 turn_id,
                 badge,
                 text,
+                attachments,
                 ..
-            } => turn_id.len() + badge.len() + text.len(),
+            } => {
+                turn_id.len()
+                    + badge.len()
+                    + text.len()
+                    + attachments
+                        .iter()
+                        .map(|a| a.name.len() + a.mime_type.len() + 16)
+                        .sum::<usize>()
+            }
             TranscriptEntry::Thought { turn_id, text, .. } => turn_id.len() + text.len(),
             TranscriptEntry::Assistant { turn_id, lines } => {
                 turn_id.len()
@@ -881,20 +1022,30 @@ impl AcpTuiState {
     }
 
     pub fn apply_event(&mut self, event: AcpAttachEvent) {
-        self.apply_event_at(event, Instant::now());
+        let _ = self.apply_event_with_actions(event, Instant::now(), current_unix_secs());
     }
 
     /// Applies one server-sent `AcpAttachEvent` at deterministic monotonic
-    /// timestamp `now`. NEVER touches `self.draft` unless a matching
-    /// `PromptAck { accepted: true, req_id }` matches `(req_id, draft_rev)`.
+    /// timestamp `now`. NEVER touches `self.draft` or `self.composer_attachments`
+    /// unless a matching `PromptAck { accepted: true, req_id }` matches
+    /// `(req_id, composer_rev)`.
     pub fn apply_event_at(&mut self, event: AcpAttachEvent, now: Instant) {
-        let unix_secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
-        self.apply_event_with_clock(event, now, unix_secs);
+        let _ = self.apply_event_with_actions(event, now, current_unix_secs());
     }
 
     pub fn apply_event_with_clock(&mut self, event: AcpAttachEvent, now: Instant, unix_secs: u64) {
+        let _ = self.apply_event_with_actions(event, now, unix_secs);
+    }
+
+    /// Applies one server-sent `AcpAttachEvent` and returns any protocol follow-up
+    /// actions (e.g. next Stop-and-Wait media upload chunk/end/abort/prompt frame).
+    pub fn apply_event_with_actions(
+        &mut self,
+        event: AcpAttachEvent,
+        now: Instant,
+        unix_secs: u64,
+    ) -> Vec<TuiAction> {
+        let mut actions = Vec::new();
         match event {
             AcpAttachEvent::ReplayEnd {
                 input_state,
@@ -994,6 +1145,7 @@ impl AcpTuiState {
                 source,
                 text,
                 continuation,
+                attachments,
                 ..
             } => {
                 let is_human = source == "human";
@@ -1023,11 +1175,25 @@ impl AcpTuiState {
                     self.enforce_display_budget();
                     self.transcript_rev = self.transcript_rev.wrapping_add(1);
                 } else {
+                    let clean_attachments = if continuation {
+                        Vec::new()
+                    } else {
+                        attachments
+                            .into_iter()
+                            .take(MAX_ACP_TURN_IMAGES)
+                            .map(|a| AcpAttachmentSummary {
+                                name: sanitize_terminal_text(&a.name, true),
+                                mime_type: sanitize_terminal_text(&a.mime_type, true),
+                                byte_len: a.byte_len,
+                            })
+                            .collect()
+                    };
                     self.push_entry(TranscriptEntry::TurnStart {
                         turn_id,
                         is_human,
                         badge,
                         text: clean,
+                        attachments: clean_attachments,
                     });
                 }
             }
@@ -1042,7 +1208,7 @@ impl AcpTuiState {
                 }
                 let clean = self.thought_sanitizer.push(&text);
                 if clean.is_empty() {
-                    return;
+                    return actions;
                 }
                 if let Some(TranscriptEntry::Thought {
                     turn_id: prev_id,
@@ -1074,7 +1240,7 @@ impl AcpTuiState {
                     self.set_turn_phase(&turn_id, TurnPhase::Responding, now);
                 }
                 if text.is_empty() {
-                    return;
+                    return actions;
                 }
                 self.append_assistant_text(&turn_id, &text);
             }
@@ -1275,10 +1441,53 @@ impl AcpTuiState {
             }
             AcpAttachEvent::Capabilities {
                 supports_promote_queued,
+                supports_image_attachments,
+                agent_supports_images,
+                max_image_bytes,
+                max_turn_images,
+                max_turn_image_bytes,
                 ..
             } => {
                 self.daemon_supports_promote_queued = supports_promote_queued;
+                self.daemon_supports_image_attachments = supports_image_attachments;
+                self.agent_supports_images = agent_supports_images;
+                self.max_image_bytes = if max_image_bytes == 0 {
+                    MAX_ACP_IMAGE_BYTES
+                } else {
+                    (max_image_bytes as usize).min(MAX_ACP_IMAGE_BYTES)
+                };
+                self.max_turn_images = if max_turn_images == 0 {
+                    MAX_ACP_TURN_IMAGES
+                } else {
+                    usize::from(max_turn_images).min(MAX_ACP_TURN_IMAGES)
+                };
+                self.max_turn_image_bytes = if max_turn_image_bytes == 0 {
+                    MAX_ACP_TURN_IMAGE_BYTES
+                } else {
+                    (max_turn_image_bytes as usize).min(MAX_ACP_TURN_IMAGE_BYTES)
+                };
                 self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+            }
+            AcpAttachEvent::MediaAck {
+                req_id,
+                upload_id,
+                phase,
+                accepted,
+                media_id,
+                code,
+                detail,
+                ..
+            } => {
+                self.handle_media_ack(
+                    &req_id,
+                    &upload_id,
+                    &phase,
+                    accepted,
+                    &media_id,
+                    &code,
+                    &detail,
+                    &mut actions,
+                );
             }
             AcpAttachEvent::QueueSnapshot {
                 version,
@@ -1289,7 +1498,7 @@ impl AcpTuiState {
                 ..
             } => {
                 if self.queue_snapshot_version > 0 && version <= self.queue_snapshot_version {
-                    return;
+                    return actions;
                 }
                 self.queue_snapshot_version = version;
                 self.queued_total = total_queued;
@@ -1318,7 +1527,7 @@ impl AcpTuiState {
                 ..
             } => {
                 if self.pending_promote_req.as_deref() != Some(req_id.as_str()) {
-                    return;
+                    return actions;
                 }
                 self.pending_promote_req = None;
                 if accepted {
@@ -1405,10 +1614,12 @@ impl AcpTuiState {
                 {
                     let submitted_rev = *submitted_rev;
                     self.pending_submit = None;
+                    self.pending_submit_upload_ids.clear();
                     if accepted {
-                        if self.draft_rev == submitted_rev {
+                        if self.composer_rev == submitted_rev {
                             self.draft.clear();
                             self.cursor = 0;
+                            self.composer_attachments.clear();
                             self.preferred_cursor_col = None;
                             self.input_scroll_row = 0;
                             self.slash_popup_dismissed = false;
@@ -1417,13 +1628,20 @@ impl AcpTuiState {
                     } else {
                         let clean_code = sanitize_terminal_text(&code, true);
                         let clean_detail = sanitize_terminal_text(&detail, true);
-                        let msg = if clean_detail.is_empty() {
+                        let msg = if clean_code == "host_storage_unavailable" {
+                            if clean_detail.is_empty() {
+                                "host storage unavailable; recovery required".to_owned()
+                            } else {
+                                format!("host storage unavailable ({clean_detail}); recovery required")
+                            }
+                        } else if clean_detail.is_empty() {
                             format!("prompt refused: {clean_code}")
                         } else {
                             format!("prompt refused ({clean_code}): {clean_detail}")
                         };
                         self.local_warning = Some(msg);
                     }
+                    self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
                 }
             }
             AcpAttachEvent::SetModelAck {
@@ -1437,10 +1655,10 @@ impl AcpTuiState {
                 // Correlate strictly with the in-flight `pending_model_req`, and
                 // keep newer authoritative `ModelInfo` updates authoritative (`DIR-259`).
                 let Some((pending_id, sent_model_rev)) = self.pending_model_req.as_ref() else {
-                    return;
+                    return actions;
                 };
                 if *pending_id != req_id {
-                    return;
+                    return actions;
                 }
                 let sent_model_rev = *sent_model_rev;
                 self.pending_model_req = None;
@@ -1469,6 +1687,7 @@ impl AcpTuiState {
                 }
             }
         }
+        actions
     }
 
     /// Feeds raw terminal input bytes through pre-`DetachFilter` streaming
@@ -1659,7 +1878,7 @@ impl AcpTuiState {
                     let body = self.paste_buf[..body_len].to_vec();
                     self.paste_buf.clear();
                     self.input_mode = InputMode::Ground;
-                    self.insert_pasted_bytes(&body);
+                    self.insert_pasted_bytes(&body, actions);
                 } else if self.paste_buf.len() >= MAX_PASTE_BUFFER_BYTES {
                     let keep = self.paste_buf.len().min(PASTE_END_SEQ.len());
                     self.paste_tail.clear();
@@ -1732,13 +1951,28 @@ impl AcpTuiState {
                     }
                     // Ctrl+J (`LF`, 0x0a): insert literal newline into multi-line composer (`DIR-264`)
                     b'\n' => self.insert_char('\n'),
-                    // Ctrl-C: close open popup -> clear draft -> cancel active turn
+                    // Ctrl-C: close open popup -> abort active media upload -> clear draft/attachments -> cancel active turn
                     0x03 => {
                         if self.dismiss_popup() {
                             return;
                         }
-                        if !self.draft.is_empty() {
+                        if self.pending_upload.is_some() {
+                            self.abort_active_upload(
+                                "image upload cancelled (draft & attachments preserved)",
+                                actions,
+                            );
+                            return;
+                        }
+                        if !self.draft.is_empty()
+                            || !self.composer_attachments.is_empty()
+                            || self.image_load_expected_gen.is_some()
+                        {
                             self.clear_draft_state();
+                            self.composer_attachments.clear();
+                            self.image_load_expected_gen = None;
+                            self.pending_paste_fallback = None;
+                            self.composer_rev = self.composer_rev.wrapping_add(1);
+                            self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
                         } else {
                             actions.push(TuiAction::SendFrame(AttachFrame {
                                 kind: "cancel".to_owned(),
@@ -1772,8 +2006,10 @@ impl AcpTuiState {
                     // Ctrl-K: kill to end of draft
                     0x0b => {
                         if self.cursor < self.draft.len() {
+                            let old_len = self.draft.len();
                             self.draft.truncate(self.cursor);
-                            self.draft_rev = self.draft_rev.wrapping_add(1);
+                            self.adjust_pending_paste_on_delete(self.cursor, old_len);
+                            self.composer_rev = self.composer_rev.wrapping_add(1);
                             self.preferred_cursor_col = None;
                             self.local_warning = None;
                             self.slash_popup_dismissed = false;
@@ -1861,11 +2097,27 @@ impl AcpTuiState {
             }
         }
         self.input_mode = InputMode::Ground;
-        if !self.dismiss_popup() && self.has_active_turn() {
-            actions.push(TuiAction::SendFrame(AttachFrame {
-                kind: "cancel".to_owned(),
-                ..AttachFrame::default()
-            }));
+        if !self.dismiss_popup() {
+            if self.pending_upload.is_some() {
+                self.abort_active_upload(
+                    "image upload cancelled (draft & attachments preserved)",
+                    &mut actions,
+                );
+            } else if self.has_active_turn() {
+                actions.push(TuiAction::SendFrame(AttachFrame {
+                    kind: "cancel".to_owned(),
+                    ..AttachFrame::default()
+                }));
+            } else if !self.composer_attachments.is_empty()
+                || self.image_load_expected_gen.is_some()
+            {
+                self.composer_attachments.clear();
+                self.image_load_expected_gen = None;
+                self.pending_paste_fallback = None;
+                self.composer_rev = self.composer_rev.wrapping_add(1);
+                self.local_warning = None;
+                self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+            }
         }
         (actions, false)
     }
@@ -1905,12 +2157,32 @@ impl AcpTuiState {
         actions.push(TuiAction::SendFrame(frame));
     }
 
+    fn adjust_pending_paste_on_insert(&mut self, at: usize, len: usize) {
+        if let Some((_, _, pos)) = self.pending_paste_fallback.as_mut()
+            && at < *pos
+        {
+            *pos = pos.saturating_add(len);
+        }
+    }
+
+    fn adjust_pending_paste_on_delete(&mut self, start: usize, end: usize) {
+        if let Some((_, _, pos)) = self.pending_paste_fallback.as_mut() {
+            if *pos >= end {
+                *pos = pos.saturating_sub(end.saturating_sub(start));
+            } else if *pos > start {
+                *pos = start;
+            }
+        }
+    }
+
     fn clear_draft_state(&mut self) {
+        let old_len = self.draft.len();
         self.draft.clear();
+        self.adjust_pending_paste_on_delete(0, old_len);
         self.cursor = 0;
         self.preferred_cursor_col = None;
         self.input_scroll_row = 0;
-        self.draft_rev = self.draft_rev.wrapping_add(1);
+        self.composer_rev = self.composer_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
     }
@@ -2017,18 +2289,54 @@ impl AcpTuiState {
         if self.cursor > self.draft.len() || !self.draft.is_char_boundary(self.cursor) {
             self.cursor = self.draft.len();
         }
-        self.draft.insert(self.cursor, ch);
+        let insert_at = self.cursor;
+        self.draft.insert(insert_at, ch);
+        self.adjust_pending_paste_on_insert(insert_at, ch.len_utf8());
         self.cursor += ch.len_utf8();
         self.canonicalize_cursor_after_edit();
         self.preferred_cursor_col = None;
-        self.draft_rev = self.draft_rev.wrapping_add(1);
+        self.composer_rev = self.composer_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
         self.slash_selected = 0;
     }
 
-    fn insert_pasted_bytes(&mut self, body: &[u8]) {
+    fn insert_pasted_bytes(&mut self, body: &[u8], actions: &mut Vec<TuiAction>) {
         self.model_popup = None;
+        if let Ok(raw_str) = std::str::from_utf8(body)
+            && let Some(img_path) = detect_pasted_image_path(raw_str)
+        {
+            let explicit_attach_prefix = self.draft.trim() == "/attach";
+            let images_ready =
+                self.acp_v2 && self.daemon_supports_image_attachments && self.agent_supports_images;
+            if explicit_attach_prefix || images_ready {
+                if explicit_attach_prefix {
+                    self.clear_draft_state();
+                }
+                let paste_cursor = self.cursor.min(self.draft.len());
+                if let Some(action) = self.begin_local_image_load(img_path) {
+                    if !explicit_attach_prefix
+                        && let TuiAction::LoadLocalImage { load_gen, .. } = &action
+                    {
+                        self.pending_paste_fallback =
+                            Some((*load_gen, raw_str.to_owned(), paste_cursor));
+                    } else {
+                        self.pending_paste_fallback = None;
+                    }
+                    actions.push(action);
+                }
+                return;
+            }
+        }
+        self.insert_plain_pasted_text(body);
+    }
+
+    fn insert_plain_pasted_text(&mut self, body: &[u8]) {
+        let pos = self.cursor.min(self.draft.len());
+        self.insert_plain_pasted_text_at(body, pos, true);
+    }
+
+    fn insert_plain_pasted_text_at(&mut self, body: &[u8], raw_pos: usize, move_cursor_to_end: bool) {
         let text = String::from_utf8_lossy(body);
         let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
         if normalized.is_empty() {
@@ -2040,15 +2348,21 @@ impl AcpTuiState {
         } else {
             (normalized, false)
         };
-        if self.cursor > self.draft.len() || !self.draft.is_char_boundary(self.cursor) {
-            self.cursor = self.draft.len();
+        let mut insert_at = raw_pos.min(self.draft.len());
+        while insert_at > 0 && !self.draft.is_char_boundary(insert_at) {
+            insert_at -= 1;
         }
         if !to_insert.is_empty() {
-            self.draft.insert_str(self.cursor, &to_insert);
-            self.cursor += to_insert.len();
+            self.draft.insert_str(insert_at, &to_insert);
+            if move_cursor_to_end {
+                self.adjust_pending_paste_on_insert(insert_at, to_insert.len());
+                self.cursor = insert_at + to_insert.len();
+            } else if self.cursor >= insert_at {
+                self.cursor = self.cursor.saturating_add(to_insert.len()).min(self.draft.len());
+            }
             self.canonicalize_cursor_after_edit();
             self.preferred_cursor_col = None;
-            self.draft_rev = self.draft_rev.wrapping_add(1);
+            self.composer_rev = self.composer_rev.wrapping_add(1);
             self.slash_popup_dismissed = false;
         }
         if truncated {
@@ -2111,10 +2425,11 @@ impl AcpTuiState {
             .find(|&b| b < self.cursor)
             .unwrap_or(0);
         self.draft.drain(start..end);
+        self.adjust_pending_paste_on_delete(start, end);
         self.cursor = start;
         self.canonicalize_cursor_after_edit();
         self.preferred_cursor_col = None;
-        self.draft_rev = self.draft_rev.wrapping_add(1);
+        self.composer_rev = self.composer_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
         self.slash_selected = 0;
@@ -2137,10 +2452,11 @@ impl AcpTuiState {
             .find(|&b| b > start)
             .unwrap_or(self.draft.len());
         self.draft.drain(start..end);
+        self.adjust_pending_paste_on_delete(start, end);
         self.cursor = start;
         self.canonicalize_cursor_after_edit();
         self.preferred_cursor_col = None;
-        self.draft_rev = self.draft_rev.wrapping_add(1);
+        self.composer_rev = self.composer_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
     }
@@ -2174,10 +2490,11 @@ impl AcpTuiState {
         }
         let pos = bounds[idx];
         self.draft.drain(pos..end);
+        self.adjust_pending_paste_on_delete(pos, end);
         self.cursor = pos;
         self.canonicalize_cursor_after_edit();
         self.preferred_cursor_col = None;
-        self.draft_rev = self.draft_rev.wrapping_add(1);
+        self.composer_rev = self.composer_rev.wrapping_add(1);
         self.local_warning = None;
         self.slash_popup_dismissed = false;
     }
@@ -2209,6 +2526,16 @@ impl AcpTuiState {
                 name: "model".to_owned(),
                 description: "Select or switch active model".to_owned(),
                 input_hint: "[model_id]".to_owned(),
+            },
+            SlashCommand {
+                name: "attach".to_owned(),
+                description: "Attach a local PNG/JPEG/WebP/GIF image".to_owned(),
+                input_hint: "<path>".to_owned(),
+            },
+            SlashCommand {
+                name: "detach".to_owned(),
+                description: "Remove staged image attachment(s)".to_owned(),
+                input_hint: "[1..N|all]".to_owned(),
             },
             SlashCommand {
                 name: "tasks".to_owned(),
@@ -2265,7 +2592,7 @@ impl AcpTuiState {
             self.draft.push(' ');
         }
         self.cursor = self.draft.len();
-        self.draft_rev = self.draft_rev.wrapping_add(1);
+        self.composer_rev = self.composer_rev.wrapping_add(1);
         self.slash_selected = 0;
         true
     }
@@ -2276,7 +2603,7 @@ impl AcpTuiState {
             if let Some(opt) = self.available_models.get(idx).cloned() {
                 self.draft.clear();
                 self.cursor = 0;
-                self.draft_rev = self.draft_rev.wrapping_add(1);
+                self.composer_rev = self.composer_rev.wrapping_add(1);
                 return self.submit_set_model(&opt.id);
             }
             return None;
@@ -2294,7 +2621,7 @@ impl AcpTuiState {
                 let idx = self.slash_selected.min(slash_matches.len() - 1);
                 self.draft = format!("/{}", slash_matches[idx].name);
                 self.cursor = self.draft.len();
-                self.draft_rev = self.draft_rev.wrapping_add(1);
+                self.composer_rev = self.composer_rev.wrapping_add(1);
             }
         }
 
@@ -2306,10 +2633,57 @@ impl AcpTuiState {
     }
 
     fn try_handle_local_command(&mut self, trimmed: &str) -> Option<Option<TuiAction>> {
+        if trimmed == "/attach" || trimmed.starts_with("/attach ") {
+            let arg = trimmed.strip_prefix("/attach").unwrap_or("").trim();
+            self.clear_draft_state();
+            let parsed = parse_attach_path_arg(arg);
+            if parsed.is_empty() {
+                self.local_warning = Some("usage: /attach <path>".to_owned());
+                return Some(None);
+            }
+            return Some(self.begin_local_image_load(parsed));
+        }
+        if trimmed == "/detach" || trimmed.starts_with("/detach ") {
+            let arg = trimmed.strip_prefix("/detach").unwrap_or("").trim();
+            self.clear_draft_state();
+            if self.pending_upload.is_some() {
+                self.local_warning =
+                    Some("cannot modify attachments while upload is in progress (press Esc to cancel)".to_owned());
+                return Some(None);
+            }
+            if arg.is_empty() || arg.eq_ignore_ascii_case("all") {
+                if self.composer_attachments.is_empty() && self.image_load_expected_gen.is_none() {
+                    self.local_warning = Some("no images attached".to_owned());
+                } else {
+                    self.composer_attachments.clear();
+                    self.image_load_expected_gen = None;
+                    self.pending_paste_fallback = None;
+                    self.composer_rev = self.composer_rev.wrapping_add(1);
+                    self.local_warning = None;
+                    self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+                }
+                return Some(None);
+            }
+            if let Ok(one_based) = arg.parse::<usize>()
+                && one_based >= 1
+                && one_based <= self.composer_attachments.len()
+            {
+                self.composer_attachments.remove(one_based - 1);
+                self.composer_rev = self.composer_rev.wrapping_add(1);
+                self.local_warning = None;
+                self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+                return Some(None);
+            }
+            self.local_warning = Some(format!(
+                "usage: /detach [1..={}|all]",
+                self.composer_attachments.len().max(1)
+            ));
+            return Some(None);
+        }
         if trimmed == "/usage" {
             self.draft.clear();
             self.cursor = 0;
-            self.draft_rev = self.draft_rev.wrapping_add(1);
+            self.composer_rev = self.composer_rev.wrapping_add(1);
             self.local_warning = None;
             let base_text = self.format_local_usage_header();
             if self.usage_cleanup_poisoned {
@@ -2366,7 +2740,7 @@ impl AcpTuiState {
         if trimmed == "/clear" {
             self.draft.clear();
             self.cursor = 0;
-            self.draft_rev = self.draft_rev.wrapping_add(1);
+            self.composer_rev = self.composer_rev.wrapping_add(1);
             self.local_warning = None;
             self.usage_view_gen = self.usage_view_gen.wrapping_add(1);
             self.usage_refresh_queued = None;
@@ -2463,7 +2837,7 @@ impl AcpTuiState {
                 format!("\n  backend: {}", names.join(" "))
             };
             let panel = format!(
-                "Commands: /usage · /model [id] · /tasks [toggle|show|hide] · /clear · /help{extra_cmds}\n  Keys: Enter send · Ctrl+J/Shift+Enter/Alt+Enter newline · Alt+M promote queued · Esc cancel · Ctrl+O expand/collapse · PgUp/PgDn scroll · Ctrl+C clear/cancel · {} detach",
+                "Commands: /usage · /model [id] · /attach <path> · /detach [1..N|all] · /tasks [toggle|show|hide] · /clear · /help{extra_cmds}\n  Keys: Enter send · Ctrl+J/Shift+Enter/Alt+Enter newline · Alt+M promote queued · Esc cancel/clear images · Ctrl+O expand/collapse · PgUp/PgDn scroll · Ctrl+C clear/cancel · {} detach",
                 self.detach_hint
             );
             self.push_entry(TranscriptEntry::SystemNotice {
@@ -2475,7 +2849,7 @@ impl AcpTuiState {
         if trimmed == "/model" {
             self.draft.clear();
             self.cursor = 0;
-            self.draft_rev = self.draft_rev.wrapping_add(1);
+            self.composer_rev = self.composer_rev.wrapping_add(1);
             if !self.acp_v2 {
                 self.local_warning = Some(
                     "model switching requires an ACP v2 daemon (connected to legacy v1 daemon)"
@@ -2516,7 +2890,7 @@ impl AcpTuiState {
             if !self.acp_v2 {
                 self.draft.clear();
                 self.cursor = 0;
-                self.draft_rev = self.draft_rev.wrapping_add(1);
+                self.composer_rev = self.composer_rev.wrapping_add(1);
                 self.local_warning = Some(
                     "model switching requires an ACP v2 daemon (connected to legacy v1 daemon)"
                         .to_owned(),
@@ -2525,7 +2899,7 @@ impl AcpTuiState {
             }
             self.draft.clear();
             self.cursor = 0;
-            self.draft_rev = self.draft_rev.wrapping_add(1);
+            self.composer_rev = self.composer_rev.wrapping_add(1);
             return Some(self.submit_set_model(&model_id));
         }
         None
@@ -2743,41 +3117,751 @@ impl AcpTuiState {
         Some(TuiAction::SendFrame(frame))
     }
 
+    fn begin_local_image_load(&mut self, path: String) -> Option<TuiAction> {
+        if !self.acp_v2
+            || !self.daemon_supports_image_attachments
+            || !self.agent_supports_images
+        {
+            self.local_warning = Some(
+                "acp_image_unsupported: daemon or active agent does not advertise image attachment support"
+                    .to_owned(),
+            );
+            return None;
+        }
+        if self.image_loader_poisoned {
+            self.local_warning = Some(
+                "local image loader unavailable after prior filesystem timeout; reattach to retry"
+                    .to_owned(),
+            );
+            return None;
+        }
+        if self.image_loader_busy {
+            self.local_warning = Some("waiting for previous local image load...".to_owned());
+            return None;
+        }
+        if self.pending_upload.is_some() || self.pending_submit.is_some() {
+            self.local_warning =
+                Some("waiting for previous prompt/upload to complete...".to_owned());
+            return None;
+        }
+        let max_count = self.effective_max_turn_images();
+        if self.composer_attachments.len() >= max_count {
+            self.local_warning = Some(format!(
+                "attachment_too_large: at most {max_count} images per turn"
+            ));
+            return None;
+        }
+        let max_turn_bytes = self.effective_max_turn_image_bytes();
+        let remaining = max_turn_bytes
+            .saturating_sub(self.composer_attachments_bytes())
+            .min(self.effective_max_image_bytes());
+        if remaining == 0 {
+            self.local_warning =
+                Some("attachment_too_large: turn image byte budget is full".to_owned());
+            return None;
+        }
+        self.image_load_seq = self.image_load_seq.wrapping_add(1).max(1);
+        let load_gen = self.image_load_seq;
+        self.image_loader_busy = true;
+        self.image_load_expected_gen = Some(load_gen);
+        self.local_warning = None;
+        self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+        Some(TuiAction::LoadLocalImage {
+            load_gen,
+            path,
+            max_remaining_bytes: remaining,
+        })
+    }
+
+    pub fn apply_local_image_loaded(
+        &mut self,
+        load_gen: u64,
+        result: std::result::Result<StagedLocalImage, LocalImageError>,
+    ) {
+        self.image_loader_busy = false;
+        if self.image_load_expected_gen != Some(load_gen) {
+            return;
+        }
+        self.image_load_expected_gen = None;
+        let paste_fallback = self.pending_paste_fallback.take();
+        match result {
+            Ok(img) => {
+                if !self.acp_v2
+                    || !self.daemon_supports_image_attachments
+                    || !self.agent_supports_images
+                {
+                    self.local_warning = Some(
+                        "acp_image_unsupported: active agent does not support images".to_owned(),
+                    );
+                } else if self.composer_attachments.len() >= self.effective_max_turn_images() {
+                    self.local_warning = Some(format!(
+                        "attachment_too_large: at most {} images per turn",
+                        self.effective_max_turn_images()
+                    ));
+                } else if (img.byte_len as usize) > self.effective_max_image_bytes()
+                    || self
+                        .composer_attachments_bytes()
+                        .saturating_add(img.byte_len as usize)
+                        > self.effective_max_turn_image_bytes()
+                {
+                    self.local_warning =
+                        Some("attachment_too_large: exceeds image size budget".to_owned());
+                } else {
+                    self.composer_attachments.push(img);
+                    self.composer_rev = self.composer_rev.wrapping_add(1);
+                    self.local_warning = None;
+                }
+            }
+            Err(err) => {
+                if err.code == "attachment_not_found"
+                    && let Some((fb_gen, raw_text, paste_cursor)) = paste_fallback
+                    && fb_gen == load_gen
+                {
+                    // Preserve original paste position across intervening typing OR
+                    // cursor movement (`Gate-2 R2 P2-5`); explicit Esc/Ctrl-C cancels
+                    // `image_load_expected_gen` & `pending_paste_fallback` beforehand.
+                    self.insert_plain_pasted_text_at(raw_text.as_bytes(), paste_cursor, false);
+                } else {
+                    let detail = sanitize_terminal_text(&err.detail, true);
+                    self.local_warning = Some(format!("attach failed ({}): {detail}", err.code));
+                }
+            }
+        }
+        self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+    }
+
+    pub fn apply_local_image_timeout(&mut self, load_gen: u64) {
+        self.image_loader_busy = false;
+        self.image_loader_poisoned = true;
+        if self.image_load_expected_gen == Some(load_gen) {
+            self.image_load_expected_gen = None;
+            self.pending_paste_fallback = None;
+            self.local_warning = Some(
+                "attach timed out after 5s (filesystem stalled); loader disabled until reattach"
+                    .to_owned(),
+            );
+        }
+        self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+    }
+
+    /// Handles client writer queue saturation (`Gate-2 P2-4`).
+    /// Returns `true` when the saturated frame belongs to an active or staged
+    /// media upload correlation (so caller MUST terminate the connection to let
+    /// daemon disconnect cleanup reclaim server reservations, rather than
+    /// clearing upload IDs and leaking quota on retry).
+    pub fn on_send_saturated(&mut self, frame_kind: &str) -> bool {
+        let must_disconnect = match frame_kind {
+            "prompt" if !self.pending_submit_upload_ids.is_empty() => {
+                self.local_warning = Some(
+                    "daemon write queue saturated during media submit; disconnecting to clean staged uploads"
+                        .to_owned(),
+                );
+                true
+            }
+            "prompt" => {
+                self.pending_submit = None;
+                self.local_warning = Some(
+                    "daemon write queue saturated; prompt not sent (draft preserved)".to_owned(),
+                );
+                false
+            }
+            "media_begin" | "media_chunk" | "media_end" | "media_abort" => {
+                self.local_warning = Some(
+                    "daemon write queue saturated during media upload; disconnecting to clean staged uploads"
+                        .to_owned(),
+                );
+                true
+            }
+            "set_model" => {
+                self.pending_model_req = None;
+                self.local_warning =
+                    Some("daemon write queue saturated; model switch not sent".to_owned());
+                false
+            }
+            "promote_queued" => {
+                self.pending_promote_req = None;
+                self.local_warning =
+                    Some("daemon write queue saturated; promote not sent".to_owned());
+                false
+            }
+            _ => false,
+        };
+        self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+        must_disconnect
+    }
+
+    /// Collects best-effort `media_abort` frames for any active/staged uploads when
+    /// initiating local detach (`HS-ACP-013`).
+    pub fn take_abort_frames_for_detach(&mut self) -> Vec<AttachFrame> {
+        let mut ids = Vec::new();
+        if let Some(upload) = self.pending_upload.take() {
+            match &upload.phase {
+                UploadPhase::WaitingBegin { upload_id, .. }
+                | UploadPhase::WaitingChunk { upload_id, .. }
+                | UploadPhase::WaitingEnd { upload_id, .. } => {
+                    ids.push(upload_id.clone());
+                }
+                UploadPhase::Aborting {
+                    upload_id,
+                    remaining_abort_upload_ids,
+                    ..
+                } => {
+                    if !upload_id.is_empty() {
+                        ids.push(upload_id.clone());
+                    }
+                    ids.extend(remaining_abort_upload_ids.iter().cloned());
+                }
+            }
+            for id in upload.staged_upload_ids {
+                if !ids.contains(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        for id in self.pending_submit_upload_ids.drain(..) {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        if ids.is_empty() {
+            return Vec::new();
+        }
+        let mut frames = Vec::with_capacity(ids.len());
+        for upload_id in ids {
+            let next_seq = self.req_seq.wrapping_add(1);
+            self.req_seq = next_seq;
+            let abort = AcpMediaAbort {
+                req_id: format!("ma-{next_seq}"),
+                upload_id,
+            };
+            if let Ok(frame) = encode_acp_media_abort_frame(&abort) {
+                frames.push(frame);
+            }
+        }
+        frames
+    }
+
+    fn abort_active_upload(&mut self, reason: &str, actions: &mut Vec<TuiAction>) {
+        let Some(upload) = self.pending_upload.as_mut() else {
+            return;
+        };
+        if matches!(upload.phase, UploadPhase::Aborting { .. }) {
+            return;
+        }
+        let mut ids = Vec::new();
+        match &upload.phase {
+            UploadPhase::WaitingBegin { upload_id, .. }
+            | UploadPhase::WaitingChunk { upload_id, .. }
+            | UploadPhase::WaitingEnd { upload_id, .. } => {
+                ids.push(upload_id.clone());
+            }
+            UploadPhase::Aborting { .. } => return,
+        }
+        for id in &upload.staged_upload_ids {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+        self.begin_abort_remaining(ids, reason.to_owned(), actions);
+    }
+
+    fn begin_abort_remaining(
+        &mut self,
+        mut ids: Vec<String>,
+        reason: String,
+        actions: &mut Vec<TuiAction>,
+    ) {
+        if ids.is_empty() {
+            self.pending_upload = None;
+            self.local_warning = Some(reason);
+            self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+            return;
+        }
+        let first = ids.remove(0);
+        let next_seq = self.req_seq.wrapping_add(1);
+        let req_id = format!("ma-{next_seq}");
+        let abort = AcpMediaAbort {
+            req_id: req_id.clone(),
+            upload_id: first.clone(),
+        };
+        match encode_acp_media_abort_frame(&abort) {
+            Ok(frame) => {
+                self.req_seq = next_seq;
+                if let Some(upload) = self.pending_upload.as_mut() {
+                    upload.phase = UploadPhase::Aborting {
+                        req_id,
+                        upload_id: first,
+                        remaining_abort_upload_ids: ids,
+                        reason,
+                    };
+                }
+                self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+                actions.push(TuiAction::SendFrame(frame));
+            }
+            Err(_) => {
+                self.pending_upload = None;
+                self.local_warning = Some(reason);
+                self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+            }
+        }
+    }
+
+    fn build_media_begin_frame(
+        req_seq: &mut u64,
+        img: &StagedLocalImage,
+        idx: usize,
+    ) -> std::result::Result<(String, String, AttachFrame), &'static str> {
+        let next_seq = req_seq.wrapping_add(1);
+        let req_id = format!("mb-{next_seq}");
+        let upload_id = format!("up-{next_seq}-{idx}");
+        let begin = AcpMediaBegin {
+            req_id: req_id.clone(),
+            upload_id: upload_id.clone(),
+            mime_type: img.mime_type.clone(),
+            byte_len: img.byte_len,
+            sha256: img.sha256.clone(),
+            name: img.name.clone(),
+        };
+        let frame = encode_acp_media_begin_frame(&begin)?;
+        *req_seq = next_seq;
+        Ok((req_id, upload_id, frame))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn handle_media_ack(
+        &mut self,
+        req_id: &str,
+        upload_id: &str,
+        phase: &str,
+        accepted: bool,
+        media_id: &str,
+        code: &str,
+        detail: &str,
+        actions: &mut Vec<TuiAction>,
+    ) {
+        let Some(upload) = self.pending_upload.as_mut() else {
+            return;
+        };
+        let clean_code = sanitize_terminal_text(code, true);
+        let clean_detail = sanitize_terminal_text(detail, true);
+        let fail_msg = if clean_detail.is_empty() {
+            format!("image upload refused ({clean_code})")
+        } else {
+            format!("image upload refused ({clean_code}): {clean_detail}")
+        };
+
+        enum NextStep {
+            Ignore,
+            AbortPrior(String),
+            SendChunk {
+                upload_id: String,
+                media_id: String,
+                seq: u32,
+                total_chunks: u32,
+            },
+            SendEnd {
+                upload_id: String,
+                media_id: String,
+                expected_chunks: u32,
+            },
+            FinishImage {
+                upload_id: String,
+                media_id: String,
+            },
+            ContinueAbort {
+                remaining: Vec<String>,
+                reason: String,
+            },
+        }
+
+        let step = match &upload.phase {
+            UploadPhase::WaitingBegin {
+                req_id: exp_req,
+                upload_id: exp_up,
+            } => {
+                if req_id != exp_req || upload_id != exp_up || phase != "begin" {
+                    NextStep::Ignore
+                } else if !accepted {
+                    NextStep::AbortPrior(fail_msg)
+                } else if validate_acp_media_id(media_id).is_err() {
+                    NextStep::AbortPrior("image upload protocol error (invalid media_id)".to_owned())
+                } else if let Some(img) = upload.attachments.get(upload.current_idx) {
+                    let total_chunks = img.bytes.len().div_ceil(MAX_ACP_MEDIA_CHUNK_BYTES) as u32;
+                    if total_chunks == 0 {
+                        NextStep::AbortPrior("empty image attachment".to_owned())
+                    } else {
+                        NextStep::SendChunk {
+                            upload_id: exp_up.clone(),
+                            media_id: media_id.to_owned(),
+                            seq: 0,
+                            total_chunks,
+                        }
+                    }
+                } else {
+                    NextStep::AbortPrior("missing staged image during upload".to_owned())
+                }
+            }
+            UploadPhase::WaitingChunk {
+                req_id: exp_req,
+                upload_id: exp_up,
+                media_id: exp_mid,
+                next_seq,
+                total_chunks,
+            } => {
+                if req_id != exp_req || upload_id != exp_up || phase != "chunk" {
+                    NextStep::Ignore
+                } else if !accepted {
+                    // Daemon already aborted & unlinked active `upload_id`; abort only prior staged IDs.
+                    NextStep::AbortPrior(fail_msg)
+                } else if *next_seq < *total_chunks {
+                    NextStep::SendChunk {
+                        upload_id: exp_up.clone(),
+                        media_id: exp_mid.clone(),
+                        seq: *next_seq,
+                        total_chunks: *total_chunks,
+                    }
+                } else {
+                    NextStep::SendEnd {
+                        upload_id: exp_up.clone(),
+                        media_id: exp_mid.clone(),
+                        expected_chunks: *total_chunks,
+                    }
+                }
+            }
+            UploadPhase::WaitingEnd {
+                req_id: exp_req,
+                upload_id: exp_up,
+                media_id: exp_mid,
+            } => {
+                if req_id != exp_req || upload_id != exp_up || phase != "end" {
+                    NextStep::Ignore
+                } else if !accepted {
+                    NextStep::AbortPrior(fail_msg)
+                } else {
+                    NextStep::FinishImage {
+                        upload_id: exp_up.clone(),
+                        media_id: exp_mid.clone(),
+                    }
+                }
+            }
+            UploadPhase::Aborting {
+                req_id: exp_req,
+                upload_id: exp_up,
+                remaining_abort_upload_ids,
+                reason,
+            } => {
+                if req_id != exp_req || upload_id != exp_up || phase != "abort" {
+                    NextStep::Ignore
+                } else {
+                    NextStep::ContinueAbort {
+                        remaining: remaining_abort_upload_ids.clone(),
+                        reason: reason.clone(),
+                    }
+                }
+            }
+        };
+
+        match step {
+            NextStep::Ignore => {}
+            NextStep::AbortPrior(reason) => {
+                let staged = self
+                    .pending_upload
+                    .as_ref()
+                    .map(|u| u.staged_upload_ids.clone())
+                    .unwrap_or_default();
+                self.begin_abort_remaining(staged, reason, actions);
+            }
+            NextStep::ContinueAbort { remaining, reason } => {
+                self.begin_abort_remaining(remaining, reason, actions);
+            }
+            NextStep::SendChunk {
+                upload_id,
+                media_id,
+                seq,
+                total_chunks,
+            } => {
+                let Some(upload) = self.pending_upload.as_mut() else {
+                    return;
+                };
+                let Some(img) = upload.attachments.get(upload.current_idx) else {
+                    let staged = upload.staged_upload_ids.clone();
+                    self.begin_abort_remaining(staged, "missing staged image".to_owned(), actions);
+                    return;
+                };
+                let offset = (seq as usize).saturating_mul(MAX_ACP_MEDIA_CHUNK_BYTES);
+                let data_b64 = img.chunk_base64(offset, MAX_ACP_MEDIA_CHUNK_BYTES);
+                let next_req_seq = self.req_seq.wrapping_add(1);
+                let next_req_id = format!("mc-{next_req_seq}");
+                let chunk = AcpMediaChunk {
+                    req_id: next_req_id.clone(),
+                    upload_id: upload_id.clone(),
+                    seq,
+                    data_b64,
+                };
+                match encode_acp_media_chunk_frame(&chunk) {
+                    Ok(frame) => {
+                        self.req_seq = next_req_seq;
+                        upload.phase = UploadPhase::WaitingChunk {
+                            req_id: next_req_id,
+                            upload_id,
+                            media_id,
+                            next_seq: seq + 1,
+                            total_chunks,
+                        };
+                        self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+                        actions.push(TuiAction::SendFrame(frame));
+                    }
+                    Err(err_code) => {
+                        let mut to_abort = vec![upload_id];
+                        to_abort.extend(upload.staged_upload_ids.iter().cloned());
+                        self.begin_abort_remaining(
+                            to_abort,
+                            format!("failed encoding media chunk ({err_code})"),
+                            actions,
+                        );
+                    }
+                }
+            }
+            NextStep::SendEnd {
+                upload_id,
+                media_id,
+                expected_chunks,
+            } => {
+                let Some(upload) = self.pending_upload.as_mut() else {
+                    return;
+                };
+                let next_req_seq = self.req_seq.wrapping_add(1);
+                let next_req_id = format!("me-{next_req_seq}");
+                let end = AcpMediaEnd {
+                    req_id: next_req_id.clone(),
+                    upload_id: upload_id.clone(),
+                    media_id: media_id.clone(),
+                    expected_chunks,
+                };
+                match encode_acp_media_end_frame(&end) {
+                    Ok(frame) => {
+                        self.req_seq = next_req_seq;
+                        upload.phase = UploadPhase::WaitingEnd {
+                            req_id: next_req_id,
+                            upload_id,
+                            media_id,
+                        };
+                        self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+                        actions.push(TuiAction::SendFrame(frame));
+                    }
+                    Err(err_code) => {
+                        let mut to_abort = vec![upload_id];
+                        to_abort.extend(upload.staged_upload_ids.iter().cloned());
+                        self.begin_abort_remaining(
+                            to_abort,
+                            format!("failed encoding media_end ({err_code})"),
+                            actions,
+                        );
+                    }
+                }
+            }
+            NextStep::FinishImage {
+                upload_id,
+                media_id,
+            } => {
+                let Some(upload) = self.pending_upload.as_mut() else {
+                    return;
+                };
+                upload.staged_media_ids.push(media_id);
+                upload.staged_upload_ids.push(upload_id);
+                upload.current_idx += 1;
+                if upload.current_idx < upload.attachments.len() {
+                    let next_idx = upload.current_idx;
+                    let next_img = upload.attachments[next_idx].clone();
+                    match Self::build_media_begin_frame(&mut self.req_seq, &next_img, next_idx) {
+                        Ok((next_req_id, next_upload_id, frame)) => {
+                            upload.phase = UploadPhase::WaitingBegin {
+                                req_id: next_req_id,
+                                upload_id: next_upload_id,
+                            };
+                            self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+                            actions.push(TuiAction::SendFrame(frame));
+                        }
+                        Err(err_code) => {
+                            let staged = upload.staged_upload_ids.clone();
+                            self.begin_abort_remaining(
+                                staged,
+                                format!("failed encoding media_begin ({err_code})"),
+                                actions,
+                            );
+                        }
+                    }
+                } else {
+                    // All attachments finalized — emit final `AcpPromptSubmit`!
+                    let Some(done) = self.pending_upload.take() else {
+                        return;
+                    };
+                    let next_seq = self.req_seq.wrapping_add(1);
+                    let prompt_req_id = format!("tui-{next_seq}");
+                    let submit = AcpPromptSubmit {
+                        req_id: prompt_req_id.clone(),
+                        text: done.text,
+                        media_ids: done.staged_media_ids,
+                    };
+                    match encode_acp_prompt_frame(&submit) {
+                        Ok(frame) => {
+                            self.req_seq = next_seq;
+                            self.pending_submit = Some((prompt_req_id, done.composer_rev));
+                            self.pending_submit_upload_ids = done.staged_upload_ids;
+                            self.local_warning = None;
+                            self.scroll_offset = 0;
+                            self.transcript_rev = self.transcript_rev.wrapping_add(1);
+                            self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
+                            actions.push(TuiAction::SendFrame(frame));
+                        }
+                        Err(err_code) => {
+                            self.pending_upload = Some(PendingMediaUpload {
+                                composer_rev: done.composer_rev,
+                                text: String::new(),
+                                attachments: Vec::new(),
+                                current_idx: 0,
+                                staged_media_ids: Vec::new(),
+                                staged_upload_ids: done.staged_upload_ids.clone(),
+                                phase: UploadPhase::Aborting {
+                                    req_id: String::new(),
+                                    upload_id: String::new(),
+                                    remaining_abort_upload_ids: Vec::new(),
+                                    reason: String::new(),
+                                },
+                            });
+                            self.begin_abort_remaining(
+                                done.staged_upload_ids,
+                                format!("prompt exceeds 64 KiB wire ceiling ({err_code})"),
+                                actions,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn submit_draft(&mut self) -> Option<TuiAction> {
-        if self.pending_submit.is_some() {
+        if self.pending_submit.is_some() || self.pending_upload.is_some() {
             self.local_warning = Some("waiting for previous prompt ack...".to_owned());
             return None;
         }
-        if self.draft.trim().is_empty() {
+        if self.image_load_expected_gen.is_some() {
+            self.local_warning = Some("waiting for image load to finish...".to_owned());
+            return None;
+        }
+        if self.draft.trim().is_empty() && self.composer_attachments.is_empty() {
             self.local_warning = Some("empty prompt".to_owned());
             return None;
         }
-        if HUMAN_SOURCE_LEN.saturating_add(self.draft.len()) > MAX_INTERACTIVE_QUEUE_BYTES {
-            self.local_warning =
-                Some("prompt exceeds 32 KiB interactive queue cap (draft preserved)".to_owned());
-            return None;
-        }
-        let next_seq = self.req_seq.wrapping_add(1);
-        let req_id = format!("tui-{next_seq}");
-        let submit = AcpPromptSubmit {
-            req_id: req_id.clone(),
-            text: self.draft.clone(),
-        };
-        let frame = match encode_acp_prompt_frame(&submit) {
-            Ok(frame) => frame,
-            Err(_) => {
-                self.local_warning = Some(
-                    "prompt exceeds 64 KiB wire frame ceiling after escaping (draft preserved)"
-                        .to_owned(),
-                );
+        if self.composer_attachments.is_empty() {
+            if HUMAN_SOURCE_LEN.saturating_add(self.draft.len()) > MAX_INTERACTIVE_QUEUE_BYTES {
+                self.local_warning =
+                    Some("prompt exceeds 32 KiB interactive queue cap (draft preserved)".to_owned());
                 return None;
             }
+            let next_seq = self.req_seq.wrapping_add(1);
+            let req_id = format!("tui-{next_seq}");
+            let submit = AcpPromptSubmit {
+                req_id: req_id.clone(),
+                text: self.draft.clone(),
+                media_ids: Vec::new(),
+            };
+            let frame = match encode_acp_prompt_frame(&submit) {
+                Ok(frame) => frame,
+                Err(_) => {
+                    self.local_warning = Some(
+                        "prompt exceeds 64 KiB wire frame ceiling after escaping (draft preserved)"
+                            .to_owned(),
+                    );
+                    return None;
+                }
+            };
+            self.req_seq = next_seq;
+            self.pending_submit = Some((req_id, self.composer_rev));
+            self.local_warning = None;
+            self.scroll_offset = 0;
+            self.transcript_rev = self.transcript_rev.wrapping_add(1);
+            return Some(TuiAction::SendFrame(frame));
+        }
+
+        // Image-bearing submission: validate capability, queue accounting, and
+        // prompt frame size BEFORE uploading any bytes!
+        if !self.acp_v2
+            || !self.daemon_supports_image_attachments
+            || !self.agent_supports_images
+        {
+            self.local_warning = Some(
+                "acp_image_unsupported: active agent does not support image attachments (draft & images preserved)"
+                    .to_owned(),
+            );
+            return None;
+        }
+        if self.composer_attachments.len() > self.effective_max_turn_images()
+            || self.composer_attachments_bytes() > self.effective_max_turn_image_bytes()
+        {
+            self.local_warning =
+                Some("attachment_too_large: staged images exceed turn attachment limits".to_owned());
+            return None;
+        }
+        let dummy_media_id = "0".repeat(32);
+        let preview_atts: Vec<AcpImageAttachment> = self
+            .composer_attachments
+            .iter()
+            .map(|img| AcpImageAttachment {
+                media_id: dummy_media_id.clone(),
+                mime_type: img.mime_type.clone(),
+                byte_len: img.byte_len,
+                sha256: img.sha256.clone(),
+                name: img.name.clone(),
+            })
+            .collect();
+        let queue_bytes = HUMAN_SOURCE_LEN
+            .saturating_add(self.draft.len())
+            .saturating_add(interactive_attachment_accounting_bytes(&preview_atts));
+        if queue_bytes > MAX_INTERACTIVE_QUEUE_BYTES {
+            self.local_warning = Some(
+                "prompt + image metadata exceeds 32 KiB interactive queue cap (draft preserved)"
+                    .to_owned(),
+            );
+            return None;
+        }
+        let preview_submit = AcpPromptSubmit {
+            req_id: format!("tui-{}", self.req_seq.wrapping_add(100)),
+            text: self.draft.clone(),
+            media_ids: vec![dummy_media_id; self.composer_attachments.len()],
         };
-        self.req_seq = next_seq;
-        self.pending_submit = Some((req_id, self.draft_rev));
+        if encode_acp_prompt_frame(&preview_submit).is_err() {
+            self.local_warning = Some(
+                "prompt exceeds 64 KiB wire frame ceiling after escaping (draft preserved)"
+                    .to_owned(),
+            );
+            return None;
+        }
+
+        let snapshot_atts = self.composer_attachments.clone();
+        let first_img = &snapshot_atts[0];
+        let (req_id, upload_id, frame) =
+            match Self::build_media_begin_frame(&mut self.req_seq, first_img, 0) {
+                Ok(v) => v,
+                Err(code) => {
+                    self.local_warning = Some(format!("cannot start image upload ({code})"));
+                    return None;
+                }
+            };
+        self.pending_upload = Some(PendingMediaUpload {
+            composer_rev: self.composer_rev,
+            text: self.draft.clone(),
+            attachments: snapshot_atts,
+            current_idx: 0,
+            staged_media_ids: Vec::new(),
+            staged_upload_ids: Vec::new(),
+            phase: UploadPhase::WaitingBegin { req_id, upload_id },
+        });
         self.local_warning = None;
         self.scroll_offset = 0;
         self.transcript_rev = self.transcript_rev.wrapping_add(1);
+        self.dock_anim_rev = self.dock_anim_rev.wrapping_add(1);
         Some(TuiAction::SendFrame(frame))
     }
 
@@ -2835,6 +3919,7 @@ impl AcpTuiState {
                 has_spinner_row: false,
                 has_warning_row: false,
                 queued_rows: 0,
+                has_attachment_row: false,
                 has_rules: false,
                 input_rows: 0,
                 has_middle_rule: false,
@@ -2854,6 +3939,7 @@ impl AcpTuiState {
                 has_spinner_row: false,
                 has_warning_row: false,
                 queued_rows: 0,
+                has_attachment_row: false,
                 has_rules: false,
                 input_rows: 1,
                 has_middle_rule: false,
@@ -2873,6 +3959,7 @@ impl AcpTuiState {
                 has_spinner_row: false,
                 has_warning_row: false,
                 queued_rows: 0,
+                has_attachment_row: false,
                 has_rules: false,
                 input_rows: 1,
                 has_middle_rule: false,
@@ -2916,6 +4003,14 @@ impl AcpTuiState {
         // 5. Dedicated local warning row (1)
         let has_warning_row = self.local_warning.is_some() && transcript_rows >= 3;
         if has_warning_row {
+            transcript_rows -= 1;
+        }
+        // 5b. Staged image attachment pill row (`HS-ACP-013`)
+        let wants_attachment_row = !self.composer_attachments.is_empty()
+            || self.image_load_expected_gen.is_some()
+            || self.pending_upload.is_some();
+        let has_attachment_row = wants_attachment_row && transcript_rows >= 3;
+        if has_attachment_row {
             transcript_rows -= 1;
         }
         // 6. Live queued-messages strip (`1..=4`, 3 previews + optional `+K more`)
@@ -2969,6 +4064,7 @@ impl AcpTuiState {
             has_spinner_row,
             has_warning_row,
             queued_rows,
+            has_attachment_row,
             has_rules,
             input_rows,
             has_middle_rule,
@@ -3005,6 +4101,7 @@ impl AcpTuiState {
                 is_human,
                 badge,
                 text,
+                attachments,
                 ..
             } => {
                 let user_fill_bg = if *is_human && is_ag_dark {
@@ -3012,13 +4109,64 @@ impl AcpTuiState {
                 } else {
                     None
                 };
-                let mut first = true;
-                for raw_line in text.split('\n') {
-                    if first {
-                        first = false;
-                        if *is_human {
+                let att_summary = if attachments.is_empty() {
+                    None
+                } else {
+                    Some(format_transcript_attachments_summary(attachments, ascii))
+                };
+                if text.is_empty()
+                    && let Some(ref summary) = att_summary
+                {
+                    if *is_human {
+                        let styled = format!(
+                            "{}> {rst}{}{summary}{rst}",
+                            self.style(t.user_bar),
+                            self.style(t.user_prompt),
+                        );
+                        lines.push(FormattedLine {
+                            styled,
+                            fill_bg_sgr: user_fill_bg,
+                        });
+                    } else {
+                        push_plain(
+                            &mut lines,
+                            format!(
+                                "{}{badge}{rst} {}> {rst}{}{summary}{rst}",
+                                self.style(t.external_badge),
+                                self.style(t.thought),
+                                self.style(t.user_prompt),
+                            ),
+                        );
+                    }
+                } else {
+                    let mut first = true;
+                    for raw_line in text.split('\n') {
+                        if first {
+                            first = false;
+                            if *is_human {
+                                let styled = format!(
+                                    "{}> {rst}{}{raw_line}{rst}",
+                                    self.style(t.user_bar),
+                                    self.style(t.user_prompt),
+                                );
+                                lines.push(FormattedLine {
+                                    styled,
+                                    fill_bg_sgr: user_fill_bg.clone(),
+                                });
+                            } else {
+                                push_plain(
+                                    &mut lines,
+                                    format!(
+                                        "{}{badge}{rst} {}> {rst}{}{raw_line}{rst}",
+                                        self.style(t.external_badge),
+                                        self.style(t.thought),
+                                        self.style(t.user_prompt),
+                                    ),
+                                );
+                            }
+                        } else if *is_human && is_ag_dark {
                             let styled = format!(
-                                "{}> {rst}{}{raw_line}{rst}",
+                                "{}  {rst}{}{raw_line}{rst}",
                                 self.style(t.user_bar),
                                 self.style(t.user_prompt),
                             );
@@ -3029,28 +4177,14 @@ impl AcpTuiState {
                         } else {
                             push_plain(
                                 &mut lines,
-                                format!(
-                                    "{}{badge}{rst} {}> {rst}{}{raw_line}{rst}",
-                                    self.style(t.external_badge),
-                                    self.style(t.thought),
-                                    self.style(t.user_prompt),
-                                ),
+                                format!("{}  {raw_line}{rst}", self.style(t.user_prompt)),
                             );
                         }
-                    } else if *is_human && is_ag_dark {
-                        let styled = format!(
-                            "{}  {rst}{}{raw_line}{rst}",
-                            self.style(t.user_bar),
-                            self.style(t.user_prompt),
-                        );
-                        lines.push(FormattedLine {
-                            styled,
-                            fill_bg_sgr: user_fill_bg.clone(),
-                        });
-                    } else {
+                    }
+                    if let Some(summary) = att_summary {
                         push_plain(
                             &mut lines,
-                            format!("{}  {raw_line}{rst}", self.style(t.user_prompt)),
+                            format!("{}  {summary}{rst}", self.style(t.thought)),
                         );
                     }
                 }
@@ -3697,6 +4831,39 @@ impl AcpTuiState {
             }
         }
 
+        // 4b. Staged image attachments pill row (`HS-ACP-013`)
+        if layout.has_attachment_row {
+            out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
+            let ell = if ascii { "..." } else { "…" };
+            let pill = if let Some(upload) = &self.pending_upload {
+                let total = upload.attachments.len().max(1);
+                let idx = (upload.current_idx + 1).min(total);
+                let name = upload
+                    .attachments
+                    .get(upload.current_idx)
+                    .map_or("image", |img| img.name.as_str());
+                let icon = if ascii { "[img]" } else { "📎" };
+                format!(
+                    "{arrow} {icon} Uploading image {idx}/{total} ({name}){ell}  [Esc cancel]"
+                )
+            } else if self.image_load_expected_gen.is_some() && self.composer_attachments.is_empty()
+            {
+                let icon = if ascii { "[img]" } else { "📎" };
+                format!("{arrow} {icon} Loading local image{ell}")
+            } else {
+                format_composer_attachments_pill(
+                    &self.composer_attachments,
+                    self.image_load_expected_gen.is_some(),
+                    ascii,
+                )
+            };
+            let clipped = clip_display_width(&pill, cols);
+            out.push_str(&self.style(t.external_badge));
+            out.push_str(&clipped);
+            out.push_str(rst);
+            row += 1;
+        }
+
         // 5. Top hairline rule
         if layout.has_rules {
             out.push_str(&format!("\x1b[{row};1H\x1b[2K"));
@@ -3819,7 +4986,13 @@ impl AcpTuiState {
             } else {
                 String::new()
             };
-            let send_tag = if self.pending_submit.is_some()
+            let send_tag = if self.pending_upload.is_some() {
+                if ascii {
+                    format!(" {sep} uploading...")
+                } else {
+                    format!(" {sep} uploading…")
+                }
+            } else if self.pending_submit.is_some()
                 || self.pending_model_req.is_some()
                 || self.pending_promote_req.is_some()
             {
@@ -5311,11 +6484,258 @@ pub async fn attach_acp(
     outcome.map(|_| ())
 }
 
+fn current_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn format_attachment_size_compact(byte_len: u32) -> String {
+    if byte_len >= 1024 * 1024 {
+        format!("{:.1} MB", f64::from(byte_len) / (1024.0 * 1024.0))
+    } else if byte_len >= 1024 {
+        format!("{} KB", (byte_len + 512) / 1024)
+    } else {
+        format!("{byte_len} B")
+    }
+}
+
+fn format_composer_attachments_pill(
+    attachments: &[StagedLocalImage],
+    loading_more: bool,
+    ascii: bool,
+) -> String {
+    let arrow = if ascii { ">" } else { "▸" };
+    let icon = if ascii { "[img]" } else { "📎" };
+    let n = attachments.len();
+    let noun = if n == 1 { "image" } else { "images" };
+    let parts: Vec<String> = attachments
+        .iter()
+        .map(|img| {
+            format!(
+                "{} ({})",
+                img.name,
+                format_attachment_size_compact(img.byte_len)
+            )
+        })
+        .collect();
+    let tail = if loading_more {
+        if ascii {
+            " + loading..."
+        } else {
+            " + loading…"
+        }
+    } else {
+        "  [Esc / /detach]"
+    };
+    format!("{arrow} {icon} {n} {noun}: {}{tail}", parts.join(", "))
+}
+
+fn format_transcript_attachments_summary(
+    attachments: &[AcpAttachmentSummary],
+    ascii: bool,
+) -> String {
+    let arrow = if ascii { ">" } else { "▸" };
+    let icon = if ascii { "[img]" } else { "📎" };
+    let n = attachments.len();
+    let noun = if n == 1 { "image" } else { "images" };
+    let parts: Vec<String> = attachments
+        .iter()
+        .map(|a| format!("{} {}", a.name, format_attachment_size_compact(a.byte_len)))
+        .collect();
+    format!("{arrow} {icon} {n} {noun} attached ({})", parts.join(", "))
+}
+
+const CLIENT_FRAME_WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+const CLIENT_DATA_QUEUE_CAP: usize = 16;
+const CLIENT_CTRL_QUEUE_CAP: usize = 8;
+
+/// Cancellation-safe two-lane client frame writer task (`HS-ACP-013`).
+///
+/// Control frames (`detach`, `cancel`, `resize`) preempt queued data frames
+/// (`prompt`, `media_*`, `set_model`, `promote_queued`). Every socket write is
+/// bounded by `2s`, non-control enqueue uses non-blocking `try_send` so the
+/// TUI `select!` loop never stalls on a backpressured daemon, and local detach
+/// waits at most `wait_ms` (`250ms`) before aborting a wedged writer task.
+struct ClientFrameWriter {
+    ctrl_tx: tokio::sync::mpsc::Sender<AttachFrame>,
+    data_tx: tokio::sync::mpsc::Sender<AttachFrame>,
+    err_rx: tokio::sync::oneshot::Receiver<CliError>,
+    detach_done_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+enum EnqueueOutcome {
+    Queued,
+    Saturated,
+    Closed,
+}
+
+impl ClientFrameWriter {
+    fn spawn(mut writer: sanctuary_transport::AttachClientWriter) -> Self {
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<AttachFrame>(CLIENT_CTRL_QUEUE_CAP);
+        let (data_tx, mut data_rx) = tokio::sync::mpsc::channel::<AttachFrame>(CLIENT_DATA_QUEUE_CAP);
+        let (err_tx, err_rx) = tokio::sync::oneshot::channel::<CliError>();
+        let (detach_done_tx, detach_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let mut detach_done = Some(detach_done_tx);
+            loop {
+                let next_frame = tokio::select! {
+                    biased;
+                    ctrl = ctrl_rx.recv() => match ctrl {
+                        Some(frame) => Some((frame, true)),
+                        None => data_rx.recv().await.map(|frame| (frame, false)),
+                    },
+                    data = data_rx.recv() => match data {
+                        Some(frame) => Some((frame, false)),
+                        None => ctrl_rx.recv().await.map(|frame| (frame, true)),
+                    },
+                };
+                let Some((frame, _is_ctrl)) = next_frame else {
+                    break;
+                };
+                let is_detach = frame.kind == "detach";
+                match tokio::time::timeout(CLIENT_FRAME_WRITE_TIMEOUT, writer.send_frame(&frame))
+                    .await
+                {
+                    Ok(Ok(())) => {
+                        if is_detach {
+                            if let Some(tx) = detach_done.take() {
+                                let _ = tx.send(());
+                            }
+                            break;
+                        }
+                    }
+                    Ok(Err(err)) => {
+                        if is_detach {
+                            if let Some(tx) = detach_done.take() {
+                                let _ = tx.send(());
+                            }
+                        } else {
+                            let _ = err_tx.send(err.into());
+                        }
+                        break;
+                    }
+                    Err(_) => {
+                        if is_detach {
+                            if let Some(tx) = detach_done.take() {
+                                let _ = tx.send(());
+                            }
+                        } else {
+                            let _ = err_tx.send(CliError::runtime("attach_write_timeout"));
+                        }
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            ctrl_tx,
+            data_tx,
+            err_rx,
+            detach_done_rx: Some(detach_done_rx),
+            task,
+        }
+    }
+
+    fn try_send_frame(&self, frame: AttachFrame) -> EnqueueOutcome {
+        let is_ctrl = matches!(frame.kind.as_str(), "detach" | "cancel" | "resize");
+        let res = if is_ctrl {
+            self.ctrl_tx.try_send(frame)
+        } else {
+            self.data_tx.try_send(frame)
+        };
+        match res {
+            Ok(()) => EnqueueOutcome::Queued,
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => EnqueueOutcome::Saturated,
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => EnqueueOutcome::Closed,
+        }
+    }
+
+    async fn detach_and_abort(
+        mut self,
+        abort_frames: Vec<AttachFrame>,
+        reader: &mut sanctuary_transport::AttachClientReader,
+        wait_ms: u64,
+    ) {
+        for af in abort_frames {
+            let _ = self.data_tx.try_send(af);
+        }
+        let detach_frame = AttachFrame {
+            kind: "detach".to_owned(),
+            ..AttachFrame::default()
+        };
+        let sent_detach = self.ctrl_tx.try_send(detach_frame).is_ok();
+        if sent_detach && let Some(done_rx) = self.detach_done_rx.take() {
+            let total_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            if tokio::time::timeout_at(total_deadline, done_rx).await.is_ok() {
+                let _ = tokio::time::timeout_at(total_deadline, reader.recv_frame()).await;
+            }
+        }
+        self.task.abort();
+    }
+
+    fn abort(self) {
+        self.task.abort();
+    }
+}
+
+fn dispatch_tui_actions(
+    state: &mut AcpTuiState,
+    actions: Vec<TuiAction>,
+    detached: bool,
+    frame_writer: &ClientFrameWriter,
+    usage_task: &mut Option<UsageFetchTask>,
+    image_loader: &mut LocalImageLoader,
+    spawn_usage_fetch: &mut impl FnMut(u64) -> UsageFetchTask,
+) -> std::result::Result<(), CliError> {
+    for action in actions {
+        match action {
+            TuiAction::SendFrame(af) => {
+                let kind = af.kind.clone();
+                match frame_writer.try_send_frame(af) {
+                    EnqueueOutcome::Queued => {}
+                    EnqueueOutcome::Saturated => {
+                        if state.on_send_saturated(&kind) {
+                            return Err(CliError::runtime("attach_write_queue_saturated"));
+                        }
+                    }
+                    EnqueueOutcome::Closed => {
+                        return Err(CliError::runtime("attach_writer_closed"));
+                    }
+                }
+            }
+            TuiAction::FetchRuntimeUsage { req_id } => {
+                if !detached && usage_task.is_none() {
+                    *usage_task = Some(spawn_usage_fetch(req_id));
+                }
+            }
+            TuiAction::LoadLocalImage {
+                load_gen,
+                path,
+                max_remaining_bytes,
+            } => {
+                if !detached
+                    && let Err(err) = image_loader.start(
+                        load_gen,
+                        path,
+                        max_remaining_bytes,
+                        LOCAL_IMAGE_LOAD_TIMEOUT,
+                    )
+                {
+                    state.apply_local_image_loaded(load_gen, Err(err));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_attach_session_loop<F, S>(
     state: &mut AcpTuiState,
     detach: &mut DetachFilter,
-    mut writer: sanctuary_transport::AttachClientWriter,
+    writer: sanctuary_transport::AttachClientWriter,
     mut reader: sanctuary_transport::AttachClientReader,
     input_rx: &mut tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
     rows: &mut u16,
@@ -5338,9 +6758,13 @@ where
     let mut esc_deadline: Option<tokio::time::Instant> = None;
     let mut usage_task: Option<UsageFetchTask> = None;
     let mut pending_usage_cleanup: Option<UsageCleanupHandle> = None;
+    let mut image_loader = LocalImageLoader::new();
+    let mut frame_writer = Some(ClientFrameWriter::spawn(writer));
 
     let outcome: Result<AttachExitReason> = 'attach: loop {
         let anim_active = state.has_active_turn() || state.has_active_thought();
+        let loader_active = image_loader.is_active();
+        let loader_deadline = image_loader.deadline();
         tokio::select! {
             _ = anim_interval.tick(), if anim_active => {
                 if state.has_active_turn() {
@@ -5352,6 +6776,36 @@ where
                 }
                 if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                     state.invalidate_render_cache();
+                }
+            }
+            writer_err = async {
+                match frame_writer.as_mut() {
+                    Some(fw) => (&mut fw.err_rx).await,
+                    None => std::future::pending().await,
+                }
+            }, if frame_writer.is_some() => {
+                if let Ok(err) = writer_err {
+                    break 'attach Err(err);
+                }
+                break 'attach Err(CliError::runtime("attach_writer_closed"));
+            }
+            (load_gen, load_res) = image_loader.recv(), if loader_active => {
+                state.apply_local_image_loaded(load_gen, load_res);
+                if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
+                    state.invalidate_render_cache();
+                }
+            }
+            () = async {
+                match loader_deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            }, if loader_deadline.is_some() => {
+                if let Some(load_gen) = image_loader.expire_timeout() {
+                    state.apply_local_image_timeout(load_gen);
+                    if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
+                        state.invalidate_render_cache();
+                    }
                 }
             }
             usage_res = async {
@@ -5382,32 +6836,27 @@ where
                 if detached && pending_usage_cleanup.is_none() {
                     pending_usage_cleanup = begin_usage_task_cancel(usage_task.take());
                 }
-                for action in actions {
-                    match action {
-                        TuiAction::SendFrame(af) => {
-                            if let Err(err) = writer.send_frame(&af).await {
-                                break 'attach Err(err.into());
-                            }
-                        }
-                        TuiAction::FetchRuntimeUsage { req_id } => {
-                            if !detached && usage_task.is_none() {
-                                usage_task = Some(spawn_usage_fetch(req_id));
-                            }
-                        }
-                    }
+                if let Some(fw) = frame_writer.as_ref()
+                    && let Err(err) = dispatch_tui_actions(
+                        state,
+                        actions,
+                        detached,
+                        fw,
+                        &mut usage_task,
+                        &mut image_loader,
+                        &mut spawn_usage_fetch,
+                    )
+                {
+                    break 'attach Err(err);
                 }
                 if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                     state.invalidate_render_cache();
                 }
                 if detached {
-                    initiate_local_detach_with_cancel(
-                        &mut writer,
-                        &mut reader,
-                        &mut usage_task,
-                        &mut pending_usage_cleanup,
-                        250,
-                    )
-                    .await;
+                    if let Some(fw) = frame_writer.take() {
+                        let aborts = state.take_abort_frames_for_detach();
+                        fw.detach_and_abort(aborts, &mut reader, 250).await;
+                    }
                     break Ok(AttachExitReason::Detached);
                 }
             }
@@ -5415,7 +6864,25 @@ where
                 Ok(Some(f)) => match f.kind.as_str() {
                     "acp_event" => {
                         if let Ok(ev) = serde_json::from_slice::<AcpAttachEvent>(&f.data) {
-                            state.apply_event(ev);
+                            let ev_actions = state.apply_event_with_actions(
+                                ev,
+                                Instant::now(),
+                                current_unix_secs(),
+                            );
+                            if !ev_actions.is_empty()
+                                && let Some(fw) = frame_writer.as_ref()
+                                && let Err(err) = dispatch_tui_actions(
+                                    state,
+                                    ev_actions,
+                                    false,
+                                    fw,
+                                    &mut usage_task,
+                                    &mut image_loader,
+                                    &mut spawn_usage_fetch,
+                                )
+                            {
+                                break 'attach Err(err);
+                            }
                             if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                                 state.invalidate_render_cache();
                             }
@@ -5436,19 +6903,17 @@ where
                         pending_usage_cleanup = begin_usage_task_cancel(usage_task.take());
                     }
                     let (actions, _) = state.flush_eof_with_detach(detach);
-                    for action in actions {
-                        if let TuiAction::SendFrame(af) = action {
-                            let _ = writer.send_frame(&af).await;
+                    if let Some(fw) = frame_writer.as_ref() {
+                        for action in actions {
+                            if let TuiAction::SendFrame(af) = action {
+                                let _ = fw.try_send_frame(af);
+                            }
                         }
                     }
-                    initiate_local_detach_with_cancel(
-                        &mut writer,
-                        &mut reader,
-                        &mut usage_task,
-                        &mut pending_usage_cleanup,
-                        200,
-                    )
-                    .await;
+                    if let Some(fw) = frame_writer.take() {
+                        let aborts = state.take_abort_frames_for_detach();
+                        fw.detach_and_abort(aborts, &mut reader, 200).await;
+                    }
                     break Ok(AttachExitReason::Detached);
                 }
                 Some(Err(err)) => break Err(err.into()),
@@ -5456,8 +6921,7 @@ where
                     let (actions, detached) = state.feed_input_with_detach(&bytes, detach);
                     // Signal usage cancellation IMMEDIATELY upon detecting local
                     // detach BEFORE awaiting peer writes or rendering, and
-                    // suppress new usage fetch spawns in the detaching chunk
-                    // (`HS-ACP-012` R3 P2-4)!
+                    // suppress new usage/image fetch spawns in the detaching chunk!
                     if detached && pending_usage_cleanup.is_none() {
                         pending_usage_cleanup = begin_usage_task_cancel(usage_task.take());
                     }
@@ -5466,32 +6930,27 @@ where
                     } else {
                         None
                     };
-                    for action in actions {
-                        match action {
-                            TuiAction::SendFrame(af) => {
-                                if let Err(err) = writer.send_frame(&af).await {
-                                    break 'attach Err(err.into());
-                                }
-                            }
-                            TuiAction::FetchRuntimeUsage { req_id } => {
-                                if !detached && usage_task.is_none() {
-                                    usage_task = Some(spawn_usage_fetch(req_id));
-                                }
-                            }
-                        }
+                    if let Some(fw) = frame_writer.as_ref()
+                        && let Err(err) = dispatch_tui_actions(
+                            state,
+                            actions,
+                            detached,
+                            fw,
+                            &mut usage_task,
+                            &mut image_loader,
+                            &mut spawn_usage_fetch,
+                        )
+                    {
+                        break 'attach Err(err);
                     }
                     if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                         state.invalidate_render_cache();
                     }
                     if detached {
-                        initiate_local_detach_with_cancel(
-                            &mut writer,
-                            &mut reader,
-                            &mut usage_task,
-                            &mut pending_usage_cleanup,
-                            250,
-                        )
-                        .await;
+                        if let Some(fw) = frame_writer.take() {
+                            let aborts = state.take_abort_frames_for_detach();
+                            fw.detach_and_abort(aborts, &mut reader, 250).await;
+                        }
                         break Ok(AttachExitReason::Detached);
                     }
                 }
@@ -5503,14 +6962,14 @@ where
                     *cols = new_cols;
                     state.set_terminal_size(*rows, *cols);
                     state.invalidate_render_cache();
-                    let _ = writer
-                        .send_frame(&AttachFrame {
+                    if let Some(fw) = frame_writer.as_ref() {
+                        let _ = fw.try_send_frame(AttachFrame {
                             kind: "resize".to_owned(),
                             rows: *rows,
                             cols: *cols,
                             ..AttachFrame::default()
-                        })
-                        .await;
+                        });
+                    }
                     if emit_output(&state.render_optimal(*rows, *cols, sync_wrap)).is_err() {
                         state.invalidate_render_cache();
                     }
@@ -5522,6 +6981,9 @@ where
         }
     };
 
+    if let Some(fw) = frame_writer.take() {
+        fw.abort();
+    }
     // Ensure any active usage fetch is cancelled immediately on any remaining
     // exit path (signals, remote exit, stream errors), returning full cleanup
     // ownership so caller awaits teardown after restoring TTY state (`HS-ACP-012`).
@@ -5541,6 +7003,7 @@ fn begin_usage_task_cancel(task: Option<UsageFetchTask>) -> Option<UsageCleanupH
     })
 }
 
+#[cfg(test)]
 async fn initiate_local_detach_with_cancel(
     writer: &mut sanctuary_transport::AttachClientWriter,
     reader: &mut sanctuary_transport::AttachClientReader,
@@ -5899,6 +7362,7 @@ mod tests {
                 source: "human".into(),
                 text: "give me the one-liner".into(),
                 continuation: false,
+                attachments: Vec::new(),
             });
             tui.apply_event(AcpAttachEvent::AssistantChunk {
                 seq: 2,
@@ -5974,6 +7438,7 @@ mod tests {
             source: "human".into(),
             text: "hi".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         sc.apply_event(AcpAttachEvent::AssistantChunk {
             seq: 2,
@@ -6093,6 +7558,7 @@ mod tests {
             source: "human".into(),
             text: "links".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         // Clean link -> OSC 8 emitted!
         tui.apply_event(AcpAttachEvent::AssistantChunk {
@@ -6240,6 +7706,7 @@ mod tests {
                 source: "human".into(),
                 text: "analyze".into(),
                 continuation: false,
+                attachments: Vec::new(),
             },
             t0,
         );
@@ -6350,6 +7817,7 @@ mod tests {
             source: "ingress:chat:bridge".into(),
             text: "external ping".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         tui.apply_event(AcpAttachEvent::AssistantChunk {
             seq: 2,
@@ -6431,6 +7899,7 @@ mod tests {
         let ok_frame = encode_acp_prompt_frame(&AcpPromptSubmit {
             req_id: "tui-1".to_owned(),
             text: "hello".to_owned(),
+            media_ids: Vec::new(),
         })
         .map_err(|e| CliError::runtime(e.to_string()))?;
         assert!(serde_json::to_vec(&ok_frame)?.len() < MAX_FRAME_BYTES);
@@ -6480,6 +7949,7 @@ mod tests {
             source: "ingress:chat:bridge".into(),
             text: "hello \x1b]52;c;".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         tui.apply_event(AcpAttachEvent::TurnStart {
             seq: 2,
@@ -6487,6 +7957,7 @@ mod tests {
             source: "ingress:chat:bridge".into(),
             text: "c2VjcmV0\x07 world\nline2".into(),
             continuation: true,
+            attachments: Vec::new(),
         });
         tui.apply_event(AcpAttachEvent::TurnEnd {
             seq: 3,
@@ -6609,6 +8080,7 @@ mod tests {
             source: "human".into(),
             text: "go".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         starve.apply_event(AcpAttachEvent::AssistantChunk {
             seq: 2,
@@ -6630,6 +8102,7 @@ mod tests {
             source: "human".into(),
             text: "code".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         midf.apply_event(AcpAttachEvent::AssistantChunk {
             seq: 2,
@@ -6665,6 +8138,7 @@ mod tests {
             source: "human".into(),
             text: "work".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         for i in 0..10u64 {
             lag.apply_event(AcpAttachEvent::ToolCall {
@@ -6718,6 +8192,7 @@ mod tests {
             source: "human".into(),
             text: "think".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         pa.apply_event(AcpAttachEvent::ThoughtChunk {
             seq: 3,
@@ -6749,6 +8224,7 @@ mod tests {
             source: "human".into(),
             text: "code".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         ind_f.apply_event(AcpAttachEvent::AssistantChunk {
             seq: 2,
@@ -6772,6 +8248,7 @@ mod tests {
             source: "human".into(),
             text: "code".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         // Split the oversized fence opener across multiple chunks so
         // `enforce_display_budget()` trims the leading backticks BEFORE the
@@ -6898,6 +8375,7 @@ mod tests {
             source: "human".into(),
             text: "hi".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         let many_lines = format!("{}TALL_NEWEST_LINE", "\n".repeat(34_000));
         tall.apply_event(AcpAttachEvent::ThoughtChunk {
@@ -7117,6 +8595,7 @@ mod tests {
                 source: "human".into(),
                 text: "build all".into(),
                 continuation: false,
+                attachments: Vec::new(),
             },
             t0,
             3_661, // 01:01:01 UTC
@@ -7326,6 +8805,11 @@ mod tests {
         q_tui.apply_event(AcpAttachEvent::Capabilities {
             seq: 3,
             supports_promote_queued: true,
+            supports_image_attachments: false,
+            agent_supports_images: false,
+            max_image_bytes: 0,
+            max_turn_images: 0,
+            max_turn_image_bytes: 0,
         });
         let q_frame = String::from_utf8(q_tui.render(24, 100, false))
             .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -7369,6 +8853,7 @@ mod tests {
                 source: "human".into(),
                 text: "go".into(),
                 continuation: false,
+                attachments: Vec::new(),
             },
             t0,
         );
@@ -7399,6 +8884,7 @@ mod tests {
             source: "human".into(),
             text: "hi".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         themed.apply_event(AcpAttachEvent::ThoughtChunk {
             seq: 2,
@@ -7580,6 +9066,7 @@ mod tests {
                 source: "human".into(),
                 text: "go".into(),
                 continuation: false,
+                attachments: Vec::new(),
             },
             t0,
         );
@@ -7675,6 +9162,11 @@ mod tests {
         q_ctrl_esc.apply_event(AcpAttachEvent::Capabilities {
             seq: 1,
             supports_promote_queued: true,
+            supports_image_attachments: false,
+            agent_supports_images: false,
+            max_image_bytes: 0,
+            max_turn_images: 0,
+            max_turn_image_bytes: 0,
         });
         q_ctrl_esc.apply_event(AcpAttachEvent::QueueSnapshot {
             seq: 2,
@@ -7748,6 +9240,7 @@ mod tests {
             source: "human".into(),
             text: text_39,
             continuation: false,
+            attachments: Vec::new(),
         });
         let raw_39 = String::from_utf8(tui_39.render(12, 20, false))
             .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -7776,6 +9269,7 @@ mod tests {
             source: "human".into(),
             text: text_40,
             continuation: false,
+            attachments: Vec::new(),
         });
         let raw_40 = String::from_utf8(tui_40.render(12, 20, false))
             .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -7802,6 +9296,7 @@ mod tests {
             source: "human".into(),
             text: text_comb,
             continuation: false,
+            attachments: Vec::new(),
         });
         let raw_comb = String::from_utf8(tui_comb.render(10, 20, false))
             .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -7837,6 +9332,7 @@ mod tests {
             source: "human".into(),
             text: "how do messages look?".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         ag.apply_event(AcpAttachEvent::ToolCall {
             seq: 2,
@@ -7878,6 +9374,7 @@ mod tests {
                 source: "human".into(),
                 text: "hello".into(),
                 continuation: false,
+                attachments: Vec::new(),
             });
             other.apply_event(AcpAttachEvent::ToolCall {
                 seq: 2,
@@ -7924,6 +9421,7 @@ mod tests {
             source: "human".into(),
             text: "hi".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         let nb_out = String::from_utf8(no_bg.render(12, 40, false))
             .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -7971,6 +9469,7 @@ mod tests {
                 source: "human".into(),
                 text: text_20,
                 continuation: false,
+                attachments: Vec::new(),
             });
             let raw_w = String::from_utf8(tui_w.render(10, 20, false))
                 .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -8064,6 +9563,7 @@ mod tests {
                 source: "human".into(),
                 text: text.clone(),
                 continuation: false,
+                attachments: Vec::new(),
             });
             let raw_dual = String::from_utf8(dual.render(10, 20, false))
                 .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -8096,6 +9596,7 @@ mod tests {
                 source: "human".into(),
                 text: text.clone(),
                 continuation: false,
+                attachments: Vec::new(),
             });
             let raw_u16 = String::from_utf8(u16_tui.render(10, 20, false))
                 .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -8124,6 +9625,7 @@ mod tests {
                 source: "human".into(),
                 text,
                 continuation: false,
+                attachments: Vec::new(),
             });
             let raw_wc = String::from_utf8(wc_tui.render(10, 20, false))
                 .map_err(|e| CliError::runtime(e.to_string()))?;
@@ -8328,6 +9830,7 @@ mod tests {
             source: "human".into(),
             text: "hi".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         nocolor.apply_event(AcpAttachEvent::AssistantChunk {
             seq: 2,
@@ -8352,6 +9855,7 @@ mod tests {
             source: "human".into(),
             text: "go".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         // Transcript lag notice triggers `mark_stream_discontinuity` -> unknown fence context!
         lagged.apply_event(AcpAttachEvent::SystemNotice {
@@ -8782,6 +10286,768 @@ mod tests {
             }
             peer2.abort();
         }
+        Ok(())
+    }
+
+    fn make_staged_png(name: &str, payload_len: usize) -> StagedLocalImage {
+        let mut bytes = Vec::with_capacity(payload_len.max(32));
+        bytes.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bytes.extend_from_slice(b"\x00\x00\x00\x0dIHDR");
+        while bytes.len() < payload_len.max(32) {
+            bytes.push((bytes.len() & 0xff) as u8);
+        }
+        let sha256 = sanctuary_wire::sha256_hex(&bytes);
+        StagedLocalImage {
+            name: name.to_owned(),
+            mime_type: "image/png".to_owned(),
+            byte_len: bytes.len() as u32,
+            sha256,
+            bytes,
+        }
+    }
+
+    fn enable_image_caps(tui: &mut AcpTuiState, agent_supports_images: bool) {
+        tui.apply_event(AcpAttachEvent::Capabilities {
+            seq: 1,
+            supports_promote_queued: true,
+            supports_image_attachments: true,
+            agent_supports_images,
+            max_image_bytes: MAX_ACP_IMAGE_BYTES as u32,
+            max_turn_images: MAX_ACP_TURN_IMAGES as u8,
+            max_turn_image_bytes: MAX_ACP_TURN_IMAGE_BYTES as u32,
+        });
+    }
+
+    #[test]
+    fn dir294_attach_upload_stop_and_wait_composer_rev_and_decstbm_pill() -> Result<()> {
+        let mut tui = AcpTuiState::new("seat-img", "ctrl-] d");
+        let base_layout = tui.compute_layout(24, 100);
+        assert!(!base_layout.has_attachment_row);
+        assert!(!base_layout.has_warning_row);
+
+        // 1. Before image Capabilities: /attach refuses cleanly with `acp_image_unsupported`.
+        let acts0 = tui.feed_input(b"/attach /tmp/x.png\r");
+        assert!(acts0.is_empty());
+        assert!(
+            tui.local_warning()
+                .is_some_and(|w| w.contains("acp_image_unsupported"))
+        );
+
+        // 2. Enable daemon + agent image capabilities.
+        enable_image_caps(&mut tui, true);
+        assert!(tui.daemon_supports_image_attachments());
+        assert!(tui.agent_supports_images());
+
+        // 3. `/attach` emits `LoadLocalImage`; Enter while load is inflight refuses cleanly!
+        let acts1 = tui.feed_input(b"/attach /tmp/shot.png\r");
+        assert_eq!(acts1.len(), 1);
+        let load_gen = match &acts1[0] {
+            TuiAction::LoadLocalImage { load_gen, path, .. } => {
+                assert_eq!(path, "/tmp/shot.png");
+                *load_gen
+            }
+            other => return Err(CliError::runtime(format!("unexpected action: {other:?}"))),
+        };
+        assert!(tui.is_image_load_inflight());
+        let enter_blocked = tui.feed_input(b"\r");
+        assert!(enter_blocked.is_empty());
+        assert!(
+            tui.local_warning()
+                .is_some_and(|w| w.contains("waiting for image load"))
+        );
+
+        // 4. Complete load -> attachment pill grows dock by 1 row & resizes DECSTBM!
+        let img1 = make_staged_png("shot.png", MAX_ACP_MEDIA_CHUNK_BYTES + 100);
+        let rev_before = tui.composer_rev();
+        tui.apply_local_image_loaded(load_gen, Ok(img1.clone()));
+        assert!(!tui.is_image_load_inflight());
+        assert_eq!(tui.composer_attachments().len(), 1);
+        assert!(tui.composer_rev() > rev_before);
+
+        let att_layout = tui.compute_layout(24, 100);
+        assert!(att_layout.has_attachment_row);
+        assert_eq!(att_layout.dock_rows, base_layout.dock_rows + 1);
+        assert_eq!(att_layout.transcript_rows, base_layout.transcript_rows - 1);
+        let screen = String::from_utf8(tui.render_optimal(24, 100, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(screen.contains("shot.png"));
+        assert!(screen.contains(&format!("\x1b[1;{}r", att_layout.transcript_rows)));
+
+        // 5. Image-only Enter (empty text!) kicks off Stop-and-Wait upload:
+        //    media_begin -> media_chunk(0) -> media_chunk(1) -> media_end -> prompt!
+        let begin_acts = tui.feed_input(b"\r");
+        assert_eq!(begin_acts.len(), 1);
+        let TuiAction::SendFrame(begin_f) = &begin_acts[0] else {
+            return Err(CliError::runtime("expected media_begin frame"));
+        };
+        assert_eq!(begin_f.kind, "media_begin");
+        let begin_req: AcpMediaBegin = serde_json::from_slice(&begin_f.data)?;
+        assert_eq!(begin_req.name, "shot.png");
+        assert_eq!(begin_req.byte_len, img1.byte_len);
+
+        let mid = "0123456789abcdef0123456789abcdef";
+        let c0_acts = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(
+                2,
+                &begin_req.req_id,
+                &begin_req.upload_id,
+                "begin",
+                true,
+                mid,
+                "ok",
+                "",
+            ),
+            Instant::now(),
+            0,
+        );
+        assert_eq!(c0_acts.len(), 1);
+        let TuiAction::SendFrame(c0_f) = &c0_acts[0] else {
+            return Err(CliError::runtime("expected media_chunk 0"));
+        };
+        assert_eq!(c0_f.kind, "media_chunk");
+        let c0_req: AcpMediaChunk = serde_json::from_slice(&c0_f.data)?;
+        assert_eq!(c0_req.seq, 0);
+
+        let c1_acts = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(
+                3,
+                &c0_req.req_id,
+                &c0_req.upload_id,
+                "chunk",
+                true,
+                mid,
+                "ok",
+                "",
+            ),
+            Instant::now(),
+            0,
+        );
+        assert_eq!(c1_acts.len(), 1);
+        let TuiAction::SendFrame(c1_f) = &c1_acts[0] else {
+            return Err(CliError::runtime("expected media_chunk 1"));
+        };
+        let c1_req: AcpMediaChunk = serde_json::from_slice(&c1_f.data)?;
+        assert_eq!(c1_req.seq, 1);
+
+        let end_acts = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(
+                4,
+                &c1_req.req_id,
+                &c1_req.upload_id,
+                "chunk",
+                true,
+                mid,
+                "ok",
+                "",
+            ),
+            Instant::now(),
+            0,
+        );
+        assert_eq!(end_acts.len(), 1);
+        let TuiAction::SendFrame(end_f) = &end_acts[0] else {
+            return Err(CliError::runtime("expected media_end"));
+        };
+        assert_eq!(end_f.kind, "media_end");
+        let end_req: AcpMediaEnd = serde_json::from_slice(&end_f.data)?;
+        assert_eq!(end_req.expected_chunks, 2);
+        assert_eq!(end_req.media_id, mid);
+
+        let prompt_acts = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(
+                5,
+                &end_req.req_id,
+                &end_req.upload_id,
+                "end",
+                true,
+                mid,
+                "ok",
+                "",
+            ),
+            Instant::now(),
+            0,
+        );
+        assert_eq!(prompt_acts.len(), 1);
+        let TuiAction::SendFrame(prompt_f) = &prompt_acts[0] else {
+            return Err(CliError::runtime("expected prompt frame"));
+        };
+        assert_eq!(prompt_f.kind, "prompt");
+        let prompt_req: AcpPromptSubmit = serde_json::from_slice(&prompt_f.data)?;
+        assert_eq!(prompt_req.text, "");
+        assert_eq!(prompt_req.media_ids, vec![mid.to_owned()]);
+
+        // 6. PromptAck(accepted=true) with matching `composer_rev` clears draft + attachments!
+        tui.apply_event(AcpAttachEvent::prompt_ack(
+            6,
+            &prompt_req.req_id,
+            true,
+            "ok",
+            "queued",
+        ));
+        assert!(tui.composer_attachments().is_empty());
+        assert!(!tui.compute_layout(24, 100).has_attachment_row);
+
+        // 7. Unified `composer_rev` race: editing draft while PromptAck is inflight
+        //    MUST NOT wipe either the edited draft or staged attachment!
+        let load_acts2 = tui.feed_input(b"/attach /tmp/second.png\r");
+        let TuiAction::LoadLocalImage { load_gen: g2, .. } = load_acts2[0] else {
+            return Err(CliError::runtime("expected LoadLocalImage"));
+        };
+        tui.apply_local_image_loaded(g2, Ok(make_staged_png("second.png", 64)));
+        let _ = tui.feed_input(b"first msg");
+        let mb2 = tui.feed_input(b"\r");
+        let TuiAction::SendFrame(mb2_f) = &mb2[0] else {
+            return Err(CliError::runtime("expected media_begin 2"));
+        };
+        let mb2_req: AcpMediaBegin = serde_json::from_slice(&mb2_f.data)?;
+        // User starts editing draft mid-upload -> bumps `composer_rev`!
+        let _ = tui.feed_input(b" edited");
+        let c2 = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(
+                7,
+                &mb2_req.req_id,
+                &mb2_req.upload_id,
+                "begin",
+                true,
+                mid,
+                "ok",
+                "",
+            ),
+            Instant::now(),
+            0,
+        );
+        let TuiAction::SendFrame(c2_f) = &c2[0] else {
+            return Err(CliError::runtime("expected chunk"));
+        };
+        let c2_req: AcpMediaChunk = serde_json::from_slice(&c2_f.data)?;
+        let e2 = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(
+                8,
+                &c2_req.req_id,
+                &c2_req.upload_id,
+                "chunk",
+                true,
+                mid,
+                "ok",
+                "",
+            ),
+            Instant::now(),
+            0,
+        );
+        let TuiAction::SendFrame(e2_f) = &e2[0] else {
+            return Err(CliError::runtime("expected end"));
+        };
+        let e2_req: AcpMediaEnd = serde_json::from_slice(&e2_f.data)?;
+        let p2 = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(
+                9,
+                &e2_req.req_id,
+                &e2_req.upload_id,
+                "end",
+                true,
+                mid,
+                "ok",
+                "",
+            ),
+            Instant::now(),
+            0,
+        );
+        let TuiAction::SendFrame(p2_f) = &p2[0] else {
+            return Err(CliError::runtime("expected prompt 2"));
+        };
+        let p2_req: AcpPromptSubmit = serde_json::from_slice(&p2_f.data)?;
+        assert_eq!(p2_req.text, "first msg");
+        tui.apply_event(AcpAttachEvent::prompt_ack(
+            10,
+            &p2_req.req_id,
+            true,
+            "ok",
+            "queued",
+        ));
+        assert_eq!(tui.draft(), "first msg edited");
+        assert_eq!(tui.composer_attachments().len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn dir294_paste_heuristic_detach_esc_abort_and_transcript_summary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let real_png = dir.path().join("screen.png");
+        let staged_png = make_staged_png("screen.png", 128);
+        std::fs::write(&real_png, &staged_png.bytes)?;
+        let missing_png = dir.path().join("missing.png");
+
+        let mut tui = AcpTuiState::new("seat-paste", "ctrl-] d");
+        enable_image_caps(&mut tui, true);
+
+        // 1. Pasting a non-existent `.png` path performs ZERO sync FS probes (`P1-7`),
+        //    emits `LoadLocalImage`, and falls back cleanly to plain draft text on
+        //    correlated `attachment_not_found` from the detached loader!
+        let paste_missing = format!("\x1b[200~{}\x1b[201~", missing_png.to_string_lossy());
+        let acts_m = tui.feed_input(paste_missing.as_bytes());
+        assert_eq!(acts_m.len(), 1);
+        let TuiAction::LoadLocalImage {
+            load_gen: gm,
+            path: pm,
+            max_remaining_bytes: rem_m,
+        } = &acts_m[0]
+        else {
+            return Err(CliError::runtime("expected lexical LoadLocalImage for missing paste"));
+        };
+        let load_err = crate::local_media::load_local_image_sync(pm, *rem_m);
+        assert!(matches!(&load_err, Err(e) if e.code == "attachment_not_found"));
+        tui.apply_local_image_loaded(*gm, load_err);
+        assert_eq!(tui.draft(), missing_png.to_string_lossy());
+        assert!(tui.local_warning().is_none(), "NotFound paste fallback must not warn");
+
+        // 1a. Gate-2 R2 P2-5: intervening typing, cursor movement, and explicit
+        //     cancellation during async `NotFound` paste lookup!
+        //     (i) Typing during lookup preserves pasted text at original paste offset!
+        let _ = tui.feed_input(b"\x15");
+        let acts_t = tui.feed_input(paste_missing.as_bytes());
+        let TuiAction::LoadLocalImage { load_gen: gt, path: pt, max_remaining_bytes: rem_t } = &acts_t[0] else {
+            return Err(CliError::runtime("expected LoadLocalImage for typing case"));
+        };
+        let _ = tui.feed_input(b" after");
+        let err_t = crate::local_media::load_local_image_sync(pt, *rem_t);
+        tui.apply_local_image_loaded(*gt, err_t);
+        assert_eq!(
+            tui.draft(),
+            format!("{} after", missing_png.to_string_lossy()),
+            "typing during lookup must preserve pasted text at original paste offset"
+        );
+        //     (ii) Cursor movement during lookup inserts at ORIGINAL paste offset, NOT moved cursor!
+        let _ = tui.feed_input(b"\x15ab");
+        let acts_c = tui.feed_input(paste_missing.as_bytes());
+        let TuiAction::LoadLocalImage { load_gen: gc, path: pc, max_remaining_bytes: rem_c } = &acts_c[0] else {
+            return Err(CliError::runtime("expected LoadLocalImage for cursor case"));
+        };
+        let _ = tui.feed_input(b"\x1b[D"); // Left arrow moves cursor between 'a' and 'b'
+        let err_c = crate::local_media::load_local_image_sync(pc, *rem_c);
+        tui.apply_local_image_loaded(*gc, err_c);
+        assert_eq!(
+            tui.draft(),
+            format!("ab{}", missing_png.to_string_lossy()),
+            "cursor movement during lookup must still insert at original paste offset"
+        );
+        //     (ii-b) Combined cursor movement + preceding insert/delete (`R3 P2-2`):
+        //            Start with "ab", paste `/missing.png` at end, Ctrl-A + type 'X' + 'Y' + Backspace ->
+        //            pending offset tracks preceding edits (`2 -> 3 -> 4 -> 3`) and inserts after "Xab"!
+        let _ = tui.feed_input(b"\x15ab");
+        let acts_cb = tui.feed_input(paste_missing.as_bytes());
+        let TuiAction::LoadLocalImage { load_gen: gcb, path: pcb, max_remaining_bytes: rem_cb } = &acts_cb[0] else {
+            return Err(CliError::runtime("expected LoadLocalImage for combined edit case"));
+        };
+        let _ = tui.feed_input(b"\x01XY\x7f"); // Ctrl-A, insert 'X', 'Y', Backspace 'Y' -> "Xab"
+        let err_cb = crate::local_media::load_local_image_sync(pcb, *rem_cb);
+        tui.apply_local_image_loaded(*gcb, err_cb);
+        assert_eq!(
+            tui.draft(),
+            format!("Xab{}", missing_png.to_string_lossy()),
+            "preceding insert/delete before paste point must shift pending paste offset cleanly (R3 P2-2)"
+        );
+        //     (iii) Explicit Ctrl-C cancellation during lookup discards fallback cleanly!
+        let _ = tui.feed_input(b"\x15");
+        let acts_x = tui.feed_input(paste_missing.as_bytes());
+        let TuiAction::LoadLocalImage { load_gen: gx, path: px, max_remaining_bytes: rem_x } = &acts_x[0] else {
+            return Err(CliError::runtime("expected LoadLocalImage for cancel case"));
+        };
+        let _ = tui.feed_input(b"\x03");
+        let err_x = crate::local_media::load_local_image_sync(px, *rem_x);
+        tui.apply_local_image_loaded(*gx, err_x);
+        assert!(tui.draft().is_empty(), "explicit Ctrl-C cancel must suppress late paste fallback");
+
+        // 1b. Pasting a symlink `.png` path MUST surface the exact refusal (NEVER fallback)!
+        let link_png = dir.path().join("link.png");
+        std::os::unix::fs::symlink(&real_png, &link_png)?;
+        let _ = tui.feed_input(b"\x15");
+        let paste_link = format!("\x1b[200~{}\x1b[201~", link_png.to_string_lossy());
+        let acts_l = tui.feed_input(paste_link.as_bytes());
+        assert_eq!(acts_l.len(), 1);
+        let TuiAction::LoadLocalImage {
+            load_gen: gl,
+            path: pl,
+            max_remaining_bytes: rem_l,
+        } = &acts_l[0]
+        else {
+            return Err(CliError::runtime("expected lexical LoadLocalImage for symlink paste"));
+        };
+        let link_err = crate::local_media::load_local_image_sync(pl, *rem_l);
+        assert!(matches!(&link_err, Err(e) if e.code == "invalid_attachment"));
+        tui.apply_local_image_loaded(*gl, link_err);
+        assert!(tui.draft().is_empty(), "symlink refusal must NOT paste path into draft");
+        assert!(tui.local_warning().is_some_and(|w| w.contains("invalid_attachment")));
+
+        // 2. Pasting an existing `.png` preserves draft text and triggers `LoadLocalImage`!
+        let _ = tui.feed_input(b"\x15check this: ");
+        let paste_real = format!("\x1b[200~{}\x1b[201~", real_png.to_string_lossy());
+        let acts_r = tui.feed_input(paste_real.as_bytes());
+        assert_eq!(acts_r.len(), 1);
+        assert_eq!(tui.draft(), "check this: ");
+        let TuiAction::LoadLocalImage { load_gen: g1, .. } = acts_r[0] else {
+            return Err(CliError::runtime("expected pasted LoadLocalImage"));
+        };
+        tui.apply_local_image_loaded(g1, Ok(staged_png.clone()));
+        assert_eq!(tui.composer_attachments().len(), 1);
+
+        // 3. Stage a second image, start upload, let image 0 finish and fail image 1 ->
+        //    must emit `media_abort` strictly for image 0's `upload_id` and preserve composer!
+        let a2 = tui.feed_input(b"\x15/attach /tmp/two.png\r");
+        let TuiAction::LoadLocalImage { load_gen: g2, .. } = a2[0] else {
+            return Err(CliError::runtime("expected LoadLocalImage 2"));
+        };
+        tui.apply_local_image_loaded(g2, Ok(make_staged_png("two.png", 64)));
+        assert_eq!(tui.composer_attachments().len(), 2);
+
+        let mb0 = tui.feed_input(b"\r");
+        let TuiAction::SendFrame(mb0_f) = &mb0[0] else {
+            return Err(CliError::runtime("expected begin 0"));
+        };
+        let mb0_req: AcpMediaBegin = serde_json::from_slice(&mb0_f.data)?;
+        let mid0 = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let mc0 = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(1, &mb0_req.req_id, &mb0_req.upload_id, "begin", true, mid0, "ok", ""),
+            Instant::now(),
+            0,
+        );
+        let TuiAction::SendFrame(mc0_f) = &mc0[0] else {
+            return Err(CliError::runtime("expected chunk 0"));
+        };
+        let mc0_req: AcpMediaChunk = serde_json::from_slice(&mc0_f.data)?;
+        let me0 = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(2, &mc0_req.req_id, &mc0_req.upload_id, "chunk", true, mid0, "ok", ""),
+            Instant::now(),
+            0,
+        );
+        let TuiAction::SendFrame(me0_f) = &me0[0] else {
+            return Err(CliError::runtime("expected end 0"));
+        };
+        let me0_req: AcpMediaEnd = serde_json::from_slice(&me0_f.data)?;
+        let mb1 = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(3, &me0_req.req_id, &me0_req.upload_id, "end", true, mid0, "ok", ""),
+            Instant::now(),
+            0,
+        );
+        let TuiAction::SendFrame(mb1_f) = &mb1[0] else {
+            return Err(CliError::runtime("expected begin 1"));
+        };
+        let mb1_req: AcpMediaBegin = serde_json::from_slice(&mb1_f.data)?;
+        // Fail image 1 begin -> client must abort ONLY `mb0_req.upload_id`!
+        let ab = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(
+                4,
+                &mb1_req.req_id,
+                &mb1_req.upload_id,
+                "begin",
+                false,
+                "",
+                "media_spool_full",
+                "spool full",
+            ),
+            Instant::now(),
+            0,
+        );
+        assert_eq!(ab.len(), 1);
+        let TuiAction::SendFrame(ab_f) = &ab[0] else {
+            return Err(CliError::runtime("expected media_abort for staged image 0"));
+        };
+        assert_eq!(ab_f.kind, "media_abort");
+        let ab_req: AcpMediaAbort = serde_json::from_slice(&ab_f.data)?;
+        assert_eq!(ab_req.upload_id, mb0_req.upload_id);
+        let done_ab = tui.apply_event_with_actions(
+            AcpAttachEvent::media_ack(5, &ab_req.req_id, &ab_req.upload_id, "abort", true, "", "ok", ""),
+            Instant::now(),
+            0,
+        );
+        assert!(done_ab.is_empty());
+        assert!(!tui.is_uploading_media());
+        assert_eq!(tui.composer_attachments().len(), 2);
+        assert!(
+            tui.local_warning()
+                .is_some_and(|w| w.contains("media_spool_full"))
+        );
+
+        // 4. `/detach 1` removes only the first image; idle standalone Esc clears remaining!
+        let _ = tui.feed_input(b"/detach 1\r");
+        assert_eq!(tui.composer_attachments().len(), 1);
+        assert_eq!(tui.composer_attachments()[0].name, "two.png");
+        let _ = tui.feed_input(b"\x1b");
+        let (esc_acts, _) = tui.flush_standalone_esc_timeout(None);
+        assert!(esc_acts.is_empty());
+        assert!(tui.composer_attachments().is_empty());
+
+        // 5. Transcript TurnStart attachment summary rendering (both Unicode & ASCII, text+img & img-only).
+        tui.apply_event(AcpAttachEvent::TurnStart {
+            seq: 10,
+            turn_id: "t-img-1".into(),
+            source: "human".into(),
+            text: "inspect".into(),
+            continuation: false,
+            attachments: vec![AcpAttachmentSummary {
+                name: "shot.png".into(),
+                mime_type: "image/png".into(),
+                byte_len: 2048,
+            }],
+        });
+        tui.apply_event(AcpAttachEvent::TurnStart {
+            seq: 11,
+            turn_id: "t-img-2".into(),
+            source: "human".into(),
+            text: String::new(),
+            continuation: false,
+            attachments: vec![AcpAttachmentSummary {
+                name: "only.jpg".into(),
+                mime_type: "image/jpeg".into(),
+                byte_len: 512,
+            }],
+        });
+        let rendered = String::from_utf8(tui.render(24, 100, false))
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        assert!(rendered.contains("1 image attached (shot.png 2 KB)"));
+        assert!(rendered.contains("1 image attached (only.jpg 512 B)"));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir294_client_writer_saturation_and_immediate_detach_on_stalled_peer() -> Result<()> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::UnixListener;
+
+        let tmp = tempfile::tempdir()?;
+        let sock = tmp.path().join("stalled-peer.sock");
+        let listener = UnixListener::bind(&sock)?;
+        let peer = tokio::spawn(async move {
+            // Serve 2 sequential stalled-peer connections (Part A: writer saturation
+            // & media correlation disconnect; Part B: loop detach under real saturation).
+            for _ in 0..2 {
+                if let Ok((stream, _)) = listener.accept().await {
+                    tokio::spawn(async move {
+                        let (r, mut w) = stream.into_split();
+                        let mut line = String::new();
+                        let _ = BufReader::new(r).read_line(&mut line).await;
+                        let resp = serde_json::json!({
+                            "code": "ok",
+                            "state": {
+                                "version": 1,
+                                "execution": "seat-stall",
+                                "epoch": 1,
+                                "fence": "open",
+                                "input_state": "idle",
+                                "interactive_backend": "acp"
+                            }
+                        });
+                        let _ = w.write_all(format!("{resp}\n").as_bytes()).await;
+                        // Stop reading entirely so the kernel socket send buffer & `data_tx` saturate!
+                        tokio::time::sleep(Duration::from_secs(10)).await;
+                    });
+                }
+            }
+        });
+
+        // Part A (`P2-4` + `P2-6`): establish REAL `ClientFrameWriter` saturation on a
+        // stalled peer, assert media-bearing `prompt` & `media_begin` fail closed with
+        // `attach_write_queue_saturated` (preserving upload correlation!) while plain
+        // non-media `prompt` returns `Ok(())`, and verify `detach_and_abort` completes
+        // promptly (`< 700ms`) even while `data_tx` is 100% saturated!
+        {
+            let client = ControlClient::unix(&sock, Duration::from_secs(2));
+            let (_resp, stream) = client.attach_stream("seat-stall", 24, 80).await?;
+            let (writer, mut reader) = stream.into_split();
+            let fw = ClientFrameWriter::spawn(writer);
+            let big_payload = encode_acp_prompt_frame(&AcpPromptSubmit {
+                req_id: "fill".into(),
+                text: "X".repeat(24 * 1024),
+                media_ids: Vec::new(),
+            })
+            .map_err(CliError::runtime)?;
+            let mut saturated = false;
+            for _ in 0..256 {
+                match fw.try_send_frame(big_payload.clone()) {
+                    EnqueueOutcome::Queued => {
+                        tokio::task::yield_now().await;
+                    }
+                    EnqueueOutcome::Saturated => {
+                        saturated = true;
+                        break;
+                    }
+                    EnqueueOutcome::Closed => {
+                        return Err(CliError::runtime("writer closed before saturation"));
+                    }
+                }
+            }
+            assert!(saturated, "stalled peer MUST drive ClientFrameWriter to real EnqueueOutcome::Saturated");
+
+            let mut tui_sat = AcpTuiState::new("seat-stall", "ctrl-] d");
+            enable_image_caps(&mut tui_sat, true);
+            let mut usage_task: Option<UsageFetchTask> = None;
+            let mut img_loader = LocalImageLoader::new();
+            let mut noop_usage = |req_id: u64| {
+                let (tx, _rx) = watch::channel(false);
+                let h = tokio::spawn(async move {
+                    (
+                        req_id,
+                        RuntimeUsageOutcome::Cancelled {
+                            cleanup_resolved: true,
+                        },
+                    )
+                });
+                (tx, h)
+            };
+            // Plain text prompt on saturated writer stays connected & preserves draft:
+            let plain_acts = tui_sat.feed_input(b"keep draft\r");
+            dispatch_tui_actions(
+                &mut tui_sat,
+                plain_acts,
+                false,
+                &fw,
+                &mut usage_task,
+                &mut img_loader,
+                &mut noop_usage,
+            )?;
+            assert_eq!(tui_sat.draft(), "keep draft");
+            assert!(tui_sat.pending_submit_req_id().is_none());
+
+            // Media-bearing upload (`media_begin`) on saturated writer MUST fail closed
+            // (`attach_write_queue_saturated`) AND retain upload correlation!
+            let load_acts = tui_sat.feed_input(b"\x15/attach /tmp/sat.png\r");
+            let TuiAction::LoadLocalImage { load_gen: gs, .. } = load_acts[0] else {
+                return Err(CliError::runtime("expected LoadLocalImage"));
+            };
+            tui_sat.apply_local_image_loaded(gs, Ok(make_staged_png("sat.png", 64)));
+            let mb_acts = tui_sat.feed_input(b"\r");
+            let sat_err = dispatch_tui_actions(
+                &mut tui_sat,
+                mb_acts,
+                false,
+                &fw,
+                &mut usage_task,
+                &mut img_loader,
+                &mut noop_usage,
+            )
+            .err()
+            .ok_or_else(|| CliError::runtime("expected attach_write_queue_saturated on media frame"))?;
+            assert!(
+                sat_err.to_string().contains("attach_write_queue_saturated"),
+                "unexpected err: {sat_err}"
+            );
+            assert!(
+                tui_sat.is_uploading_media(),
+                "media upload correlation must remain intact after saturation disconnect trigger"
+            );
+            let aborts = tui_sat.take_abort_frames_for_detach();
+            assert_eq!(aborts.len(), 1, "take_abort_frames_for_detach must retain failed upload_id");
+
+            // Control `detach` path MUST still complete boundedly (< 700ms) while `data_tx` is full!
+            let td = Instant::now();
+            fw.detach_and_abort(aborts, &mut reader, 250).await;
+            assert!(
+                td.elapsed() < Duration::from_millis(700),
+                "detach_and_abort on saturated writer must stay bounded: {:?}",
+                td.elapsed()
+            );
+        }
+
+        // Part B: Verify media-bearing final `prompt` saturation retains `pending_submit_upload_ids`
+        //         and returns `must_disconnect = true`, plus live `run_attach_session_loop`
+        //         `Ctrl-] d` detach returns promptly on stalled peer!
+        {
+            let mut tui_p = AcpTuiState::new("seat-stall", "ctrl-] d");
+            enable_image_caps(&mut tui_p, true);
+            let la = tui_p.feed_input(b"/attach /tmp/p.png\r");
+            let TuiAction::LoadLocalImage { load_gen: gp, .. } = la[0] else {
+                return Err(CliError::runtime("expected LoadLocalImage"));
+            };
+            tui_p.apply_local_image_loaded(gp, Ok(make_staged_png("p.png", 64)));
+            let mb = tui_p.feed_input(b"\r");
+            let TuiAction::SendFrame(mbf) = &mb[0] else {
+                return Err(CliError::runtime("expected begin"));
+            };
+            let mbr: AcpMediaBegin = serde_json::from_slice(&mbf.data)?;
+            let mid = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+            let mc = tui_p.apply_event_with_actions(
+                AcpAttachEvent::media_ack(1, &mbr.req_id, &mbr.upload_id, "begin", true, mid, "ok", ""),
+                Instant::now(),
+                0,
+            );
+            let TuiAction::SendFrame(mcf) = &mc[0] else {
+                return Err(CliError::runtime("expected chunk"));
+            };
+            let mcr: AcpMediaChunk = serde_json::from_slice(&mcf.data)?;
+            let me = tui_p.apply_event_with_actions(
+                AcpAttachEvent::media_ack(2, &mcr.req_id, &mcr.upload_id, "chunk", true, mid, "ok", ""),
+                Instant::now(),
+                0,
+            );
+            let TuiAction::SendFrame(mef) = &me[0] else {
+                return Err(CliError::runtime("expected end"));
+            };
+            let mer: AcpMediaEnd = serde_json::from_slice(&mef.data)?;
+            let pf = tui_p.apply_event_with_actions(
+                AcpAttachEvent::media_ack(3, &mer.req_id, &mer.upload_id, "end", true, mid, "ok", ""),
+                Instant::now(),
+                0,
+            );
+            assert!(matches!(&pf[0], TuiAction::SendFrame(f) if f.kind == "prompt"));
+            assert!(
+                tui_p.on_send_saturated("prompt"),
+                "saturated media-bearing prompt MUST signal disconnect"
+            );
+            let aborts_p = tui_p.take_abort_frames_for_detach();
+            assert_eq!(aborts_p.len(), 1, "staged upload_id must remain correlated across prompt saturation");
+        }
+
+        let client = ControlClient::unix(&sock, Duration::from_secs(2));
+        let (_resp, stream) = client.attach_stream("seat-stall", 24, 80).await?;
+        let (writer, reader) = stream.into_split();
+        let mut tui = AcpTuiState::new("seat-stall", "ctrl-] d");
+        let mut detach = DetachFilter::new("ctrl-] d")?;
+        let (input_tx, mut input_rx) = tokio::sync::mpsc::channel::<std::io::Result<Vec<u8>>>(8);
+        let mut sigwinch = signal(SignalKind::window_change())?;
+        let mut sigterm = signal(SignalKind::terminate())?;
+        let mut sighup = signal(SignalKind::hangup())?;
+        let mut sigint = signal(SignalKind::interrupt())?;
+        let mut rows = 24u16;
+        let mut cols = 80u16;
+
+        let t0 = Instant::now();
+        let feeder = tokio::spawn(async move {
+            let _ = input_tx.send(Ok(b"\x1dd".to_vec())).await;
+        });
+        let (res, _) = run_attach_session_loop(
+            &mut tui,
+            &mut detach,
+            writer,
+            reader,
+            &mut input_rx,
+            &mut rows,
+            &mut cols,
+            false,
+            &mut sigwinch,
+            &mut sigterm,
+            &mut sighup,
+            &mut sigint,
+            |_| Ok(()),
+            |req_id| {
+                let (tx, _rx) = watch::channel(false);
+                let h = tokio::spawn(async move {
+                    (
+                        req_id,
+                        RuntimeUsageOutcome::Cancelled {
+                            cleanup_resolved: true,
+                        },
+                    )
+                });
+                (tx, h)
+            },
+        )
+        .await;
+        let _ = feeder.await;
+        assert!(matches!(res, Ok(AttachExitReason::Detached)));
+        assert!(
+            t0.elapsed() < Duration::from_millis(700),
+            "Ctrl-] d detach must return promptly on stalled peer: {:?}",
+            t0.elapsed()
+        );
+        peer.abort();
         Ok(())
     }
 }

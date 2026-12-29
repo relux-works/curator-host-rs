@@ -10,14 +10,19 @@ use crate::{
     ControlClient, HostConfig, TransportError,
     acp::{self, AcpTranscript},
     ipc,
+    media_custody::{
+        ActiveUploadIo, CleanupOutcome, MediaRegistry, SPOOL_TEARDOWN_BUDGET, SpoolCustodyGate,
+        SpoolOpGuard, mint_media_id, recv_or_close_drain, spawn_spool_io,
+    },
     pty::{NativeSession, PasteOutcome, StartSpec},
     runner::{RunnerClient, RunnerConfig, RunnerServer},
     seat_files::{quarantine_runtime, unquarantine_runtime},
     startup_attachments::{self, LogStamp},
     structured::{
         CandidateRegisterFn, CleanupStatus, StructuredBackend, StructuredCandidateCustody,
-        StructuredDriverKind, StructuredEventSink, StructuredSpawnSpec, SubmitTurn, TurnOrigin,
-        TurnOutcome, spawn_structured_backend, validate_structured_command,
+        StructuredDriverKind, StructuredEventSink, StructuredSpawnSpec, SubmitTurn,
+        SubmitTurnImage, TurnOrigin, TurnOutcome, spawn_structured_backend,
+        validate_structured_command,
     },
     tmux::TmuxBackend,
     unstuck::{self, Engine},
@@ -29,17 +34,20 @@ use sanctuary_core::{
     PtyAction, QuiescenceProbe, ReminderDecision, ReminderState, SessionGuardState,
     StarvationEpisode, StarvationStepAction, WakeDecision, WakeHookState,
 };
-use sanctuary_store::{SessionStore, StoreError, serialized_state_len};
+use sanctuary_store::{MediaSpool, SessionStore, StoreError, serialized_state_len};
 use sanctuary_wire::{
-    AcpInflightTurn, GO_ZERO_TIME, GoBytes, GoSlice, GoalControl, GoalSpec, GoalStatus, GoalStep,
-    IngressEvent, IngressStatus, InteractiveQueueItem, InternalNoticeOrigin, MAX_FRAME_BYTES,
-    MAX_RECORDS, ModelSwitchControl, Notice, PendingPtySubmit, PendingPtySubmitItem,
-    PendingSubmitPhase, QueueStarvationFinding, Record, Reminder, Request, Response,
-    RunnerRequest, RunnerResponse, Selection, StartupAttachments, State, UnstuckEvent,
-    WaitDelivery, WakeEvent, WakeHook, WireAccessMode, WireFence, WireGoalState,
-    WireGoalStepState, WireInputState, WireInteractiveBackend, WireInteractiveDelivery, WireMode,
-    WireRecordState, digest_notice_mode, is_scalar, validate_acp_session_id, validate_notice,
-    validate_selection,
+    AcpAttachmentSummary, AcpInflightTurn, GO_ZERO_TIME, GoBytes, GoSlice,
+    GoalControl, GoalSpec, GoalStatus, GoalStep, IngressEvent, IngressStatus,
+    InteractiveQueueItem, InternalNoticeOrigin, MAX_ACP_IMAGE_BYTES, MAX_FRAME_BYTES, MAX_RECORDS,
+    ModelSwitchControl, Notice, PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase,
+    QueueStarvationFinding, Record, Reminder, Request, Response, RunnerRequest, RunnerResponse,
+    Selection, StartupAttachments, State, UnstuckEvent, WaitDelivery, WakeEvent, WakeHook,
+    WireAccessMode, WireFence, WireGoalState, WireGoalStepState, WireInputState,
+    WireInteractiveBackend, WireInteractiveDelivery, WireMode, WireRecordState, digest_notice_mode,
+    interactive_attachment_accounting_bytes, is_scalar, sanitize_acp_attachment_name,
+    state_has_acp_media, strip_pending_attachments, validate_acp_image_mime,
+    validate_acp_session_id, validate_acp_upload_id, validate_notice, validate_selection,
+    validate_sha256_hex,
 };
 use sha2::{Digest, Sha256};
 use std::{
@@ -342,6 +350,10 @@ pub(crate) struct Inner {
     ingress_status: Vec<IngressStatus>,
     ingress_seen_order: VecDeque<String>,
     ingress_seen_digests: HashMap<String, String>,
+    /// 5-state ACP media spool ownership & quota ledger (`HS-ACP-013`).
+    media: MediaRegistry,
+    /// Monotonic connection ID assigned to each ACP attach session (`HS-ACP-013`).
+    next_attach_conn_id: u64,
 }
 
 /// `HS-WAKE-009` observation counters. An unstuck observation (a capture,
@@ -1106,8 +1118,16 @@ struct StartupLog {
 
 pub(crate) struct Host {
     pub cfg: HostConfig,
-    /// Taken (and the host.lock released) by `close()`.
-    store: Mutex<Option<SessionStore>>,
+    /// Lazily opened descriptor-anchored `0700` `<state_dir>/acp-media/` handle.
+    /// Declared strictly BEFORE `store` so Rust's deterministic drop order ALWAYS
+    /// drops every cached spool descriptor BEFORE releasing `host.lock` (`HS-ACP-013` R3 P1).
+    media_spool: Mutex<Option<Arc<MediaSpool>>>,
+    /// Taken (and the host.lock released) by `close()`. Wrapped in `Arc` so
+    /// every active [`SpoolOpGuard`] pins flock custody through its exact worker
+    /// lifetime even after the final external `Arc<Host>` drops (`HS-ACP-013`).
+    store: Mutex<Option<Arc<SessionStore>>>,
+    /// Host-level spool custody gate drained before releasing `store` (`HS-ACP-013`).
+    spool_gate: Arc<SpoolCustodyGate>,
     inner: Mutex<Inner>,
     runner: tokio::sync::Mutex<Option<RunnerLink>>,
     runner_server: Mutex<Option<RunnerServer>>,
@@ -1175,6 +1195,33 @@ pub(crate) struct Host {
     /// scan completes and BEFORE acquiring `self.lock()` to publish the sample.
     #[cfg(test)]
     descendant_scan_barrier: std::sync::Mutex<Option<(Arc<Notify>, Arc<Notify>)>>,
+    /// Optional test barrier fired inside `media_begin_open` on its detached OS
+    /// worker before `open_new` returns, enabling deterministic stalled-worker
+    /// EOF and late-completion reconciliation tests (`Gate-2 R2 P1-1/P1-2`).
+    #[cfg(test)]
+    media_begin_test_barrier: std::sync::Mutex<
+        Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
+    >,
+    /// Optional test barrier fired inside `flush_acp`'s unlocked detached media
+    /// read worker before returning to Step C atomic revalidation (`Gate-2 R3 P2-8`).
+    #[cfg(test)]
+    flush_acp_media_read_barrier: std::sync::Mutex<
+        Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>,
+    >,
+}
+
+/// RAII scope guard counting one live spawned media worker for `conn_id` so
+/// `MediaRegistry::closing_conns` is retired automatically once BOTH the
+/// disconnect sweep and every live worker for `conn_id` finish (`Gate-2 R2 P2-1`).
+pub(crate) struct ConnMediaOpGuard {
+    host: Arc<Host>,
+    conn_id: u64,
+}
+
+impl Drop for ConnMediaOpGuard {
+    fn drop(&mut self) {
+        self.host.lock().media.end_conn_media_op(self.conn_id);
+    }
 }
 
 struct FreezeIntentGuard<'a> {
@@ -1225,6 +1272,25 @@ pub(crate) fn is_stop_resumable(s: &State) -> bool {
         || fence == WireFence::Unknown
         || (s.frozen && s.pre_freeze_fence.unwrap_or(fence) == WireFence::Unknown)
         || s.acp_inflight.is_some())
+}
+
+/// Whether a same-backend ACP seat stopped while in persistent media quarantine
+/// (`acp_media_quarantined_reason` non-empty, `acp_inflight` absent, NOT
+/// security-stopped) can clear ONLY `stop_requested` on same-backend ACP
+/// `--resume-stopped` while strictly preserving `fence = Unknown` (or
+/// `frozen` + `pre_freeze_fence = Unknown`) and `acp_media_quarantined_reason`
+/// until explicit operator `release` (`HS-ACP-013` Gate-2 P1-6).
+pub(crate) fn is_acp_media_quarantine_stop_resumable(s: &State) -> bool {
+    let fence = s.fence.unwrap_or(WireFence::Unknown);
+    let has_quarantine_unknown = !s.acp_media_quarantined_reason.is_empty()
+        && (fence == WireFence::Unknown
+            || (s.frozen && s.pre_freeze_fence.unwrap_or(fence) == WireFence::Unknown));
+    s.mode == Some(WireMode::Interactive)
+        && s.interactive_backend == Some(WireInteractiveBackend::Acp)
+        && !s.security_stopped
+        && s.input_state != Some(WireInputState::SecurityStop)
+        && s.acp_inflight.is_none()
+        && has_quarantine_unknown
 }
 
 /// `--resume-stopped`: clears an ordinary persisted `stop` latch so a
@@ -3515,6 +3581,543 @@ impl Host {
         compact_wait_offer_state(&inner.state, inner.waiters.len(), inner.background)
     }
 
+    /// Snapshot with all queued attachment metadata stripped for Tier-1 (`wait`/
+    /// `drain`/timeout) and legacy v1 (`!acp_v2`) attach responses (`HS-ACP-013`).
+    pub(crate) fn snapshot_without_media(&self) -> State {
+        strip_pending_attachments(self.snapshot())
+    }
+
+    /// Projects attach responses cleanly: full snapshot on v2, stripped on v1 (`HS-ACP-013`).
+    pub(crate) fn snapshot_for_attach(&self, acp_v2: bool) -> State {
+        if acp_v2 {
+            self.snapshot()
+        } else {
+            self.snapshot_without_media()
+        }
+    }
+
+    /// Allocates one monotonic connection identifier for an ACP attach session (`HS-ACP-013`).
+    pub(crate) fn alloc_attach_conn_id(&self) -> u64 {
+        let mut inner = self.lock();
+        inner.next_attach_conn_id = inner.next_attach_conn_id.saturating_add(1).max(1);
+        inner.next_attach_conn_id
+    }
+
+    /// Immediately closes spool admission BEFORE joining `dispatcher_task` during
+    /// daemon teardown so no new spool workers start while shutting down (`HS-ACP-013`).
+    pub(crate) fn begin_spool_shutdown(&self) {
+        self.spool_gate.close_admission();
+    }
+
+    /// Acquires one [`SpoolOpGuard`] pinning `Arc<SessionStore>` (`host.lock`)
+    /// BEFORE any lazy `open_or_create_media_spool()` filesystem call so
+    /// shutdown accounting and flock custody cover even the first open (`HS-ACP-013`).
+    /// Must NEVER be called while holding `inner`, `mode_freeze_lock`,
+    /// `acp_spawn_lock`, `store`, or `AcpTranscript`.
+    pub(crate) fn acquire_spool_op(
+        &self,
+        create_if_missing: bool,
+    ) -> Result<Option<SpoolOpGuard>, TransportError> {
+        if self.spool_gate.is_closed() {
+            return Err(coded("host_unavailable"));
+        }
+        let Some(store_arc) = lock(&self.store).clone() else {
+            return Err(coded("host_unavailable"));
+        };
+        if let Some(sp) = lock(&self.media_spool).clone() {
+            let guard = self
+                .spool_gate
+                .try_acquire(sp, store_arc)
+                .ok_or_else(|| coded("host_unavailable"))?;
+            return Ok(Some(guard));
+        }
+        if !create_if_missing {
+            return Ok(None);
+        }
+        // Acquire counted, store-pinning guard BEFORE touching the filesystem!
+        let mut guard = self
+            .spool_gate
+            .try_acquire_unopened(store_arc)
+            .ok_or_else(|| coded("host_unavailable"))?;
+        let opened = Arc::new(guard.store_custody().open_or_create_media_spool()?);
+        let sp = {
+            let mut slot = lock(&self.media_spool);
+            if self.spool_gate.is_closed() {
+                drop(opened);
+                return Err(coded("host_unavailable"));
+            }
+            if let Some(existing) = slot.as_ref() {
+                Arc::clone(existing)
+            } else {
+                *slot = Some(Arc::clone(&opened));
+                opened
+            }
+        };
+        guard.attach_spool(sp);
+        Ok(Some(guard))
+    }
+
+    /// Unlinks all `pending_media_deletes` on a detached OS worker strictly
+    /// outside all host locks, cancellation-aware on `shutdown` while retaining
+    /// `SpoolOpGuard` custody on any wedged worker (`HS-ACP-013`).
+    pub(crate) async fn drain_pending_media_deletes(&self) {
+        self.drain_pending_media_deletes_inner(None).await;
+    }
+
+    pub(crate) async fn drain_pending_media_deletes_bounded(&self, limit: Duration) {
+        self.drain_pending_media_deletes_inner(Some(limit)).await;
+    }
+
+    /// Transfers `pending_media_deletes` to a tracked detached OS worker WITHOUT
+    /// blocking the attach event loop, keeping every entry charged in `deleting`
+    /// until verified unlink completes (`HS-ACP-013` Gate-2 P2-1).
+    pub(crate) fn spawn_drain_pending_media_deletes(self: &Arc<Self>) {
+        let host = Arc::clone(self);
+        tokio::spawn(async move {
+            host.drain_pending_media_deletes().await;
+        });
+    }
+
+    async fn drain_pending_media_deletes_inner(&self, limit: Option<Duration>) {
+        let batch: Vec<(String, usize)> = {
+            let mut inner = self.lock();
+            std::mem::take(&mut inner.media.pending_media_deletes)
+        };
+        if batch.is_empty() {
+            return;
+        }
+        let guard = match self.acquire_spool_op(false) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                // Spool dir does not exist on disk -> entries are absent; release quota.
+                let mut inner = self.lock();
+                inner.media.finish_deleted_media(&batch, &HashSet::new());
+                return;
+            }
+            Err(_) => {
+                // Spool gate closed -> put batch back so unreclaimed accounting stays conservative.
+                let mut inner = self.lock();
+                inner.media.pending_media_deletes.extend(batch);
+                return;
+            }
+        };
+        let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
+        let host_weak = self.self_ref.clone();
+        let batch_for_worker = batch.clone();
+        let rx = spawn_spool_io("acp-media-unlink", move || {
+            let failed_set: HashSet<String> = match guard.spool() {
+                Some(sp) => match sp.unlink_media_ids(&ids) {
+                    Ok(errs) => errs.into_iter().map(|(id, _)| id).collect(),
+                    Err(_) => ids.into_iter().collect(),
+                },
+                None => ids.into_iter().collect(),
+            };
+            // Drop `guard` (closing spool FDs) BEFORE updating `inner`!
+            drop(guard);
+            if let Some(host) = host_weak.upgrade() {
+                let mut inner = host.lock();
+                inner
+                    .media
+                    .finish_deleted_media(&batch_for_worker, &failed_set);
+            }
+        });
+        let mut shutdown = self.shutdown_rx();
+        match limit {
+            Some(dur) => {
+                let _ = tokio::time::timeout(dur, rx).await;
+            }
+            None => {
+                tokio::select! {
+                    _ = rx => {}
+                    () = crate::util::until_true(&mut shutdown) => {}
+                }
+            }
+        }
+    }
+
+    pub(crate) fn media_begin_conn_op(self: &Arc<Self>, conn_id: u64) -> ConnMediaOpGuard {
+        self.lock().media.begin_conn_media_op(conn_id);
+        ConnMediaOpGuard {
+            host: Arc::clone(self),
+            conn_id,
+        }
+    }
+
+    pub(crate) fn media_mark_conn_closing(&self, conn_id: u64) {
+        self.lock().media.mark_conn_closing(conn_id);
+    }
+
+    pub(crate) fn media_finish_conn_disconnect(&self, conn_id: u64) {
+        self.lock().media.finish_conn_disconnect(conn_id);
+    }
+
+    pub(crate) fn media_is_conn_closing(&self, conn_id: u64) -> bool {
+        self.lock().media.is_conn_closing(conn_id)
+    }
+
+    /// Reconciles an abandoned [`ActiveUploadIo`] whose connection disconnected
+    /// before receiving the worker outcome (`HS-ACP-013` Gate-2 P1-2).
+    pub(crate) async fn media_reconcile_abandoned_active_io(
+        &self,
+        conn_id: u64,
+        mut io: ActiveUploadIo,
+    ) {
+        let up_id = io.upload_id.clone();
+        let rx_clean = spawn_spool_io("acp-media-abandoned", move || {
+            let failed = io.cleanup_temp_now();
+            drop(io);
+            failed
+        });
+        let outcome = match recv_or_close_drain(rx_clean, SPOOL_TEARDOWN_BUDGET).await {
+            Some(failed) => CleanupOutcome::from_failed_names(failed),
+            None => CleanupOutcome::Unconfirmed {
+                include_final: false,
+            },
+        };
+        self.media_finish_active_failed(conn_id, &up_id, outcome);
+    }
+
+    /// Reconciles a finalized `<media_id>.img` whose `promote_active_to_staged`
+    /// was refused because `conn_id` entered disconnect teardown (`HS-ACP-013` P1-2).
+    pub(crate) async fn media_reconcile_unpromoted_final(
+        &self,
+        conn_id: u64,
+        upload_id: &str,
+        media_id: &str,
+    ) {
+        let guard = match self.acquire_spool_op(false) {
+            Ok(Some(g)) => g,
+            Ok(None) | Err(_) => {
+                self.media_finish_active_failed(
+                    conn_id,
+                    upload_id,
+                    CleanupOutcome::Unconfirmed {
+                        include_final: true,
+                    },
+                );
+                return;
+            }
+        };
+        let mid = media_id.to_owned();
+        let rx = spawn_spool_io("acp-media-unpromoted", move || {
+            let name = sanctuary_store::media_final_name(&mid);
+            let res = match guard.spool() {
+                Some(sp) => match sp.unlink_generated_name(&name) {
+                    Ok(_) => CleanupOutcome::VerifiedClean,
+                    Err(_) => CleanupOutcome::UnreclaimedNames(vec![name]),
+                },
+                None => CleanupOutcome::Unconfirmed {
+                    include_final: true,
+                },
+            };
+            drop(guard);
+            res
+        });
+        let outcome = match recv_or_close_drain(rx, SPOOL_TEARDOWN_BUDGET).await {
+            Some(o) => o,
+            None => CleanupOutcome::Unconfirmed {
+                include_final: true,
+            },
+        };
+        self.media_finish_active_failed(conn_id, upload_id, outcome);
+    }
+
+    /// Validates and reserves one active image upload on `conn_id`, minting a
+    /// fresh 32-hex `media_id` (`HS-ACP-013`). Runs lock-free before opening disk.
+    pub(crate) async fn media_begin_open(
+        &self,
+        conn_id: u64,
+        upload_id: &str,
+        mime_type: &str,
+        byte_len: u32,
+        sha256: &str,
+        name: &str,
+    ) -> Result<(String, ActiveUploadIo), (&'static str, String)> {
+        if validate_acp_upload_id(upload_id).is_err() {
+            return Err(("invalid_attachment", "invalid upload_id".to_owned()));
+        }
+        let canon_mime = validate_acp_image_mime(mime_type)
+            .map_err(|code| (code, format!("unsupported media type: {mime_type}")))?;
+        let byte_len_usize = usize::try_from(byte_len).unwrap_or(usize::MAX);
+        if byte_len_usize == 0 || byte_len_usize > MAX_ACP_IMAGE_BYTES {
+            return Err((
+                "attachment_too_large",
+                format!("image size {byte_len} exceeds 4 MiB limit"),
+            ));
+        }
+        if validate_sha256_hex(sha256).is_err() {
+            return Err(("invalid_attachment", "invalid sha256 digest".to_owned()));
+        }
+        let clean_name = sanitize_acp_attachment_name(name);
+
+        // Drain any already-queued post-settlement deletes before checking seat quota!
+        self.drain_pending_media_deletes().await;
+
+        let media_id = mint_media_id()
+            .map_err(|_| ("host_unavailable", "failed to allocate media_id".to_owned()))?;
+        {
+            let mut inner = self.lock();
+            if self.is_shutting_down() || inner.poisoned || inner.acp_retiring {
+                return Err(("host_unavailable", "host unavailable".to_owned()));
+            }
+            if let Err(err) = Self::check_attach_admitted_state(&inner.state) {
+                let code = match err.code() {
+                    "security_stopped" => "security_stopped",
+                    "session_stopped" => "session_stopped",
+                    "session_frozen" => "session_frozen",
+                    "access_locked" => "access_locked",
+                    _ => "host_unavailable",
+                };
+                return Err((code, err.to_string()));
+            }
+            if inner.state.mode != Some(WireMode::Interactive)
+                || inner.state.interactive_backend != Some(WireInteractiveBackend::Acp)
+                || self.effective_interactive_delivery(&inner.state)
+                    == WireInteractiveDelivery::WaitOnly
+            {
+                return Err((
+                    "acp_image_unsupported",
+                    "image attachments are unavailable on this delivery mode/backend".to_owned(),
+                ));
+            }
+            let agent_ok = matches!(
+                inner.interactive.as_ref(),
+                Some(Interactive::Acp(acp)) if acp.is_alive() && acp.supports_images()
+            );
+            if !agent_ok {
+                return Err((
+                    "acp_image_unsupported",
+                    "connected ACP agent does not advertise promptCapabilities.image".to_owned(),
+                ));
+            }
+            let state_ref = inner.state.clone();
+            if let Err(code) = inner.media.reserve_active_upload(
+                &state_ref,
+                conn_id,
+                upload_id.to_owned(),
+                media_id.clone(),
+                byte_len_usize,
+                canon_mime.to_owned(),
+                sha256.to_owned(),
+                clean_name,
+            ) {
+                return Err((code, format!("media upload refused: {code}")));
+            }
+        }
+
+        // Open `MediaSpool` & `.tmp.<media_id>` strictly on a detached OS worker!
+        let host_arc = self
+            .self_ref
+            .upgrade()
+            .ok_or(("host_unavailable", "host dropped".to_owned()))?;
+        let upload_id_owned = upload_id.to_owned();
+        let media_id_owned = media_id.clone();
+        let mime_owned = canon_mime.to_owned();
+        let sha_owned = sha256.to_owned();
+        let rx = spawn_spool_io("acp-media-begin", move || {
+            let guard = match host_arc.acquire_spool_op(true) {
+                Ok(Some(g)) => g,
+                Ok(None) | Err(_) => {
+                    return Err(("host_storage_unavailable", CleanupOutcome::VerifiedClean));
+                }
+            };
+            let io = ActiveUploadIo::open_new(
+                upload_id_owned,
+                media_id_owned,
+                byte_len_usize,
+                mime_owned,
+                sha_owned,
+                guard,
+            )?;
+            #[cfg(test)]
+            if let Some((entered_tx, release_rx)) = lock(&host_arc.media_begin_test_barrier).take() {
+                let _ = entered_tx.send(());
+                let _ = release_rx.recv();
+            }
+            Ok(io)
+        });
+        match rx.await {
+            Ok(Ok(io)) => {
+                if self.media_is_conn_closing(conn_id) {
+                    self.media_reconcile_abandoned_active_io(conn_id, io).await;
+                    return Err(("host_unavailable", "connection closing".to_owned()));
+                }
+                Ok((media_id, io))
+            }
+            Ok(Err((code, cleanup_outcome))) => {
+                let mut inner = self.lock();
+                inner
+                    .media
+                    .finish_failed_active_upload(conn_id, upload_id, cleanup_outcome);
+                Err((code, format!("failed to open staging file: {code}")))
+            }
+            Err(_) => {
+                let mut inner = self.lock();
+                inner.media.finish_failed_active_upload(
+                    conn_id,
+                    upload_id,
+                    CleanupOutcome::Unconfirmed {
+                        include_final: false,
+                    },
+                );
+                Err(("host_unavailable", "spool worker terminated".to_owned()))
+            }
+        }
+    }
+
+    pub(crate) fn media_finish_active_to_staged(
+        &self,
+        conn_id: u64,
+        upload_id: &str,
+        media_id: &str,
+    ) -> bool {
+        self.lock()
+            .media
+            .promote_active_to_staged(conn_id, upload_id, media_id)
+            .is_some()
+    }
+
+    pub(crate) fn media_finish_active_failed(
+        &self,
+        conn_id: u64,
+        upload_id: &str,
+        outcome: CleanupOutcome,
+    ) {
+        self.lock()
+            .media
+            .finish_failed_active_upload(conn_id, upload_id, outcome);
+    }
+
+    /// Aborts ONE staged upload strictly matching `(conn_id, upload_id)` without
+    /// touching any other active or staged upload (`HS-ACP-013`). Returns `true`
+    /// if a matching staged entry was found and unlinked, `false` if already closed.
+    pub(crate) async fn media_abort_staged_upload(&self, conn_id: u64, upload_id: &str) -> bool {
+        let entry = self
+            .lock()
+            .media
+            .take_staged_for_abort(conn_id, upload_id);
+        let Some((media_id, byte_len)) = entry else {
+            return false;
+        };
+        let batch = vec![(media_id, byte_len)];
+        self.unlink_media_batch_detached(batch).await;
+        true
+    }
+
+    /// Cleans up ALL remaining `Staged` entries owned by `conn_id` on disconnect
+    /// (NEVER touching `Uncertain` or `Committed` blobs, `HS-ACP-013`).
+    pub(crate) async fn media_cleanup_conn_staged(&self, conn_id: u64) {
+        let batch = self
+            .lock()
+            .media
+            .take_all_conn_staged_for_disconnect(conn_id);
+        if batch.is_empty() {
+            return;
+        }
+        self.unlink_media_batch_detached(batch).await;
+    }
+
+    async fn unlink_media_batch_detached(&self, batch: Vec<(String, usize)>) {
+        let guard = match self.acquire_spool_op(false) {
+            Ok(Some(g)) => g,
+            Ok(None) => {
+                self.lock()
+                    .media
+                    .finish_deleted_media(&batch, &HashSet::new());
+                return;
+            }
+            Err(_) => {
+                let mut inner = self.lock();
+                let all_failed: HashSet<String> = batch.iter().map(|(id, _)| id.clone()).collect();
+                inner.media.finish_deleted_media(&batch, &all_failed);
+                return;
+            }
+        };
+        let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
+        let host_weak = self.self_ref.clone();
+        let batch_for_worker = batch.clone();
+        let rx = spawn_spool_io("acp-media-cleanup", move || {
+            let failed: HashSet<String> = match guard.spool() {
+                Some(sp) => match sp.unlink_media_ids(&ids) {
+                    Ok(errs) => errs.into_iter().map(|(id, _)| id).collect(),
+                    Err(_) => ids.into_iter().collect(),
+                },
+                None => ids.into_iter().collect(),
+            };
+            drop(guard);
+            if let Some(host) = host_weak.upgrade() {
+                host.lock()
+                    .media
+                    .finish_deleted_media(&batch_for_worker, &failed);
+            }
+        });
+        if matches!(
+            tokio::time::timeout(SPOOL_TEARDOWN_BUDGET, rx).await,
+            Ok(Err(_))
+        ) {
+            // Detached thread creation or execution failed before running cleanup:
+            // move every ID conservatively into `unreclaimed` so quota is retained!
+            let all_failed: HashSet<String> = batch.iter().map(|(id, _)| id.clone()).collect();
+            self.lock()
+                .media
+                .finish_deleted_media(&batch, &all_failed);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_acquire_spool_op(&self) -> Result<Option<SpoolOpGuard>, TransportError> {
+        self.acquire_spool_op(true)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_acquire_unopened_spool_op(&self) -> Result<SpoolOpGuard, TransportError> {
+        let Some(store_arc) = lock(&self.store).clone() else {
+            return Err(coded("host_unavailable"));
+        };
+        self.spool_gate
+            .try_acquire_unopened(store_arc)
+            .ok_or_else(|| coded("host_unavailable"))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_spool_usage(&self) -> (usize, usize) {
+        let inner = self.lock();
+        inner.media.spool_usage(&inner.state)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_inject_next_write_error(&self, err: Option<StoreError>) {
+        *lock(&self.inject_next_write_error) = err;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_media_begin_barrier(
+        &self,
+        entered_tx: std::sync::mpsc::SyncSender<()>,
+        release_rx: std::sync::mpsc::Receiver<()>,
+    ) {
+        *lock(&self.media_begin_test_barrier) = Some((entered_tx, release_rx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_closing_conns_len(&self) -> usize {
+        self.lock().media.closing_conns.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_media_spool_is_cached(&self) -> bool {
+        lock(&self.media_spool).is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_flush_acp_media_read_barrier(
+        &self,
+        entered_tx: std::sync::mpsc::SyncSender<()>,
+        release_rx: std::sync::mpsc::Receiver<()>,
+    ) {
+        *lock(&self.flush_acp_media_read_barrier) = Some((entered_tx, release_rx));
+    }
+
     fn bump_native_input_epoch(&self) {
         if let Some(Interactive::Native(session)) = self.interactive() {
             session.bump_input_epoch();
@@ -3642,11 +4245,11 @@ fn hook_matches_goal_event(hook: &WakeHook) -> bool {
 }
 
 fn interactive_queue_accounting_bytes(q: &[InteractiveQueueItem]) -> usize {
-    q.iter()
-        .fold(0usize, |acc, e| {
-            acc.saturating_add(e.prompt.len())
-                .saturating_add(e.source.len())
-        })
+    q.iter().fold(0usize, |acc, e| {
+        acc.saturating_add(e.prompt.len())
+            .saturating_add(e.source.len())
+            .saturating_add(interactive_attachment_accounting_bytes(&e.attachments))
+    })
 }
 
 fn acp_prospective_fits_admission_budget_inner(
@@ -3879,6 +4482,13 @@ fn acp_prospective_fits_admission_budget_with_hooks(
             }
         }
     }
+    if state_has_acp_media(&prospective) {
+        prospective.version = 5;
+        keep_longer_go_json(
+            &mut prospective.acp_media_quarantined_reason,
+            "acp_image_unsupported",
+        );
+    }
     prospective.acp_inflight = Some(AcpInflightTurn {
         item_id: worst_id,
         item_rev: u64::MAX,
@@ -3902,9 +4512,19 @@ impl Host {
     /// and any newly materialized or rebound `starvation` finding + matching
     /// hook receipts settle before dispatch) fits within
     /// `MAX_ADMISSION_STATE_BYTES` with dual worst-case 6x-escaped 256-byte
-    /// SIDs (`HS-ACP-005`, `DIR-259`). Always preserves recovery admission when
-    /// the protected ambiguous turn is the only queued item.
+    /// SIDs (`HS-ACP-005`, `DIR-259`). For media-bearing restored states,
+    /// unconditionally enforces `MAX_PENDING_ITEMS`, array-inclusive
+    /// `MAX_PENDING_BYTES`, and `MAX_ADMISSION_STATE_BYTES` BEFORE successor
+    /// projection or early returns (`HS-ACP-013`).
     fn acp_startup_fits_dispatch_budget(state: &State) -> bool {
+        if state_has_acp_media(state)
+            && (state.pending_interactive.len() > MAX_PENDING_ITEMS
+                || interactive_queue_accounting_bytes(&state.pending_interactive)
+                    > MAX_PENDING_BYTES
+                || serialized_state_len(state).is_none_or(|n| n > MAX_ADMISSION_STATE_BYTES))
+        {
+            return false;
+        }
         let mut check = state.clone();
         if let Some(inflight) = check.acp_inflight.take() {
             check
@@ -3956,7 +4576,29 @@ impl Host {
                 .as_ref()
                 .map(|c| (c.token, c.revoked, c.items.len()));
             let mut next = inner.state.clone();
-            let out = f(&mut inner, &mut next)?;
+            let out_res = f(&mut inner, &mut next);
+            let out = match out_res {
+                Ok(val) => val,
+                Err(err) => {
+                    // Any verified `conn_id`-owned `Committing` media moved by `f`
+                    // before a definite refusal transitions atomically to `Deleting`.
+                    let abort_ids: Vec<String> = inner.media.committing.keys().cloned().collect();
+                    if !abort_ids.is_empty() {
+                        let to_del = inner.media.abort_committing_for_delete(&abort_ids);
+                        inner.media.pending_media_deletes.extend(to_del);
+                    }
+                    return Err(err);
+                }
+            };
+            if state_has_acp_media(&next) {
+                if next.mode == Some(WireMode::Interactive)
+                    && next.interactive_backend == Some(WireInteractiveBackend::Acp)
+                {
+                    next.version = 5;
+                }
+            } else if next.version == 5 {
+                next.version = 1;
+            }
             let mut auto_q_snap = None;
             let mut auto_status = None;
             if kind == CommitKind::Startup || next != inner.state {
@@ -3964,11 +4606,19 @@ impl Host {
                 next.background_work = 0;
                 next.program_status = None;
                 let fits = compact_applied_to_fit(&mut next);
+                let abort_committing = |inner: &mut Inner| {
+                    let abort_ids: Vec<String> = inner.media.committing.keys().cloned().collect();
+                    if !abort_ids.is_empty() {
+                        let to_del = inner.media.abort_committing_for_delete(&abort_ids);
+                        inner.media.pending_media_deletes.extend(to_del);
+                    }
+                };
                 if matches!(
                     kind,
                     CommitKind::Admission | CommitKind::GoalAdmission | CommitKind::AcpPromote
                 ) {
                     if !fits {
+                        abort_committing(&mut inner);
                         return Err(StoreError::StateCapacityExceeded.into());
                     }
                     // Exact serialized preflight for durable `State.acp_session_id`
@@ -4011,6 +4661,7 @@ impl Host {
                         && next.interactive_backend == Some(WireInteractiveBackend::Acp)
                         && !fits_budget
                     {
+                        abort_committing(&mut inner);
                         return Err(StoreError::StateCapacityExceeded.into());
                     }
                 } else if kind == CommitKind::AcpDispatch
@@ -4018,10 +4669,12 @@ impl Host {
                         || serialized_state_len(&next)
                             .is_none_or(|n| n > MAX_ADMISSION_STATE_BYTES))
                 {
+                    abort_committing(&mut inner);
                     return Err(StoreError::StateCapacityExceeded.into());
                 }
                 let store = lock(&self.store);
                 let Some(store) = store.as_ref() else {
+                    abort_committing(&mut inner);
                     return Err(coded("host_unavailable"));
                 };
                 #[cfg(test)]
@@ -4033,6 +4686,24 @@ impl Host {
                 let write_res = store.write(&next);
                 match write_res {
                     Ok(()) => {
+                        let after_media_ids: HashSet<&str> = next
+                            .pending_interactive
+                            .iter()
+                            .flat_map(|i| i.attachments.iter().map(|a| a.media_id.as_str()))
+                            .collect();
+                        let removed_committed: Vec<(String, usize)> = inner
+                            .state
+                            .pending_interactive
+                            .iter()
+                            .flat_map(|i| i.attachments.iter())
+                            .filter(|a| !after_media_ids.contains(a.media_id.as_str()))
+                            .map(|a| {
+                                (
+                                    a.media_id.clone(),
+                                    usize::try_from(a.byte_len).unwrap_or(usize::MAX),
+                                )
+                            })
+                            .collect();
                         if inner.safety_poisoned
                             && next.input_state == Some(WireInputState::Busy)
                             && next.input_state != inner.state.input_state
@@ -4079,6 +4750,9 @@ impl Host {
                         }
                         let was_frozen = inner.state.frozen;
                         inner.state = next;
+                        if !removed_committed.is_empty() {
+                            inner.media.enqueue_removed_committed(removed_committed);
+                        }
                         // Atomically invalidate automatic goal quiescence
                         // baseline & bump `goal_idle_episode` inside the exact
                         // publication lock whenever busy work, queued records/
@@ -4123,11 +4797,20 @@ impl Host {
                         | StoreError::StateUnreadable(_)
                         | StoreError::StateUpdateUnknown),
                     ) => {
+                        // HS-ACP-013 P0-1: detach ALL committing media into `Uncertain`
+                        // atomically BEFORE returning error so disconnect/`media_abort`
+                        // can NEVER unlink blobs that may be referenced by replaced state!
+                        let uncertain_ids: Vec<String> =
+                            inner.media.committing.keys().cloned().collect();
+                        if !uncertain_ids.is_empty() {
+                            inner.media.mark_committing_uncertain(&uncertain_ids);
+                        }
                         inner.poisoned = true;
                         inner.acp_retiring = true;
                         return Err(e.into());
                     }
                     Err(e @ StoreError::StateWriteFailed(_)) => {
+                        abort_committing(&mut inner);
                         // Restrict non-poisoning definite pre-rename failures strictly
                         // to explicitly compensated transitions (`CommitKind::Recoverable`);
                         // all ordinary/native transitions remain fail-closed (poisoned).
@@ -4143,11 +4826,15 @@ impl Host {
                             || (next.fence == Some(WireFence::Unknown)
                                 && inner.state.fence != Some(WireFence::Unknown)) =>
                     {
+                        abort_committing(&mut inner);
                         inner.poisoned = true;
                         inner.acp_retiring = true;
                         return Err(e.into());
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(e) => {
+                        abort_committing(&mut inner);
+                        return Err(e.into());
+                    }
                 }
             } else {
                 publish(&mut inner, &out);
@@ -4232,7 +4919,19 @@ impl Host {
                     return Err(coded("stored_plan_conflict"));
                 }
                 if cfg.resume_stopped {
-                    resume_stopped_state(&mut prior);
+                    let starting_acp = cfg.mode == WireMode::Interactive
+                        && cfg.interactive_backend == WireInteractiveBackend::Acp;
+                    if !resume_stopped_state(&mut prior)
+                        && starting_acp
+                        && prior.stop_requested
+                        && is_acp_media_quarantine_stop_resumable(&prior)
+                    {
+                        // Gate-2 P1-6 / P2-4: clear ONLY `stop_requested` on same-backend
+                        // ACP media quarantine while strictly preserving `fence = Unknown`
+                        // (or `pre_freeze_fence = Unknown`), persisted `input_state`, and
+                        // `acp_media_quarantined_reason` until explicit operator `release`.
+                        prior.stop_requested = false;
+                    }
                 }
                 prior
             }
@@ -4317,13 +5016,35 @@ impl Host {
             state.interactive_delivery = None;
             state.tmux_session = String::new();
         }
+        let target_mode_str = match cfg.mode {
+            WireMode::Headless => "headless",
+            WireMode::Interactive => "interactive",
+        };
+        let target_backend_str = if cfg.mode == WireMode::Interactive {
+            match cfg.interactive_backend {
+                WireInteractiveBackend::Native => "native",
+                WireInteractiveBackend::Tmux => "tmux",
+                WireInteractiveBackend::Acp => "acp",
+            }
+        } else {
+            ""
+        };
+        if let Err((code, why)) = crate::ops::check_state_backend_compat(
+            target_mode_str,
+            target_backend_str,
+            &state,
+            crate::ops::BackendCompatIntent::DirectStart,
+        ) {
+            return Err(TransportError::coded(code, why));
+        }
         let is_acp = cfg.mode == WireMode::Interactive
             && cfg.interactive_backend == WireInteractiveBackend::Acp;
         if is_acp {
-            // HS-ACP-004: refuse starting an ACP seat on persisted unresolved
-            // native PTY submissions (removes cross-backend ambiguous submit
-            // execution by construction).
-            if state.pending_pty_submit.is_some() || !state.pending_pty_submits.is_empty() {
+            // HS-ACP-013: `wait_only` cannot consume ACP image items; refuse
+            // incompatible restored media/quarantine fail-closed.
+            if cfg.interactive_delivery == WireInteractiveDelivery::WaitOnly
+                && state_has_acp_media(&state)
+            {
                 return Err(coded("reconciliation_required"));
             }
             if let Some(raw_cmd) = cfg.cmd.as_deref() {
@@ -4331,17 +5052,12 @@ impl Host {
             }
             // Enforce dual-SID admission budget on restored queues—including
             // post-reconciliation successor queues when `acp_inflight.is_some()`
-            // (`HS-ACP-005`), while preserving recovery admission when only the
-            // protected ambiguous turn is queued.
-            if !state.pending_interactive.is_empty()
+            // (`HS-ACP-005`) and unconditional media queue/state ceilings (`HS-ACP-013`).
+            if (!state.pending_interactive.is_empty() || state_has_acp_media(&state))
                 && !Self::acp_startup_fits_dispatch_budget(&state)
             {
                 return Err(StoreError::StateCapacityExceeded.into());
             }
-        } else if state.acp_inflight.is_some() {
-            // HS-ACP-005: cross-backend restart with an unresolved ACP turn
-            // fails closed until reconciled on ACP or reset with `--fresh`.
-            return Err(coded("reconciliation_required"));
         }
         state.epoch = state
             .epoch
@@ -4382,15 +5098,44 @@ impl Host {
         let input_guard = unstuck::InputGuardEngine::try_new(resolved_unstuck.as_deref())?;
         let (shutdown_tx, _) = watch::channel(false);
         let (interactive_gen_tx, _) = watch::channel(0u64);
+        // Startup spool GC runs strictly AFTER custody/pending/state validation
+        // and cross-backend checks pass, rebuilding unreclaimed quota BEFORE
+        // admitting any client uploads (`HS-ACP-013`).
+        let mut initial_unreclaimed: HashMap<String, usize> = HashMap::new();
+        let initial_spool = if let Some(spool) = store.open_existing_media_spool()? {
+            let referenced: HashSet<String> = state
+                .pending_interactive
+                .iter()
+                .flat_map(|i| i.attachments.iter().map(|a| a.media_id.clone()))
+                .collect();
+            let report = spool.gc_unreferenced(&referenced)?;
+            for (entry_name, byte_len) in report.failed_unlinks {
+                initial_unreclaimed.insert(
+                    entry_name,
+                    usize::try_from(byte_len).unwrap_or(usize::MAX),
+                );
+            }
+            Some(Arc::new(spool))
+        } else {
+            None
+        };
         let mut init_inner = Inner {
             state,
             osc_commit_tokens: OSC_COMMIT_BURST,
             ..Inner::default()
         };
+        init_inner.media.unreclaimed = initial_unreclaimed;
         init_inner.seed_pending_tracking(Instant::now(), util::now_ms())?;
+        let acp_transcript = Arc::new(AcpTranscript::new());
+        acp_transcript.set_host_image_attachments_enabled(
+            is_acp && cfg.interactive_delivery != WireInteractiveDelivery::WaitOnly,
+        );
+        let store = Arc::new(store);
         Ok(Arc::new_cyclic(|self_ref| Self {
             self_ref: self_ref.clone(),
             store: Mutex::new(Some(store)),
+            spool_gate: Arc::new(SpoolCustodyGate::default()),
+            media_spool: Mutex::new(initial_spool),
             inner: Mutex::new(init_inner),
             runner: tokio::sync::Mutex::new(None),
             runner_server: Mutex::new(None),
@@ -4410,7 +5155,7 @@ impl Host {
             self_token,
             tls_host_public_key: std::sync::OnceLock::new(),
             keyed_id_seq: std::sync::atomic::AtomicU64::new(0),
-            acp_transcript: Arc::new(AcpTranscript::new()),
+            acp_transcript,
             acp_candidate: Mutex::new(None),
             acp_spawn_lock: tokio::sync::Mutex::new(()),
             acp_freeze_waiters: watch::channel(0usize).0,
@@ -4424,6 +5169,10 @@ impl Host {
             inject_next_descendant_scan_error: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             descendant_scan_barrier: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            media_begin_test_barrier: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            flush_acp_media_read_barrier: std::sync::Mutex::new(None),
             cfg,
         }))
     }
@@ -4607,8 +5356,9 @@ impl Host {
                 let _ = suppress_obsolete_goal_notices(inner, s)?;
                 let mut g = guard_of(s);
                 let unknown_headless = unknown_in_flight(s);
-                let unknown_total =
-                    unknown_headless.saturating_add(u32::from(s.acp_inflight.is_some()));
+                let unknown_total = unknown_headless
+                    .saturating_add(u32::from(s.acp_inflight.is_some()))
+                    .saturating_add(u32::from(!s.acp_media_quarantined_reason.is_empty()));
                 if unknown_total > 0 {
                     g = core::mark_fence_unknown(g);
                     if s.acp_inflight.is_some()
@@ -5025,7 +5775,11 @@ impl Host {
                     return Err(err);
                 }
                 self.register_acp_candidate(acp_gen, None);
-                staged_sink.publish(Arc::clone(&self.acp_transcript), acp_gen);
+                staged_sink.publish(
+                    Arc::clone(&self.acp_transcript),
+                    acp_gen,
+                    session.supports_images(),
+                );
                 {
                     let mut inner = self.lock();
                     if inner.acp_publishing_gen == Some(acp_gen) {
@@ -5439,7 +6193,11 @@ impl Host {
                     match publish_res {
                         Ok(true) => {
                             self.register_acp_candidate(new_acp_gen, None);
-                            staged_sink.publish(Arc::clone(&self.acp_transcript), new_acp_gen);
+                            staged_sink.publish(
+                                Arc::clone(&self.acp_transcript),
+                                new_acp_gen,
+                                new_session.supports_images(),
+                            );
                             {
                                 let mut inner = self.lock();
                                 if inner.acp_publishing_gen == Some(new_acp_gen) {
@@ -5577,9 +6335,24 @@ impl Host {
         }
         let _ = self.retry_quarantine().await;
         let _ = self.retry_unquarantine().await;
+        // Attempt final lock-free media delete drain before closing spool gate,
+        // then close & drain EVERY active SpoolOpGuard (pinning Arc<SessionStore>)
+        // and drop Host's MediaSpool handle BEFORE clearing custody or releasing
+        // `host.lock` (`HS-ACP-010`, `HS-ACP-013`).
+        if !self.spool_gate.is_closed() {
+            self.drain_pending_media_deletes_bounded(Duration::from_secs(2))
+                .await;
+        }
+        if !self.spool_gate.close_and_drain(SPOOL_TEARDOWN_BUDGET).await {
+            self.mark_unresolved_custody(0);
+            self.append_host_log("acp event=close_spool_drain_unresolved");
+        }
+        // Unconditionally release Host's cached `MediaSpool` handle on BOTH drain
+        // outcomes so cached spool descriptors can NEVER outlive `host.lock` (`R3 P1`).
+        drop(lock(&self.media_spool).take());
         // Unlink host.sock while still holding host.lock, then clear pre-armed
         // `custody.unresolved` and release the lock deterministically ONLY when
-        // process-group custody is confirmed extinct (`HS-ACP-010`).
+        // process-group and spool custody are confirmed extinct (`HS-ACP-010`, `HS-ACP-013`).
         let _ = std::fs::remove_file(&self.cfg.host_socket);
         if !self.has_unresolved_custody() {
             let clear_res = {
@@ -6225,6 +6998,7 @@ impl Host {
                 coalesce_key: String::new(),
                 coalesced_count: 0,
                 internal_origin: Some(origin),
+                attachments: Vec::new(),
             };
             let q = s.pending_interactive.make_mut();
             q.push(item);
@@ -6361,6 +7135,7 @@ impl Host {
             coalesce_key: coalesce_key.to_owned(),
             coalesced_count: 0,
             internal_origin: internal_origin.clone(),
+            attachments: Vec::new(),
         };
         let mut revoked_claim = false;
         let mut preempt_reservation: Option<PreemptAction> = None;
@@ -6377,6 +7152,7 @@ impl Host {
                     if s.pending_interactive.iter().any(|e| {
                         e.id == item.id
                             && (!e.coalesce_key.is_empty()
+                                || !e.attachments.is_empty()
                                 || (explicit_id.is_some()
                                     && (e.internal_origin != item.internal_origin
                                         || is_acp_protected_item(
@@ -6390,7 +7166,9 @@ impl Host {
                     let is_reminder = source.starts_with("reminder:");
                     let is_ingress = source.starts_with("ingress:");
                     let existing = s.pending_interactive.iter().position(|e| {
-                        if !e.coalesce_key.is_empty() {
+                        // HS-ACP-013: never merge, absorb, or upgrade an attachment-bearing
+                        // human item via text/reminder deduplication!
+                        if !e.coalesce_key.is_empty() || !e.attachments.is_empty() {
                             return false;
                         }
                         match (&item.internal_origin, &e.internal_origin) {
@@ -6741,18 +7519,46 @@ impl Host {
     /// never silently deduplicates repeat identical human submissions, enforces
     /// non-reentrant `check_attach_admitted_state` atomically inside commit, and
     /// respects `MAX_PENDING_ITEMS` / `MAX_PENDING_BYTES`.
+    #[cfg(test)]
     pub(crate) fn enqueue_acp_human_prompt(
         &self,
         text: &str,
+    ) -> Result<(String, u64), TransportError> {
+        self.enqueue_acp_human_prompt_with_media(0, text, &[])
+    }
+
+    /// Admits one human prompt (optionally carrying staged `conn_id`-owned
+    /// `media_ids`) into `pending_interactive` (`HS-ACP-004`, `HS-ACP-013`).
+    /// Transfers `Staged -> Committing -> Committed` atomically inside
+    /// `commit_transition`; on uncertain storage errors detaches into `Uncertain`
+    /// without deleting blobs; on definite non-uncertain errors schedules ONLY
+    /// verified `conn_id`-owned committing blobs for lock-free unlink.
+    pub(crate) fn enqueue_acp_human_prompt_with_media(
+        &self,
+        conn_id: u64,
+        text: &str,
+        media_ids: &[String],
     ) -> Result<(String, u64), TransportError> {
         // Evaluate live attach admission BEFORE semantic prompt validation so
         // frozen/locked/security-stopped/stopped guards ALWAYS take precedence
         // over soft `empty_prompt` refusals (`HS-ACP-008`).
         self.check_attach_admitted()?;
-        if text.trim().is_empty() {
+        if text.trim().is_empty() && media_ids.is_empty() {
             return Err(coded("empty_prompt"));
         }
-        self.check_input_guard("human", text)?;
+        // Always evaluate input guard before admitting, even when media-bearing.
+        // If blocked and caller submitted staged media owned by `conn_id`, move
+        // ONLY those verified `conn_id`-owned staged IDs into `pending_media_deletes`.
+        if let Err(guard_err) = self.check_input_guard("human", text) {
+            if !media_ids.is_empty() {
+                let mut inner = self.lock();
+                if inner.media.begin_commit_media(conn_id, media_ids).is_ok() {
+                    let to_del = inner.media.abort_committing_for_delete(media_ids);
+                    inner.media.pending_media_deletes.extend(to_del);
+                }
+            }
+            return Err(guard_err);
+        }
         let now_rfc3339 = util::now_rfc3339();
         let now_mono = Instant::now();
         let seq = self
@@ -6760,7 +7566,8 @@ impl Host {
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
             .wrapping_add(1);
         let initial_id = format!("human-{}-{seq}", util::now_nanos());
-        let (final_id, final_rev) = self.commit_admission_then(
+        let (final_id, final_rev) = self.commit_transition(
+            CommitKind::Admission,
             |inner, s| {
                 Self::check_attach_admitted_state(s)?;
                 if s.mode != Some(WireMode::Interactive)
@@ -6768,6 +7575,27 @@ impl Host {
                 {
                     return Err(coded("attach_unsupported"));
                 }
+                let attachments = if media_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    // Validate ownership FIRST so foreign/unknown IDs fail
+                    // `attachment_not_found` without touching foreign blobs!
+                    let atts = inner
+                        .media
+                        .begin_commit_media(conn_id, media_ids)
+                        .map_err(coded)?;
+                    if self.effective_interactive_delivery(s) == WireInteractiveDelivery::WaitOnly {
+                        return Err(coded("acp_image_unsupported"));
+                    }
+                    let agent_ok = matches!(
+                        inner.interactive.as_ref(),
+                        Some(Interactive::Acp(acp)) if acp.is_alive() && acp.supports_images()
+                    );
+                    if !agent_ok {
+                        return Err(coded("acp_image_unsupported"));
+                    }
+                    atts
+                };
                 let mut id = initial_id.clone();
                 while s.pending_interactive.iter().any(|e| e.id == id) {
                     let extra = self
@@ -6790,6 +7618,7 @@ impl Host {
                     coalesce_key: String::new(),
                     coalesced_count: 0,
                     internal_origin: None,
+                    attachments,
                 };
                 let q = s.pending_interactive.make_mut();
                 q.push(item);
@@ -6800,6 +7629,9 @@ impl Host {
                 Ok((id, final_rev))
             },
             |inner, (final_id, final_rev)| {
+                if !media_ids.is_empty() {
+                    inner.media.complete_commit_media(media_ids);
+                }
                 inner.item_rev_next = inner.item_rev_next.max(*final_rev);
                 inner.item_revs.insert(final_id.clone(), *final_rev);
                 inner
@@ -7271,16 +8103,7 @@ impl Host {
             .state
             .pending_interactive
             .iter()
-            .filter(|item| {
-                !inner.submit_uncertain_items.contains(&item.id)
-                    && !item_has_durable_submit_uncertain_marker(&inner.state, item)
-                    && !item.internal_origin.as_ref().is_some_and(|origin| {
-                        origin.kind == "goal_nudge"
-                            && goal_origin_is_obsolete(inner.state.goal.as_ref(), origin)
-                    })
-                    && ((!inner.safety_poisoned && !is_acp_backend)
-                        || !item.source.starts_with(UNSTUCK_SOURCE_PREFIX))
-            })
+            .filter(|item| Self::item_is_tier1_wait_eligible(&inner, &inner.state, item, is_acp_backend))
             .cloned()
             .collect();
         if items.is_empty() {
@@ -7711,19 +8534,57 @@ impl Host {
         }
     }
 
+    /// Shared Tier-1 `wait`/`drain` eligibility predicate used identically across
+    /// `claim_for_wait_ex`, `flush_interactive`, and `flush_acp` (`HS-ACP-013`).
+    fn item_is_tier1_wait_eligible(
+        inner: &Inner,
+        s: &State,
+        item: &InteractiveQueueItem,
+        is_acp_backend: bool,
+    ) -> bool {
+        item.attachments.is_empty()
+            && !inner.submit_uncertain_items.contains(&item.id)
+            && !item_has_durable_submit_uncertain_marker(s, item)
+            && !item.internal_origin.as_ref().is_some_and(|origin| {
+                origin.kind == "goal_nudge" && goal_origin_is_obsolete(s.goal.as_ref(), origin)
+            })
+            && ((!inner.safety_poisoned && !is_acp_backend)
+                || !item.source.starts_with(UNSTUCK_SOURCE_PREFIX))
+    }
+
+    fn has_tier1_wait_eligible_items(inner: &Inner, s: &State) -> bool {
+        let is_acp_backend = s.interactive_backend == Some(WireInteractiveBackend::Acp);
+        s.pending_interactive
+            .iter()
+            .any(|item| Self::item_is_tier1_wait_eligible(inner, s, item, is_acp_backend))
+    }
+
     /// Tier-2: paste the coalesced queue when `core::decide_interactive` admits
     /// `DeliverNow` or `SelfHealIdleAndDeliver`, using a unified revocable
     /// owner-token claim and two-phase paste-before-Enter revalidation.
     pub(crate) async fn flush_interactive(&self) -> Result<bool, TransportError> {
-        if self.has_waiters() {
-            self.notify_waiters();
-            return Ok(false);
-        }
         let Some((interactive, sampled_epoch)) = self.interactive_with_epoch() else {
+            if self.has_waiters() {
+                self.notify_waiters();
+            }
             return Ok(false);
         };
         if let Interactive::Acp(acp) = interactive {
+            if self.has_waiters() {
+                self.notify_waiters();
+                let should_yield = {
+                    let inner = self.lock();
+                    Self::has_tier1_wait_eligible_items(&inner, &inner.state)
+                };
+                if should_yield {
+                    return Ok(false);
+                }
+            }
             return self.flush_acp(acp).await;
+        }
+        if self.has_waiters() {
+            self.notify_waiters();
+            return Ok(false);
         }
         let (items, cooling_down, counters) = {
             let inner = self.lock();
@@ -8354,10 +9215,11 @@ impl Host {
     // -----------------------------------------------------------------------
 
     /// Structured zero-cognition turn dispatch & settlement (`HS-ACP-004`,
-    /// `HS-ACP-005`) over the runtime-agnostic [`StructuredBackend`] seam.
+    /// `HS-ACP-005`, `HS-ACP-013`) over the runtime-agnostic [`StructuredBackend`] seam.
     /// Acquires `ClaimKind::Acp` and persists `State.acp_inflight` atomically
-    /// BEFORE submitting the turn, and settles strictly per the exhaustive
-    /// [`TurnOutcome`] classification table.
+    /// BEFORE submitting the turn, reads image blobs strictly outside locks via
+    /// detached OS workers with atomic revalidation on commit, and settles
+    /// strictly per the exhaustive [`TurnOutcome`] classification table.
     pub(crate) async fn flush_acp(&self, acp: Arc<dyn StructuredBackend>) -> Result<bool, TransportError> {
         let current_items = self.lock().state.pending_interactive.as_slice().to_vec();
         self.drop_unbound_stale_unstuck_items(&current_items);
@@ -8366,176 +9228,357 @@ impl Host {
         if validate_acp_session_id(&sid).is_err() {
             return Err(coded("acp_protocol_error"));
         }
-        let started_at = util::now_rfc3339();
-        let mut claimed_token: Option<DeliveryClaimToken> = None;
-        let dispatched = match self.commit_transition(
-            CommitKind::AcpDispatch,
-            |inner, s| {
-                if self.is_shutting_down() || inner.acp_retiring || inner.unresolved_custody {
-                    return Ok(None);
-                }
+
+        enum PrefetchedMedia {
+            None,
+            Ready(Vec<SubmitTurnImage>),
+            Quarantine(&'static str),
+        }
+
+        enum DispatchCommit {
+            Idle,
+            Retry,
+            Quarantined {
+                item_id: String,
+                reason: &'static str,
+            },
+            Dispatched {
+                item: Box<InteractiveQueueItem>,
+                rpc_id: u64,
+            },
+        }
+
+        let select_acp_head = |inner: &Inner, s: &State| -> Option<InteractiveQueueItem> {
+            let waiters_present = !inner.waiters.is_empty();
+            if waiters_present && Self::has_tier1_wait_eligible_items(inner, s) {
+                return None;
+            }
+            s.pending_interactive
+                .iter()
+                .find(|i| {
+                    !inner.uncertain_items.contains(&i.id)
+                        && !inner.submit_uncertain_items.contains(&i.id)
+                        && !i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
+                        && (!waiters_present || !i.attachments.is_empty())
+                        && !i.internal_origin.as_ref().is_some_and(|origin| {
+                            origin.kind == "goal_nudge"
+                                && goal_origin_is_obsolete(s.goal.as_ref(), origin)
+                        })
+                })
+                .cloned()
+        };
+
+        let mut shutdown = self.shutdown_rx();
+        for _attempt in 0..8usize {
+            // Step A: read-only head snapshot strictly under `inner` (ZERO disk I/O).
+            let candidate_opt = {
+                let inner = self.lock();
+                let s = &inner.state;
                 let live_same = matches!(
                     inner.interactive.as_ref(),
                     Some(Interactive::Acp(cur)) if cur.generation() == acp_gen && cur.is_alive()
                 );
-                if !live_same
+                if self.is_shutting_down()
+                    || inner.acp_retiring
+                    || inner.unresolved_custody
+                    || inner.poisoned
+                    || !live_same
                     || inner.acp_publishing_gen == Some(acp_gen)
-                    || !inner.waiters.is_empty()
                     || inner.active_claim.is_some()
                     || inner.acp_model_switch_inflight
                     || self.effective_interactive_delivery(s) != WireInteractiveDelivery::Auto
                     || s.acp_inflight.is_some()
+                    || core::admit_delivery(guard_of(s)).is_err()
                 {
-                    return Ok(None);
+                    None
+                } else {
+                    select_acp_head(&inner, s)
                 }
-                if core::admit_delivery(guard_of(s)).is_err() {
-                    return Ok(None);
-                }
-                // Irreversible ACP boundary (`HS-RSHELL-020`): suppress obsolete
-                // goal nudges BEFORE selecting the next item and committing
-                // `acp_inflight` + `input_state = Busy`.
-                let _ = suppress_obsolete_goal_notices(inner, s)?;
-                let Some(item) = s
-                    .pending_interactive
-                    .iter()
-                    .find(|i| {
-                        !inner.uncertain_items.contains(&i.id)
-                            && !inner.submit_uncertain_items.contains(&i.id)
-                            && !i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
-                    })
-                    .cloned()
-                else {
-                    return Ok(None);
-                };
-                if item.rev == 0 {
-                    return Err(coded("state_corrupt"));
-                }
-                if inner.claim_token_next == u64::MAX {
-                    return Err(coded("sequence_exhausted"));
-                }
-                // Allocate per-generation turn sequence strictly after all guards
-                // pass so idle wakeups never burn RPC IDs (`HS-ACP-004`).
-                let rpc_id = acp.allocate_turn_seq();
-                if rpc_id == 0 {
-                    return Err(coded("sequence_exhausted"));
-                }
-                let next_g =
-                    core::set_input_state(guard_of(s), InputState::Busy).map_err(core_err)?;
-                apply_guard(s, next_g);
-                s.acp_inflight = Some(AcpInflightTurn {
-                    item_id: item.id.clone(),
-                    item_rev: item.rev,
-                    source: item.source.clone(),
-                    acp_session_id: sid.clone(),
-                    rpc_id,
-                    started_at: started_at.clone(),
-                });
-                Ok(Some((item, rpc_id)))
-            },
-            |inner, item_opt| {
-                if let Some((item, rpc_id)) = item_opt
-                    && let Some(token) = inner.next_claim_token()
-                {
-                    let rpc_id = *rpc_id;
-                    acp.register_turn(rpc_id);
-                    inner.active_claim = Some(ActiveDeliveryClaim {
-                        token: token.0,
-                        kind: ClaimKind::Acp,
-                        items: vec![(item.id.clone(), item.rev)],
-                        consumer_id: None,
-                        delivery_id: Some(format!("acp-{acp_gen}-{rpc_id}")),
-                        workload_epoch: inner.workload_epoch,
-                        attach_input_seq: inner.attach_input_seq,
-                        program_status_seq: inner.program_status_seq,
-                        revoked: false,
-                    });
-                    claimed_token = Some(token);
-                }
-            },
-        ) {
-            Ok(item) => item,
-            Err(err) => {
-                let note = format!("acp_dispatch_blocked: {}", err.code());
-                let newly_logged = {
-                    let mut inner = self.lock();
-                    let changed = inner.last_delivery_error.as_deref() != Some(note.as_str());
-                    if changed {
-                        inner.last_delivery_error = Some(note.clone());
+            };
+            let Some(candidate) = candidate_opt else {
+                return Ok(false);
+            };
+
+            // Step B: if candidate carries attachments, read & verify blobs strictly
+            // OUTSIDE all locks on a detached OS worker, cancellation-aware on shutdown.
+            let expected_supports_images = acp.supports_images();
+            let prefetched = if candidate.attachments.is_empty() {
+                PrefetchedMedia::None
+            } else if !expected_supports_images {
+                PrefetchedMedia::Quarantine("acp_image_unsupported")
+            } else {
+                match self.acquire_spool_op(false) {
+                    Ok(Some(guard)) => {
+                        let atts = candidate.attachments.clone();
+                        #[cfg(test)]
+                        let test_barrier = lock(&self.flush_acp_media_read_barrier).take();
+                        let rx = spawn_spool_io("acp-media-read", move || {
+                            let Some(spool) = guard.spool() else {
+                                return Err("acp_media_corrupt");
+                            };
+                            let mut out = Vec::with_capacity(atts.len());
+                            for att in &atts {
+                                let data = spool.read_verified(att)?;
+                                out.push(SubmitTurnImage {
+                                    mime_type: att.mime_type.clone(),
+                                    data,
+                                });
+                            }
+                            drop(guard);
+                            #[cfg(test)]
+                            if let Some((entered_tx, release_rx)) = test_barrier {
+                                let _ = entered_tx.send(());
+                                let _ = release_rx.recv();
+                            }
+                            Ok(out)
+                        });
+                        tokio::select! {
+                            () = crate::util::until_true(&mut shutdown) => {
+                                // Detached OS worker retains its own `SpoolOpGuard` (`Arc<SessionStore>`),
+                                // governed by `Host::close()`'s bounded drain (`HS-ACP-013`).
+                                return Ok(false);
+                            }
+                            res = rx => match res {
+                                Ok(Ok(imgs)) => PrefetchedMedia::Ready(imgs),
+                                Ok(Err(code)) => PrefetchedMedia::Quarantine(code),
+                                Err(_) => return Ok(false),
+                            }
+                        }
                     }
-                    changed
-                };
-                if newly_logged {
-                    self.append_host_log(&format!(
-                        "acp event=dispatch_commit_failed acp_gen={acp_gen} err={}",
-                        err.code()
-                    ));
-                    self.acp_transcript.push_system_notice("error", &note);
+                    Ok(None) => PrefetchedMedia::Quarantine("acp_media_corrupt"),
+                    Err(_) => return Ok(false),
                 }
-                return Err(err);
-            }
-        };
-        let Some((item, rpc_id)) = dispatched else {
-            return Ok(false);
-        };
-        let Some(token) = claimed_token else {
-            acp.unregister_turn(rpc_id);
-            return Ok(false);
-        };
-        let token_id = token.0;
-        let mut claim_guard = LocalClaimGuard::new(self, token);
-        let turn_id = format!("t-{acp_gen}-{rpc_id}");
-        self.acp_transcript
-            .push_turn_start(&turn_id, &item.source, &item.prompt);
-        self.push_acp_status_snapshot(Some("busy"));
+            };
 
-        let outcome = acp
-            .submit_turn(SubmitTurn {
-                turn_id: turn_id.clone(),
-                rpc_id,
-                origin: TurnOrigin::from_source(&item.source),
-                source: item.source.clone(),
-                text: item.prompt.clone(),
-            })
-            .await;
-        acp.unregister_turn(rpc_id);
+            // Step C: atomic revalidation of `(acp_gen, item_id, item_rev, ordered attachments,
+            // supports_images)` and ALL delivery guards inside `commit_transition` (`HS-ACP-013`).
+            let started_at = util::now_rfc3339();
+            let mut claimed_token: Option<DeliveryClaimToken> = None;
+            let quarantine_reason = match &prefetched {
+                PrefetchedMedia::Quarantine(reason) => Some(*reason),
+                _ => None,
+            };
+            let commit_kind = if quarantine_reason.is_some() {
+                CommitKind::Mandatory
+            } else {
+                CommitKind::AcpDispatch
+            };
+            let commit_res = self.commit_transition(
+                commit_kind,
+                |inner, s| {
+                    if self.is_shutting_down() || inner.acp_retiring || inner.unresolved_custody {
+                        return Ok(DispatchCommit::Idle);
+                    }
+                    let live_same = matches!(
+                        inner.interactive.as_ref(),
+                        Some(Interactive::Acp(cur)) if cur.generation() == acp_gen && cur.is_alive()
+                    );
+                    if !live_same
+                        || inner.acp_publishing_gen == Some(acp_gen)
+                        || inner.active_claim.is_some()
+                        || inner.acp_model_switch_inflight
+                        || self.effective_interactive_delivery(s) != WireInteractiveDelivery::Auto
+                        || s.acp_inflight.is_some()
+                    {
+                        return Ok(DispatchCommit::Idle);
+                    }
+                    if core::admit_delivery(guard_of(s)).is_err() {
+                        return Ok(DispatchCommit::Idle);
+                    }
+                    let _ = suppress_obsolete_goal_notices(inner, s)?;
+                    let Some(item) = select_acp_head(inner, s) else {
+                        return Ok(DispatchCommit::Idle);
+                    };
+                    if item.rev == 0 {
+                        return Err(coded("state_corrupt"));
+                    }
+                    if item.id != candidate.id
+                        || item.rev != candidate.rev
+                        || item.attachments != candidate.attachments
+                        || (!candidate.attachments.is_empty()
+                            && acp.supports_images() != expected_supports_images)
+                    {
+                        return Ok(DispatchCommit::Retry);
+                    }
+                    if let Some(reason) = quarantine_reason {
+                        let item_id = item.id.clone();
+                        s.pending_interactive
+                            .make_mut()
+                            .retain(|i| !(i.id == item.id && i.rev == item.rev));
+                        s.acp_media_quarantined_reason = reason.to_owned();
+                        let next_g = core::mark_fence_unknown(guard_of(s));
+                        apply_guard(s, next_g);
+                        return Ok(DispatchCommit::Quarantined { item_id, reason });
+                    }
+                    if inner.claim_token_next == u64::MAX {
+                        return Err(coded("sequence_exhausted"));
+                    }
+                    let rpc_id = acp.allocate_turn_seq();
+                    if rpc_id == 0 {
+                        return Err(coded("sequence_exhausted"));
+                    }
+                    let next_g =
+                        core::set_input_state(guard_of(s), InputState::Busy).map_err(core_err)?;
+                    apply_guard(s, next_g);
+                    s.acp_inflight = Some(AcpInflightTurn {
+                        item_id: item.id.clone(),
+                        item_rev: item.rev,
+                        source: item.source.clone(),
+                        acp_session_id: sid.clone(),
+                        rpc_id,
+                        started_at: started_at.clone(),
+                    });
+                    Ok(DispatchCommit::Dispatched {
+                        item: Box::new(item),
+                        rpc_id,
+                    })
+                },
+                |inner, step| {
+                    if let DispatchCommit::Dispatched { item, rpc_id } = step
+                        && let Some(token) = inner.next_claim_token()
+                    {
+                        let rpc_id = *rpc_id;
+                        acp.register_turn(rpc_id);
+                        inner.active_claim = Some(ActiveDeliveryClaim {
+                            token: token.0,
+                            kind: ClaimKind::Acp,
+                            items: vec![(item.id.clone(), item.rev)],
+                            consumer_id: None,
+                            delivery_id: Some(format!("acp-{acp_gen}-{rpc_id}")),
+                            workload_epoch: inner.workload_epoch,
+                            attach_input_seq: inner.attach_input_seq,
+                            program_status_seq: inner.program_status_seq,
+                            revoked: false,
+                        });
+                        claimed_token = Some(token);
+                    } else if matches!(step, DispatchCommit::Quarantined { .. }) {
+                        inner.prune_tracking();
+                    }
+                },
+            );
+            let step = match commit_res {
+                Ok(step) => step,
+                Err(err) => {
+                    let note = format!("acp_dispatch_blocked: {}", err.code());
+                    let newly_logged = {
+                        let mut inner = self.lock();
+                        let changed = inner.last_delivery_error.as_deref() != Some(note.as_str());
+                        if changed {
+                            inner.last_delivery_error = Some(note.clone());
+                        }
+                        changed
+                    };
+                    if newly_logged {
+                        self.append_host_log(&format!(
+                            "acp event=dispatch_commit_failed acp_gen={acp_gen} err={}",
+                            err.code()
+                        ));
+                        self.acp_transcript.push_system_notice("error", &note);
+                    }
+                    return Err(err);
+                }
+            };
+            match step {
+                DispatchCommit::Idle => return Ok(false),
+                DispatchCommit::Retry => continue,
+                DispatchCommit::Quarantined { item_id, reason } => {
+                    // HS-ACP-013: unlink blobs, emit notice, and fire intervention hook
+                    // strictly AFTER durable quarantine commit succeeds!
+                    self.drain_pending_media_deletes().await;
+                    let msg = format!(
+                        "ACP image turn {item_id} quarantined before dispatch ({reason}); fence=unknown until release"
+                    );
+                    self.append_host_log(&format!(
+                        "acp event=media_quarantined item_id={item_id} reason={reason}"
+                    ));
+                    self.acp_transcript.push_system_notice("error", &msg);
+                    self.push_acp_status_snapshot(Some("quarantined"));
+                    let key = format!("acp_media_quarantine:{item_id}:{reason}");
+                    self.fire_event("intervention_needed", &key, &msg);
+                    return Ok(false);
+                }
+                DispatchCommit::Dispatched { item, rpc_id } => {
+                    let images = match prefetched {
+                        PrefetchedMedia::Ready(imgs) => imgs,
+                        _ => Vec::new(),
+                    };
+                    let Some(token) = claimed_token else {
+                        acp.unregister_turn(rpc_id);
+                        return Ok(false);
+                    };
+                    let token_id = token.0;
+                    let mut claim_guard = LocalClaimGuard::new(self, token);
+                    let turn_id = format!("t-{acp_gen}-{rpc_id}");
+                    let summaries: Vec<AcpAttachmentSummary> = item
+                        .attachments
+                        .iter()
+                        .map(AcpAttachmentSummary::from)
+                        .collect();
+                    self.acp_transcript.push_turn_start(
+                        &turn_id,
+                        &item.source,
+                        &item.prompt,
+                        summaries,
+                    );
+                    self.push_acp_status_snapshot(Some("busy"));
 
-        match outcome {
-            TurnOutcome::Completed { stop_reason, usage } => self.settle_acp_success(
-                &mut claim_guard,
-                token_id,
-                acp_gen,
-                rpc_id,
-                &item,
-                &turn_id,
-                &stop_reason,
-                usage,
-                true,
-            ),
-            TurnOutcome::Cancelled => self.settle_acp_success(
-                &mut claim_guard,
-                token_id,
-                acp_gen,
-                rpc_id,
-                &item,
-                &turn_id,
-                "cancelled",
-                None,
-                false,
-            ),
-            TurnOutcome::Indeterminate { code, detail } => {
-                self.acp_transcript.clear_current_turn_usage();
-                self.settle_acp_indeterminate(
-                    &mut claim_guard,
-                    token_id,
-                    acp_gen,
-                    rpc_id,
-                    &item,
-                    code,
-                    &detail,
-                );
-                Ok(false)
+                    let outcome = acp
+                        .submit_turn(SubmitTurn {
+                            turn_id: turn_id.clone(),
+                            rpc_id,
+                            origin: TurnOrigin::from_source(&item.source),
+                            source: item.source.clone(),
+                            text: item.prompt.clone(),
+                            images,
+                        })
+                        .await;
+                    acp.unregister_turn(rpc_id);
+
+                    let settled_res = match outcome {
+                        TurnOutcome::Completed { stop_reason, usage } => self.settle_acp_success(
+                            &mut claim_guard,
+                            token_id,
+                            acp_gen,
+                            rpc_id,
+                            &item,
+                            &turn_id,
+                            &stop_reason,
+                            usage,
+                            true,
+                        ),
+                        TurnOutcome::Cancelled => self.settle_acp_success(
+                            &mut claim_guard,
+                            token_id,
+                            acp_gen,
+                            rpc_id,
+                            &item,
+                            &turn_id,
+                            "cancelled",
+                            None,
+                            false,
+                        ),
+                        TurnOutcome::Indeterminate { code, detail } => {
+                            self.acp_transcript.clear_current_turn_usage();
+                            self.settle_acp_indeterminate(
+                                &mut claim_guard,
+                                token_id,
+                                acp_gen,
+                                rpc_id,
+                                &item,
+                                code,
+                                &detail,
+                            );
+                            Ok(false)
+                        }
+                    };
+                    if matches!(settled_res, Ok(true)) {
+                        self.drain_pending_media_deletes().await;
+                    }
+                    return settled_res;
+                }
             }
         }
+        Ok(false)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9173,6 +10216,7 @@ impl Host {
                         s.pending_interactive
                             .make_mut()
                             .retain(|i| !(i.id == inflight.item_id && i.rev == inflight.item_rev));
+                        s.acp_media_quarantined_reason.clear();
                         let mut g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
                         if g.input_state == InputState::Unknown {
                             g = core::reconcile_input_state(g, true, 0).map_err(core_err)?;
@@ -9197,6 +10241,7 @@ impl Host {
                     },
                 )?;
                 if let Some(inflight) = reconciled {
+                    self.drain_pending_media_deletes().await;
                     self.acp_transcript.push_system_notice(
                         "info",
                         &format!(
@@ -9214,25 +10259,47 @@ impl Host {
                 return Ok(());
             }
             // If zero unknown records remain in flight, allow verified
-            // reconciliation of a healthy runner via `core::reconcile_fence`.
+            // reconciliation of a healthy runner via `core::reconcile_fence`
+            // (including clearing any persisted `acp_media_quarantined_reason`, `HS-ACP-013`).
             let snap = self.snapshot();
             if unknown_in_flight(&snap) == 0
                 && snap.acp_inflight.is_none()
                 && self.runner_is_healthy().await
             {
-                let reconciled = self.commit(|_, s| {
+                let (reconciled, cleared_quarantine) = self.commit(|inner, s| {
                     if s.fence != Some(WireFence::Unknown)
                         || unknown_in_flight(s) != 0
                         || s.acp_inflight.is_some()
                     {
-                        return Ok(false);
+                        return Ok((false, None));
                     }
-                    let g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
+                    if !s.acp_media_quarantined_reason.is_empty()
+                        && (self.is_shutting_down()
+                            || inner.acp_retiring
+                            || !matches!(
+                                inner.interactive.as_ref(),
+                                Some(Interactive::Acp(a)) if a.is_alive()
+                            ))
+                    {
+                        return Err(coded("runner_unhealthy"));
+                    }
+                    let cleared = (!s.acp_media_quarantined_reason.is_empty())
+                        .then(|| std::mem::take(&mut s.acp_media_quarantined_reason));
+                    let mut g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
+                    if cleared.is_some() && g.input_state == InputState::Unknown {
+                        g = core::reconcile_input_state(g, true, 0).map_err(core_err)?;
+                    }
                     apply_guard(s, g);
-                    Ok(g.fence == Fence::Open)
+                    Ok((g.fence == Fence::Open, cleared))
                 })?;
                 if reconciled {
                     if self.is_acp_backend() {
+                        if let Some(reason) = cleared_quarantine {
+                            self.acp_transcript.push_system_notice(
+                                "info",
+                                &format!("cleared ACP media quarantine ({reason}); fence reopened"),
+                            );
+                        }
                         self.push_acp_status_snapshot(None);
                     }
                     self.notify_waiters();
@@ -11499,7 +12566,11 @@ impl Host {
                 return Err(err);
             }
             self.register_acp_candidate(acp_gen, None);
-            staged_sink.publish(Arc::clone(&self.acp_transcript), acp_gen);
+            staged_sink.publish(
+                Arc::clone(&self.acp_transcript),
+                acp_gen,
+                candidate.supports_images(),
+            );
             {
                 let mut inner = self.lock();
                 if inner.acp_publishing_gen == Some(acp_gen) {
@@ -21188,7 +22259,7 @@ mod tests {
                 Some(ms_host.acp_transcript()),
             );
             ms_host.lock().interactive = Some(Interactive::Acp(gen2_mock));
-            gen2_staged.publish(ms_host.acp_transcript(), 2);
+            gen2_staged.publish(ms_host.acp_transcript(), 2, false);
             gate_stale.notify_one();
             let stale_err = rx_stale.await?.err().ok_or("stale gen-1 Ok must be rejected")?;
             assert_eq!(stale_err.code(), "acp_unavailable");
@@ -25246,6 +26317,567 @@ mod tests {
         let ok_frozen = host5.op_stop_for_target("interactive", "acp", true).await?;
         assert_eq!(ok_frozen.code, "stopped");
         host5.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dir294_spool_custody_pins_flock_past_host_drop_and_quarantine_roundtrip()
+    -> TestResult {
+        use crate::structured::{MockStructuredBackend, StructuredEventSink};
+        use sanctuary_wire::{AcpImageAttachment, MAX_ACP_IMAGE_BYTES, sha256_hex};
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(b"\x00\x00\x00\x0dIHDR");
+        png.extend_from_slice(&[0u8; 48]);
+        let png_sha = sha256_hex(&png);
+
+        // 1. P0 Type-Level Spool Custody Proof (`HS-ACP-013`):
+        //    A live `SpoolOpGuard` MUST pin `host.lock` (`flock`) EVEN AFTER
+        //    spool shutdown times out (`custody.unresolved` written) AND the
+        //    final external `Arc<Host>` is dropped!
+        let dir = tempfile::Builder::new().prefix("acp-cust-").tempdir_in("/tmp")?;
+        let host = new_acp_test_host(dir.path(), "acp-custody-pin")?;
+        let state_dir = host.cfg.state_dir.clone();
+        let held_guard = host
+            .test_acquire_spool_op()?
+            .ok_or("expected SpoolOpGuard before close")?;
+        host.begin_spool_shutdown();
+        let drained = host
+            .spool_gate
+            .close_and_drain(Duration::from_millis(80))
+            .await;
+        assert!(!drained, "spool gate MUST NOT drain while SpoolOpGuard is held");
+        host.mark_unresolved_custody(0);
+        // Simulate server::run() returning Err(acp_cleanup_failed) and dropping final Arc<Host>:
+        drop(host);
+        // Opening a second SessionStore MUST FAIL with `HostAlreadyActive` while `held_guard` lives!
+        let open_while_held = SessionStore::open(&state_dir);
+        assert!(
+            matches!(open_while_held, Err(StoreError::HostAlreadyActive)),
+            "host.lock MUST remain physically held while detached worker holds SpoolOpGuard: {open_while_held:?}"
+        );
+        // Dropping the last `SpoolOpGuard` releases dir FDs -> decrements gate -> drops `Arc<SessionStore>` -> unlocks!
+        drop(held_guard);
+        let open_after_drop = SessionStore::open(&state_dir);
+        assert!(
+            matches!(open_after_drop, Err(StoreError::CustodyUnresolved)),
+            "custody.unresolved MUST block reopen after unresolved spool teardown: {open_after_drop:?}"
+        );
+
+        // 2. Pre-dispatch `acp_image_unsupported` quarantine via `MockStructuredBackend::set_supports_images(false)`:
+        let dir2 = tempfile::Builder::new().prefix("acp-quar-").tempdir_in("/tmp")?;
+        let host2 = new_acp_test_host(dir2.path(), "acp-media-quarantine")?;
+        let sink2: Arc<dyn StructuredEventSink> = host2.acp_transcript();
+        let mock = MockStructuredBackend::new(1, "mock-sid-1", 1, Duration::ZERO, Some(sink2));
+        mock.set_supports_images(true);
+        host2.lock().interactive = Some(Interactive::Acp(mock.clone()));
+
+        let (mid, io) = host2
+            .media_begin_open(1, "up-q1", "image/png", png.len() as u32, &png_sha, "q.png")
+            .await
+            .map_err(|(c, d)| format!("{c}: {d}"))?;
+        let io = io
+            .append_chunk("up-q1", 0, &sanctuary_wire::base64_encode(&png))
+            .map_err(|(c, _)| c)?;
+        io.finalize("up-q1", &mid, 1).map_err(|(c, _)| c)?;
+        assert!(host2.media_finish_active_to_staged(1, "up-q1", &mid));
+        assert_eq!(host2.test_spool_usage(), (1, png.len()));
+
+        let (item_id, item_rev) =
+            host2.enqueue_acp_human_prompt_with_media(1, "look at this", std::slice::from_ref(&mid))?;
+        assert!(!item_id.is_empty() && item_rev > 0);
+        let snap_q = host2.snapshot();
+        assert_eq!(snap_q.version, 5, "media-bearing ACP state MUST persist version=5");
+
+        // Flip capability to unsupported BEFORE dispatch -> triggers pre-dispatch quarantine!
+        mock.set_supports_images(false);
+        let ran = host2.flush_acp(mock.clone()).await?;
+        assert!(!ran, "quarantined item must NOT dispatch to backend");
+        let after_q = host2.snapshot();
+        assert!(after_q.pending_interactive.is_empty());
+        assert_eq!(after_q.acp_media_quarantined_reason, "acp_image_unsupported");
+        assert_eq!(after_q.fence, Some(WireFence::Unknown));
+        assert_eq!(after_q.version, 5, "quarantined state MUST remain version=5");
+        assert_eq!(host2.test_spool_usage(), (0, 0), "quarantined blob must be unlinked after commit");
+
+        // Restart host and verify quarantine survives restart:
+        // - Before an ACP child is alive, `op_fence(true)` refuses fail-closed!
+        // - Once a healthy ACP child is live, `op_fence(true)` clears quarantine
+        //   and reverts `state.version` back to `1`!
+        let cfg2 = host2.cfg.clone();
+        host2.close().await;
+        let store2 = SessionStore::open(&cfg2.state_dir)?;
+        let prior2 = store2.read()?;
+        let host2_reopened = Host::new(cfg2, store2, prior2)?;
+        let reopened_state = host2_reopened.snapshot();
+        assert_eq!(reopened_state.acp_media_quarantined_reason, "acp_image_unsupported");
+        assert_eq!(reopened_state.fence, Some(WireFence::Unknown));
+        assert_eq!(reopened_state.version, 5);
+        assert!(
+            host2_reopened.op_fence(true).await.is_err(),
+            "op_fence(release=true) MUST refuse when no healthy ACP child is live"
+        );
+        let sink2b: Arc<dyn StructuredEventSink> = host2_reopened.acp_transcript();
+        let mock2b = MockStructuredBackend::new(2, "mock-sid-2", 1, Duration::ZERO, Some(sink2b));
+        host2_reopened.lock().interactive = Some(Interactive::Acp(mock2b));
+        host2_reopened.op_fence(true).await?;
+        let rel = host2_reopened.snapshot();
+        assert!(rel.acp_media_quarantined_reason.is_empty());
+        assert_eq!(rel.fence, Some(WireFence::Open));
+        assert_eq!(rel.version, 1, "cleared state MUST revert to version=1");
+        host2_reopened.close().await;
+
+        // 2b. `StateUpdateUnknown` AND `StateSyncUnknown` on media prompt admission
+        //     MUST detach `Committing -> Uncertain`, poison host, and preserve blobs
+        //     even across `media_disconnect_cleanup(conn_id)`; definite `StateWriteFailed`
+        //     poisons & unlinks; soft refusal keeps host healthy & unlinks!
+        for (label, injected, expect_uncertain, expect_poisoned) in [
+            ("update_unknown", StoreError::StateUpdateUnknown, true, true),
+            (
+                "sync_unknown",
+                StoreError::StateSyncUnknown(std::io::Error::other("fsync EIO")),
+                true,
+                true,
+            ),
+            (
+                "definite_write_fail",
+                StoreError::StateWriteFailed(std::io::Error::other("ENOSPC")),
+                false,
+                true,
+            ),
+        ] {
+            let d_f = tempfile::Builder::new().prefix("acp-mf-").tempdir_in("/tmp")?;
+            let h_f = new_acp_test_host(d_f.path(), &format!("mf-{label}"))?;
+            let sk: Arc<dyn StructuredEventSink> = h_f.acp_transcript();
+            let mk = MockStructuredBackend::new(1, "ms", 1, Duration::ZERO, Some(sk));
+            mk.set_supports_images(true);
+            h_f.lock().interactive = Some(Interactive::Acp(mk));
+
+            let (mid_f, io_f) = h_f
+                .media_begin_open(7, "up-f1", "image/png", png.len() as u32, &png_sha, "f.png")
+                .await
+                .map_err(|(c, d)| format!("{c}: {d}"))?;
+            let io_f = io_f
+                .append_chunk("up-f1", 0, &sanctuary_wire::base64_encode(&png))
+                .map_err(|(c, _)| c)?;
+            io_f.finalize("up-f1", &mid_f, 1).map_err(|(c, _)| c)?;
+            assert!(h_f.media_finish_active_to_staged(7, "up-f1", &mid_f));
+            let blob_path = h_f.cfg.state_dir.join("acp-media").join(format!("{mid_f}.img"));
+            assert!(blob_path.exists());
+
+            *lock(&h_f.inject_next_write_error) = Some(injected);
+            let adm_err = h_f
+                .enqueue_acp_human_prompt_with_media(7, "hi", std::slice::from_ref(&mid_f))
+                .err()
+                .ok_or_else(|| format!("{label}: expected injected write error"))?;
+            assert!(
+                matches!(adm_err, TransportError::Store(_)),
+                "{label}: unexpected err {adm_err:?}"
+            );
+            assert_eq!(h_f.is_poisoned(), expect_poisoned, "{label}: poisoned mismatch");
+            h_f.drain_pending_media_deletes().await;
+            h_f.media_cleanup_conn_staged(7).await;
+            if expect_uncertain {
+                assert!(
+                    blob_path.exists(),
+                    "{label}: Uncertain admission MUST retain blob across disconnect cleanup"
+                );
+                assert_eq!(
+                    h_f.test_spool_usage(),
+                    (1, png.len()),
+                    "{label}: Uncertain admission MUST retain quota across disconnect"
+                );
+            } else {
+                assert!(
+                    !blob_path.exists(),
+                    "{label}: definite write failure MUST unlink committing blob"
+                );
+                assert_eq!(h_f.test_spool_usage(), (0, 0), "{label}: quota must be released");
+            }
+            h_f.close().await;
+        }
+
+        // 2c. Soft refusal (`empty_prompt` / `queue_capacity_exceeded` / `input_guard_blocked`)
+        //     keeps host healthy and unlinks ONLY that connection's committing blob!
+        {
+            let d_s = tempfile::Builder::new().prefix("acp-ms-").tempdir_in("/tmp")?;
+            let h_s = new_acp_test_host(d_s.path(), "ms-soft")?;
+            let sk: Arc<dyn StructuredEventSink> = h_s.acp_transcript();
+            let mk = MockStructuredBackend::new(1, "ms-s", 1, Duration::ZERO, Some(sk));
+            mk.set_supports_images(true);
+            h_s.lock().interactive = Some(Interactive::Acp(mk));
+            let (mid_s, io_s) = h_s
+                .media_begin_open(9, "up-s1", "image/png", png.len() as u32, &png_sha, "s.png")
+                .await
+                .map_err(|(c, d)| format!("{c}: {d}"))?;
+            let io_s = io_s
+                .append_chunk("up-s1", 0, &sanctuary_wire::base64_encode(&png))
+                .map_err(|(c, _)| c)?;
+            io_s.finalize("up-s1", &mid_s, 1).map_err(|(c, _)| c)?;
+            assert!(h_s.media_finish_active_to_staged(9, "up-s1", &mid_s));
+            let blob_s = h_s.cfg.state_dir.join("acp-media").join(format!("{mid_s}.img"));
+            // Trigger soft refusal (`queue_capacity_exceeded`) -> host stays healthy & unlinks committing blob!
+            let oversized_text = "x".repeat(MAX_PENDING_BYTES + 1);
+            let err_s = h_s
+                .enqueue_acp_human_prompt_with_media(
+                    9,
+                    &oversized_text,
+                    std::slice::from_ref(&mid_s),
+                )
+                .err()
+                .ok_or("expected queue_capacity_exceeded")?;
+            assert_eq!(err_s.code(), "queue_capacity_exceeded");
+            assert!(!h_s.is_poisoned(), "soft refusal MUST keep host healthy");
+            h_s.drain_pending_media_deletes().await;
+            assert!(!blob_s.exists(), "soft refusal MUST unlink committing blob");
+            assert_eq!(h_s.test_spool_usage(), (0, 0));
+            h_s.close().await;
+        }
+
+        // 2d. Pre-dispatch `acp_media_corrupt` quarantine when blob on disk is corrupted
+        //     between admission and dispatch (`HS-ACP-013`)!
+        {
+            let d_c = tempfile::Builder::new().prefix("acp-mc-").tempdir_in("/tmp")?;
+            let h_c = new_acp_test_host(d_c.path(), "mc-corrupt")?;
+            let sk: Arc<dyn StructuredEventSink> = h_c.acp_transcript();
+            let mk = MockStructuredBackend::new(1, "ms-c", 1, Duration::ZERO, Some(sk));
+            mk.set_supports_images(true);
+            h_c.lock().interactive = Some(Interactive::Acp(mk.clone()));
+            let (mid_c, io_c) = h_c
+                .media_begin_open(11, "up-c1", "image/png", png.len() as u32, &png_sha, "c.png")
+                .await
+                .map_err(|(c, d)| format!("{c}: {d}"))?;
+            let io_c = io_c
+                .append_chunk("up-c1", 0, &sanctuary_wire::base64_encode(&png))
+                .map_err(|(c, _)| c)?;
+            io_c.finalize("up-c1", &mid_c, 1).map_err(|(c, _)| c)?;
+            assert!(h_c.media_finish_active_to_staged(11, "up-c1", &mid_c));
+            let _ = h_c.enqueue_acp_human_prompt_with_media(
+                11,
+                "corrupt check",
+                std::slice::from_ref(&mid_c),
+            )?;
+            // Corrupt blob contents in-place (preserving 0600 regular file inode) -> SHA-256 mismatch!
+            let blob_c = h_c.cfg.state_dir.join("acp-media").join(format!("{mid_c}.img"));
+            let mut bad = png.clone();
+            bad[30] ^= 0xff;
+            std::fs::write(&blob_c, &bad)?;
+            let ran = h_c.flush_acp(mk).await?;
+            assert!(!ran, "corrupted media item MUST quarantine instead of dispatching");
+            let snap_c = h_c.snapshot();
+            assert_eq!(snap_c.acp_media_quarantined_reason, "acp_media_corrupt");
+            assert_eq!(snap_c.fence, Some(WireFence::Unknown));
+            assert_eq!(snap_c.version, 5);
+            assert!(!blob_c.exists(), "quarantined corrupt blob MUST be unlinked after commit");
+            h_c.close().await;
+        }
+
+        // 3. Exact escaped-name `MAX_PENDING_BYTES` (`64` `&` chars) + `61_440 B` unconditional
+        //    media startup ceiling (`R3 P1-4`)!
+        let amp_name = "&".repeat(64);
+        let amp_att = AcpImageAttachment {
+            media_id: "0123456789abcdef0123456789abcdef".to_owned(),
+            mime_type: "image/png".to_owned(),
+            byte_len: MAX_ACP_IMAGE_BYTES as u32,
+            sha256: png_sha.clone(),
+            name: amp_name,
+        };
+        let escaped_cost = interactive_attachment_accounting_bytes(std::slice::from_ref(&amp_att));
+        assert!(escaped_cost > 500, "escaped &-name must charge full Go-JSON cost: {escaped_cost}");
+
+        let mut huge_state = State {
+            version: 5,
+            mode: Some(WireMode::Interactive),
+            interactive_backend: Some(WireInteractiveBackend::Acp),
+            acp_inflight: Some(AcpInflightTurn {
+                item_id: "h-1".to_owned(),
+                item_rev: 1,
+                source: "human".to_owned(),
+                acp_session_id: "sid-1".to_owned(),
+                rpc_id: 1,
+                started_at: String::new(),
+            }),
+            ..State::default()
+        };
+        huge_state.pending_interactive.make_mut().push(InteractiveQueueItem {
+            id: "h-1".to_owned(),
+            rev: 1,
+            source: "human".to_owned(),
+            prompt: "&".repeat(10_240),
+            attachments: vec![amp_att],
+            ..InteractiveQueueItem::default()
+        });
+        assert!(
+            !Host::acp_startup_fits_dispatch_budget(&huge_state),
+            "media-bearing restored state exceeding 61_440 B MUST fail unconditional startup check (R3 P1-4)"
+        );
+
+        // 4. Gate-2 P1-2, P1-3, P2-2 closures:
+        //    - `closing_conns` rejects late `promote_active_to_staged` & `media_reconcile_unpromoted_final`
+        //      unlinks the finalized blob and clears the active reservation;
+        //    - `CleanupOutcome::Unconfirmed` retains quota in `unreclaimed`;
+        //    - Aggregate > 8 MiB refusal moves ONLY verified `conn_id`-owned staged IDs to `Deleting`
+        //      and reclaims them without touching foreign connections' staged blobs!
+        {
+            let d_g2 = tempfile::Builder::new().prefix("acp-g2-").tempdir_in("/tmp")?;
+            let h_g2 = new_acp_test_host(d_g2.path(), "acp-g2-custody")?;
+            let sk: Arc<dyn StructuredEventSink> = h_g2.acp_transcript();
+            let mk = MockStructuredBackend::new(1, "ms-g2", 1, Duration::ZERO, Some(sk));
+            mk.set_supports_images(true);
+            h_g2.lock().interactive = Some(Interactive::Acp(mk));
+
+            // P1-2: late End after `media_mark_conn_closing` -> promote fails & reconcile unlinks blob!
+            let (mid_late, io_late) = h_g2
+                .media_begin_open(21, "up-late", "image/png", png.len() as u32, &png_sha, "late.png")
+                .await
+                .map_err(|(c, d)| format!("{c}: {d}"))?;
+            let io_late = io_late
+                .append_chunk("up-late", 0, &sanctuary_wire::base64_encode(&png))
+                .map_err(|(c, _)| c)?;
+            io_late.finalize("up-late", &mid_late, 1).map_err(|(c, _)| c)?;
+            let late_blob = h_g2.cfg.state_dir.join("acp-media").join(format!("{mid_late}.img"));
+            assert!(late_blob.exists());
+            h_g2.media_mark_conn_closing(21);
+            assert!(
+                !h_g2.media_finish_active_to_staged(21, "up-late", &mid_late),
+                "closing conn MUST reject late promote_active_to_staged"
+            );
+            h_g2.media_reconcile_unpromoted_final(21, "up-late", &mid_late).await;
+            assert!(!late_blob.exists(), "reconciled unpromoted final blob must be unlinked");
+            assert_eq!(h_g2.test_spool_usage(), (0, 0));
+
+            // P1-3: `CleanupOutcome::Unconfirmed` MUST retain quota in `unreclaimed`!
+            let (mid_unc, io_unc) = h_g2
+                .media_begin_open(22, "up-unc", "image/png", png.len() as u32, &png_sha, "unc.png")
+                .await
+                .map_err(|(c, d)| format!("{c}: {d}"))?;
+            drop(io_unc);
+            h_g2.media_finish_active_failed(
+                22,
+                "up-unc",
+                CleanupOutcome::Unconfirmed {
+                    include_final: false,
+                },
+            );
+            assert_eq!(
+                h_g2.test_spool_usage(),
+                (1, png.len()),
+                "Unconfirmed cleanup MUST retain quota in unreclaimed"
+            );
+            let _ = std::fs::remove_file(
+                h_g2.cfg.state_dir.join("acp-media").join(format!(".tmp.{mid_unc}")),
+            );
+
+            // P2-2: Aggregate > 8 MiB refusal cleans ONLY conn 23's verified staged blobs,
+            //       leaving foreign conn 24's staged blob completely untouched!
+            let mut big3m = vec![0u8; 3 * 1024 * 1024];
+            big3m[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
+            big3m[8..16].copy_from_slice(b"\x00\x00\x00\x0dIHDR");
+            let big3m_sha = sha256_hex(&big3m);
+            let stage_blob = |h: Arc<Host>, cid: u64, uid: String, data: Vec<u8>, sha: String| async move {
+                let (mid, mut io) = h
+                    .media_begin_open(cid, &uid, "image/png", data.len() as u32, &sha, "b.png")
+                    .await
+                    .map_err(|(c, d)| format!("{c}: {d}"))?;
+                let mut seq = 0u32;
+                for chunk in data.chunks(sanctuary_wire::MAX_ACP_MEDIA_CHUNK_BYTES) {
+                    io = io
+                        .append_chunk(&uid, seq, &sanctuary_wire::base64_encode(chunk))
+                        .map_err(|(c, _)| c.to_owned())?;
+                    seq += 1;
+                }
+                io.finalize(&uid, &mid, seq).map_err(|(c, _)| c.to_owned())?;
+                assert!(h.media_finish_active_to_staged(cid, &uid, &mid));
+                Ok::<String, String>(mid)
+            };
+            let foreign_mid = stage_blob(Arc::clone(&h_g2), 24, "f-1".into(), png.clone(), png_sha.clone()).await?;
+            let m_a = stage_blob(Arc::clone(&h_g2), 23, "a-1".into(), big3m.clone(), big3m_sha.clone()).await?;
+            let m_b = stage_blob(Arc::clone(&h_g2), 23, "a-2".into(), big3m.clone(), big3m_sha.clone()).await?;
+            let m_c = stage_blob(Arc::clone(&h_g2), 23, "a-3".into(), big3m.clone(), big3m_sha.clone()).await?;
+            let err_agg = h_g2
+                .enqueue_acp_human_prompt_with_media(23, "over 8m", &[m_a.clone(), m_b.clone(), m_c.clone()])
+                .err()
+                .ok_or("expected attachment_too_large on 9 MiB aggregate")?;
+            assert_eq!(err_agg.code(), "attachment_too_large");
+            h_g2.drain_pending_media_deletes().await;
+            for mid in [&m_a, &m_b, &m_c] {
+                assert!(
+                    !h_g2.cfg.state_dir.join("acp-media").join(format!("{mid}.img")).exists(),
+                    "conn 23 rejected aggregate blob {mid} must be unlinked"
+                );
+            }
+            assert!(
+                h_g2.cfg.state_dir.join("acp-media").join(format!("{foreign_mid}.img")).exists(),
+                "foreign conn 24 staged blob must NOT be touched"
+            );
+            h_g2.media_cleanup_conn_staged(24).await;
+            h_g2.media_finish_conn_disconnect(21);
+            h_g2.media_finish_conn_disconnect(24);
+            assert_eq!(
+                h_g2.test_closing_conns_len(),
+                0,
+                "closing_conns MUST retire completely once workers and disconnect sweep finish (P2-1)"
+            );
+            h_g2.close().await;
+        }
+        // 5. Gate-2 R2 P2-2: Definitive pre-create failure (`BeginTempError::Clean`)
+        //    releases quota instead of leaking into `unreclaimed`!
+        {
+            let d_pc = tempfile::Builder::new().prefix("acp-pc-").tempdir_in("/tmp")?;
+            let h_pc = new_acp_test_host(d_pc.path(), "acp-precreate-clean")?;
+            let sk: Arc<dyn StructuredEventSink> = h_pc.acp_transcript();
+            let mk = MockStructuredBackend::new(1, "ms-pc", 1, Duration::ZERO, Some(sk));
+            mk.set_supports_images(true);
+            h_pc.lock().interactive = Some(Interactive::Acp(mk));
+            // Pre-open spool, then swap `acp-media` with a symlink decoy so `begin_temp`
+            // fails `verify_dir()` cleanly BEFORE `openat` creates any temp file!
+            let _ = h_pc.test_acquire_spool_op()?;
+            let media_dir = h_pc.cfg.state_dir.join("acp-media");
+            let decoy = h_pc.cfg.state_dir.join("acp-media-moved");
+            std::fs::rename(&media_dir, &decoy)?;
+            std::os::unix::fs::symlink(&decoy, &media_dir)?;
+            let err = h_pc
+                .media_begin_open(31, "up-clean-fail", "image/png", png.len() as u32, &png_sha, "c.png")
+                .await
+                .err()
+                .ok_or("expected host_storage_unavailable on tampered spool dir")?;
+            assert_eq!(err.0, "host_storage_unavailable");
+            assert_eq!(
+                h_pc.test_spool_usage(),
+                (0, 0),
+                "definitive pre-create BeginTempError::Clean MUST release quota (P2-2)"
+            );
+            std::fs::remove_file(&media_dir)?;
+            std::fs::rename(&decoy, &media_dir)?;
+            h_pc.close().await;
+        }
+
+        // 6. Gate-2 R3 P1 + P2-4 + P2-8 regressions:
+        //    (a) R3 P1: Spool drain times out in `Host::close()`, cached `media_spool`
+        //        MUST already be dropped BEFORE late worker releases its guard and BEFORE
+        //        final `Arc<Host>` drops (`media_spool` declared before `store` + unconditional drop).
+        //    (b) R3 P2-4: Per-connection `used_upload_ids` caps cleanly at `MAX_CONN_UPLOAD_IDS`
+        //        without unbounded growth while preserving stale-abort isolation.
+        //    (c) R3 P2-8: Concurrent mutation (promotion / generation change) during
+        //        `flush_acp`'s unlocked media read MUST discard stale read via Step C
+        //        revalidation (neither dispatching stale item nor falsely quarantining!).
+        {
+            // (a) R3 P1 late worker drops BEFORE final Arc<Host> drops
+            let d_p1 = tempfile::Builder::new().prefix("acp-r3p1-").tempdir_in("/tmp")?;
+            let h_p1 = new_acp_test_host(d_p1.path(), "acp-r3-drop-order")?;
+            let sd_p1 = h_p1.cfg.state_dir.clone();
+            let late_guard = h_p1
+                .test_acquire_spool_op()?
+                .ok_or("expected cached spool guard")?;
+            assert!(h_p1.test_media_spool_is_cached());
+            h_p1.close().await;
+            assert!(
+                !h_p1.test_media_spool_is_cached(),
+                "Host::close MUST release cached media_spool even when drain times out (R3 P1)"
+            );
+            assert!(h_p1.has_unresolved_custody());
+            // Late worker drops BEFORE final Arc<Host> drops:
+            drop(late_guard);
+            // While `Arc<Host>` lives (retaining `store`), lock is held; dropping `Arc<Host>`
+            // releases `store` cleanly with zero cached `MediaSpool` descriptors outliving it!
+            assert!(matches!(SessionStore::open(&sd_p1), Err(StoreError::HostAlreadyActive)));
+            drop(h_p1);
+            assert!(matches!(SessionStore::open(&sd_p1), Err(StoreError::CustodyUnresolved)));
+
+            // (b) R3 P2-4 bounded per-connection `used_upload_ids`
+            let mut reg = MediaRegistry::default();
+            let st_empty = State::default();
+            for idx in 0..crate::media_custody::MAX_CONN_UPLOAD_IDS {
+                let uid = format!("u-{idx}");
+                let mid = format!("{idx:032x}");
+                assert!(
+                    reg.reserve_active_upload(
+                        &st_empty,
+                        77,
+                        uid.clone(),
+                        mid,
+                        64,
+                        "image/png".to_owned(),
+                        png_sha.clone(),
+                        "x.png".to_owned(),
+                    )
+                    .is_ok()
+                );
+                reg.finish_failed_active_upload(77, &uid, CleanupOutcome::VerifiedClean);
+            }
+            assert_eq!(
+                reg.reserve_active_upload(
+                    &st_empty,
+                    77,
+                    "u-overflow".to_owned(),
+                    "ffffffffffffffffffffffffffffffff".to_owned(),
+                    64,
+                    "image/png".to_owned(),
+                    png_sha.clone(),
+                    "x.png".to_owned(),
+                ),
+                Err("media_spool_full"),
+                "connection upload-ID history MUST cap at MAX_CONN_UPLOAD_IDS"
+            );
+
+            // (c) R3 P2-8 concurrent promotion + generation change during unlocked media read
+            let d_reval = tempfile::Builder::new().prefix("acp-reval-").tempdir_in("/tmp")?;
+            let h_reval = new_acp_test_host(d_reval.path(), "acp-concurrent-reval")?;
+            let sk_r: Arc<dyn StructuredEventSink> = h_reval.acp_transcript();
+            let mk1 = MockStructuredBackend::new(1, "ms-r1", 1, Duration::ZERO, Some(Arc::clone(&sk_r)));
+            mk1.set_supports_images(true);
+            h_reval.lock().interactive = Some(Interactive::Acp(mk1.clone()));
+
+            let (mid_r, io_r) = h_reval
+                .media_begin_open(88, "up-rv1", "image/png", png.len() as u32, &png_sha, "rv.png")
+                .await
+                .map_err(|(c, d)| format!("{c}: {d}"))?;
+            let io_r = io_r
+                .append_chunk("up-rv1", 0, &sanctuary_wire::base64_encode(&png))
+                .map_err(|(c, _)| c)?;
+            io_r.finalize("up-rv1", &mid_r, 1).map_err(|(c, _)| c)?;
+            assert!(h_reval.media_finish_active_to_staged(88, "up-rv1", &mid_r));
+            let (img_id, _) = h_reval.enqueue_acp_human_prompt_with_media(
+                88,
+                "image item",
+                std::slice::from_ref(&mid_r),
+            )?;
+            let (ent_tx, ent_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (rel_tx, rel_rx) = std::sync::mpsc::channel::<()>();
+            h_reval.test_set_flush_acp_media_read_barrier(ent_tx, rel_rx);
+
+            let h_flush = Arc::clone(&h_reval);
+            let mk1_flush = mk1.clone();
+            let flush_task = tokio::spawn(async move { h_flush.flush_acp(mk1_flush).await });
+            ent_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| "flush_acp never entered unlocked media read barrier")?;
+
+            // While `flush_acp` is paused in Step B unlocked read, promote a newer ACP generation
+            // (`gen = 2`) AND flip `mk1` image support off -> Step C MUST discard stale read
+            // (returns `Ok(false)` without dispatching `mk1` and without quarantining `img_id`)!
+            let mk2 = MockStructuredBackend::new(2, "ms-r2", 1, Duration::ZERO, Some(sk_r));
+            mk2.set_supports_images(true);
+            mk1.set_supports_images(false);
+            h_reval.lock().interactive = Some(Interactive::Acp(mk2));
+            let _ = rel_tx.send(());
+            let dispatched = flush_task.await??;
+            assert!(
+                !dispatched,
+                "stale unlocked media read across generation change MUST NOT dispatch"
+            );
+            let snap_rv = h_reval.snapshot();
+            assert!(
+                snap_rv.acp_media_quarantined_reason.is_empty(),
+                "stale unlocked media read MUST NOT falsely quarantine"
+            );
+            assert!(
+                snap_rv.pending_interactive.iter().any(|i| i.id == img_id),
+                "image item must remain intact in pending_interactive for new generation"
+            );
+            h_reval.close().await;
+        }
         Ok(())
     }
 }

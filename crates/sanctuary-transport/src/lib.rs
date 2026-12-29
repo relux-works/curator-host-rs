@@ -9,6 +9,7 @@ mod exec_loop;
 mod host;
 mod ingress;
 mod ipc;
+mod media_custody;
 mod ops;
 mod pty;
 mod runner;
@@ -23,7 +24,9 @@ mod util;
 mod vt;
 
 pub use acp::{ACP_HANDSHAKE_TIMEOUT, parse_acp_argv};
-pub use structured::{CleanupStatus, StructuredEvent, SubmitTurn, TurnOrigin, TurnOutcome};
+pub use structured::{
+    CleanupStatus, StructuredEvent, SubmitTurn, SubmitTurnImage, TurnOrigin, TurnOutcome,
+};
 pub use detach::mark_inherited_fds_cloexec;
 pub use exec_loop::{
     DeadLetterEscalation, DeadLetterFlushSummary, DeadLetterRecord, EXEC_LOOP_ENV_ALLOWLIST,

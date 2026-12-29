@@ -10,6 +10,7 @@ pub use bootstrap::bootstrap;
 pub mod duration;
 mod help;
 mod host;
+pub mod local_media;
 pub mod runtime_usage;
 mod term_width;
 pub mod terminal;

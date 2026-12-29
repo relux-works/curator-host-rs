@@ -10,11 +10,14 @@ use common::{Res, TestResult, call, cfg, client, enqueue, start, status, tmp_hom
 use sanctuary_store::SessionStore;
 use sanctuary_transport::{HostConfig, run_host};
 use sanctuary_wire::{
-    AcpAttachEvent, AcpInflightTurn, AcpPromptSubmit, AttachFrame, GoSlice, GoalControl, GoalStep,
-    InteractiveQueueItem, Notice, PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase,
-    Record, Reminder, Selection, State, WireAccessMode, WireFence, WireInputState,
-    WireInteractiveBackend, WireMode, WireRecordState, digest_notice_mode,
-    encode_acp_prompt_frame,
+    AcpAttachEvent, AcpImageAttachment, AcpInflightTurn, AcpMediaAbort, AcpMediaBegin,
+    AcpMediaChunk, AcpMediaEnd, AcpPromptSubmit, AttachFrame, GoSlice, GoalControl, GoalStep,
+    InteractiveQueueItem, MAX_ACP_IMAGE_BYTES, MAX_ACP_MEDIA_CHUNK_BYTES, Notice,
+    PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase, Record, Reminder, Selection, State,
+    WireAccessMode, WireFence, WireInputState, WireInteractiveBackend, WireInteractiveDelivery,
+    WireMode, WireRecordState, base64_encode, digest_notice_mode, encode_acp_media_abort_frame,
+    encode_acp_media_begin_frame, encode_acp_media_chunk_frame, encode_acp_media_end_frame,
+    encode_acp_prompt_frame, sha256_hex,
 };
 use std::{
     path::{Path, PathBuf},
@@ -22,13 +25,20 @@ use std::{
 };
 
 /// Deterministic configurable mock ACP v1 JSON-RPC 2.0 server written per test.
-const MOCK_ACP_PY: &str = r#"import json, os, sys, time
+const MOCK_ACP_PY: &str = r#"import base64, hashlib, json, os, sys, time
 
 MODE = os.environ.get("MOCK_ACP_MODE", "normal")
 LOAD_ERR = os.environ.get("MOCK_ACP_LOAD_ERR", "")
 SESSION_ID = os.environ.get("MOCK_ACP_SESSION_ID", "acp-sess-1")
 LOG_FILE = os.environ.get("MOCK_ACP_LOG", "")
 STATE_FILE = os.environ.get("MOCK_ACP_COUNTER_FILE", "")
+IMAGE_CAP = os.environ.get("MOCK_ACP_IMAGE_CAP", "")
+REPLAY_IMG_BYTES = int(os.environ.get("MOCK_ACP_REPLAY_IMAGE_BYTES", "0") or "0")
+REPLAY_BAD_ID = os.environ.get("MOCK_ACP_REPLAY_BAD_ID", "") == "1"
+REPLAY_OVER_16M = os.environ.get("MOCK_ACP_REPLAY_OVER_16M", "") == "1"
+PARTIAL_STDIN_EOF = os.environ.get("MOCK_ACP_PARTIAL_STDIN_EOF", "") == "1"
+SLOW_STDIN_READER = os.environ.get("MOCK_ACP_SLOW_STDIN_READER", "") == "1"
+STALL_STDIN_FOREVER = os.environ.get("MOCK_ACP_STALL_STDIN_FOREVER", "") == "1"
 
 def log(entry):
     if LOG_FILE:
@@ -84,7 +94,32 @@ def read_next_line_nonblocking_wait(timeout_s):
     line = sys.stdin.readline()
     return line
 
-for raw in sys.stdin:
+def iter_stdin_lines():
+    if SLOW_STDIN_READER:
+        buf = bytearray()
+        total_read = 0
+        next_pause_at = 1024 * 1024
+        while True:
+            chunk = os.read(0, 262144)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            total_read += len(chunk)
+            while True:
+                nl = buf.find(b"\n")
+                if nl < 0:
+                    break
+                line = bytes(buf[:nl + 1]).decode("utf-8", errors="replace")
+                del buf[:nl + 1]
+                yield line
+            if total_read >= next_pause_at:
+                time.sleep(0.05)
+                next_pause_at += 1024 * 1024
+    else:
+        for raw in sys.stdin:
+            yield raw
+
+for raw in iter_stdin_lines():
     line = raw.strip()
     if not line:
         continue
@@ -92,7 +127,23 @@ for raw in sys.stdin:
     method = msg.get("method", "")
     req_id = msg.get("id")
     params = msg.get("params") or {}
-    log({"event": "recv", "method": method, "id": req_id, "params": params})
+    if method == "session/prompt":
+        compact_blocks = []
+        for p in (params.get("prompt") or []):
+            if isinstance(p, dict) and p.get("type") == "image":
+                raw_img = base64.b64decode(p.get("data", ""))
+                compact_blocks.append({
+                    "type": "image",
+                    "mimeType": p.get("mimeType"),
+                    "has_uri": "uri" in p,
+                    "decoded_len": len(raw_img),
+                    "decoded_sha256": hashlib.sha256(raw_img).hexdigest(),
+                })
+            else:
+                compact_blocks.append(p)
+        log({"event": "recv", "method": method, "id": req_id, "params": {"sessionId": params.get("sessionId"), "prompt": compact_blocks}})
+    else:
+        log({"event": "recv", "method": method, "id": req_id, "params": params})
 
     if method == "initialize":
         if MODE == "auth_on_init":
@@ -102,6 +153,14 @@ for raw in sys.stdin:
             send({"id": req_id, "result": {"protocolVersion": 1}})
             continue
         caps = {"loadSession": True}
+        if IMAGE_CAP == "bool_true":
+            caps["promptCapabilities"] = {"image": True}
+        elif IMAGE_CAP == "empty_obj":
+            caps["promptCapabilities"] = {"image": {}}
+        elif IMAGE_CAP == "non_empty_obj":
+            caps["promptCapabilities"] = {"image": {"maxBytes": 1024}}
+        elif IMAGE_CAP == "bool_false":
+            caps["promptCapabilities"] = {"image": False}
         send({
             "jsonrpc": "2.0",
             "id": req_id,
@@ -120,6 +179,24 @@ for raw in sys.stdin:
             send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32603, "message": "Internal storage error"}})
         else:
             active_sid = params.get("sessionId") or SESSION_ID
+            if REPLAY_BAD_ID:
+                pad = "A" * (1200 * 1024)
+                sys.stdout.write('{"jsonrpc":"2.0","method":"session/update","params":{"pad":"' + pad + '"},"id":999}\n')
+                sys.stdout.flush()
+            elif REPLAY_OVER_16M:
+                pad = "A" * (16 * 1024 * 1024 + 4096)
+                sys.stdout.write('{"jsonrpc":"2.0","method":"session/update","params":{"pad":"' + pad + '"}}\n')
+                sys.stdout.flush()
+            elif REPLAY_IMG_BYTES > 0:
+                b64_pad = "A" * REPLAY_IMG_BYTES
+                sys.stdout.write(
+                    '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"'
+                    + active_sid
+                    + '","update":{"sessionUpdate":"user_message_chunk","content":{"type":"image","mimeType":"image/png","data":"'
+                    + b64_pad
+                    + '"}}}}\n'
+                )
+                sys.stdout.flush()
             send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": active_sid}})
     elif method == "session/new":
         if LOAD_ERR == "-32000" or MODE == "auth_on_new":
@@ -127,6 +204,17 @@ for raw in sys.stdin:
         else:
             active_sid = f"{SESSION_ID}-new-{starts}"
             send({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": active_sid}})
+            if PARTIAL_STDIN_EOF:
+                # Read a 4 KiB prefix of the incoming large prompt, then close ONLY
+                # stdin (FD 0) while staying alive so the host MUST observe EPIPE
+                # on stdin write (`acp_stdin_write_failed`), NOT child exit (`P2-7`)!
+                _ = os.read(0, 4096)
+                os.close(0)
+                time.sleep(30)
+                os._exit(0)
+            if STALL_STDIN_FOREVER:
+                time.sleep(30)
+                os._exit(0)
     elif method == "session/cancel":
         cancel_requested = True
     elif method == "session/prompt":
@@ -1017,10 +1105,12 @@ async fn acp_v09_attach_guards_freeze_deferral_switch_mode_and_observe_sanitizat
     let f1 = encode_acp_prompt_frame(&AcpPromptSubmit {
         req_id: "req-dup-1".to_owned(),
         text: "continue".to_owned(),
+        media_ids: Vec::new(),
     })?;
     let f2 = encode_acp_prompt_frame(&AcpPromptSubmit {
         req_id: "req-dup-2".to_owned(),
         text: "continue".to_owned(),
+        media_ids: Vec::new(),
     })?;
     stream1.send_frame(&f1).await?;
     stream1.send_frame(&f2).await?;
@@ -1052,6 +1142,7 @@ async fn acp_v09_attach_guards_freeze_deferral_switch_mode_and_observe_sanitizat
         data: serde_json::to_vec(&AcpPromptSubmit {
             req_id: "bad/id with spaces".to_owned(),
             text: "hi".to_owned(),
+            media_ids: Vec::new(),
         })?
         .into(),
         ..AttachFrame::default()
@@ -1815,6 +1906,7 @@ async fn acp_v06_v07_restart_budget_exhaustion_cancel_timeout_and_freeze_pause()
         let empty_frame = encode_acp_prompt_frame(&AcpPromptSubmit {
             req_id: "req-empty-1".to_owned(),
             text: "   \t  ".to_owned(),
+            media_ids: Vec::new(),
         })?;
         stream.send_frame(&empty_frame).await?;
         let mut saw_soft_refusal = false;
@@ -1860,6 +1952,7 @@ async fn acp_v06_v07_restart_budget_exhaustion_cancel_timeout_and_freeze_pause()
         let frozen_ws_frame = encode_acp_prompt_frame(&AcpPromptSubmit {
             req_id: "req-frozen-ws".to_owned(),
             text: "   \t  ".to_owned(),
+            media_ids: Vec::new(),
         })?;
         stream.send_frame(&frozen_ws_frame).await?;
         let mut saw_frozen_refusal = false;
@@ -2315,6 +2408,1215 @@ async fn acp_v06_v07_restart_budget_exhaustion_cancel_timeout_and_freeze_pause()
         .ok_or("expected security_stopped on attach")?;
     assert_eq!(sec_err.code(), "security_stopped");
     stop_and_join(r_sec).await?;
+
+    Ok(())
+}
+
+fn make_test_png(size: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(size.max(32));
+    b.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+    b.extend_from_slice(b"\x00\x00\x00\x0dIHDR");
+    while b.len() < size.max(32) {
+        b.push(((b.len() * 31 + 7) & 0xff) as u8);
+    }
+    b
+}
+
+fn make_test_jpeg(size: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(size.max(16));
+    b.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, b'J', b'F', b'I', b'F']);
+    while b.len() < size.max(16) {
+        b.push(((b.len() * 17 + 3) & 0xff) as u8);
+    }
+    b
+}
+
+fn make_test_webp(size: usize) -> Vec<u8> {
+    let mut b = Vec::with_capacity(size.max(24));
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(size.max(24).saturating_sub(8) as u32).to_le_bytes());
+    b.extend_from_slice(b"WEBPVP8 ");
+    while b.len() < size.max(24) {
+        b.push(((b.len() * 13 + 5) & 0xff) as u8);
+    }
+    b
+}
+
+async fn recv_acp_event(
+    stream: &mut sanctuary_transport::AttachClientStream,
+    timeout: Duration,
+) -> Res<AcpAttachEvent> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            return Err("timed out waiting for acp_event".into());
+        }
+        let frame = tokio::time::timeout(rem, stream.recv_frame())
+            .await?
+            .map_err(|e| format!("recv_frame error: {e}"))?
+            .ok_or("attach stream closed unexpectedly")?;
+        if frame.kind == "acp_event" {
+            let ev: AcpAttachEvent = serde_json::from_slice(&frame.data)?;
+            return Ok(ev);
+        }
+    }
+}
+
+async fn upload_image_stop_and_wait(
+    stream: &mut sanctuary_transport::AttachClientStream,
+    upload_id: &str,
+    mime_type: &str,
+    name: &str,
+    bytes: &[u8],
+) -> Res<String> {
+    let sha = sha256_hex(bytes);
+    let begin_req = format!("mb-{upload_id}");
+    let begin_frame = encode_acp_media_begin_frame(&AcpMediaBegin {
+        req_id: begin_req.clone(),
+        upload_id: upload_id.to_owned(),
+        mime_type: mime_type.to_owned(),
+        byte_len: bytes.len() as u32,
+        sha256: sha,
+        name: name.to_owned(),
+    })
+    .map_err(|e| format!("encode begin: {e}"))?;
+    stream.send_frame(&begin_frame).await?;
+    let media_id = loop {
+        if let AcpAttachEvent::MediaAck {
+            req_id,
+            upload_id: uid,
+            phase,
+            accepted,
+            media_id,
+            code,
+            detail,
+            ..
+        } = recv_acp_event(stream, Duration::from_secs(5)).await?
+            && req_id == begin_req
+            && uid == upload_id
+            && phase == "begin"
+        {
+            if !accepted {
+                return Err(format!("begin refused: {code} ({detail})").into());
+            }
+            break media_id;
+        }
+    };
+
+    let mut seq = 0u32;
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = (offset + MAX_ACP_MEDIA_CHUNK_BYTES).min(bytes.len());
+        let creq = format!("mc-{upload_id}-{seq}");
+        let cf = encode_acp_media_chunk_frame(&AcpMediaChunk {
+            req_id: creq.clone(),
+            upload_id: upload_id.to_owned(),
+            seq,
+            data_b64: base64_encode(&bytes[offset..end]),
+        })
+        .map_err(|e| format!("encode chunk: {e}"))?;
+        stream.send_frame(&cf).await?;
+        loop {
+            if let AcpAttachEvent::MediaAck {
+                req_id,
+                upload_id: uid,
+                phase,
+                accepted,
+                code,
+                detail,
+                ..
+            } = recv_acp_event(stream, Duration::from_secs(5)).await?
+                && req_id == creq
+                && uid == upload_id
+                && phase == "chunk"
+            {
+                if !accepted {
+                    return Err(format!("chunk {seq} refused: {code} ({detail})").into());
+                }
+                break;
+            }
+        }
+        offset = end;
+        seq += 1;
+    }
+
+    let ereq = format!("me-{upload_id}");
+    let ef = encode_acp_media_end_frame(&AcpMediaEnd {
+        req_id: ereq.clone(),
+        upload_id: upload_id.to_owned(),
+        media_id: media_id.clone(),
+        expected_chunks: seq,
+    })
+    .map_err(|e| format!("encode end: {e}"))?;
+    stream.send_frame(&ef).await?;
+    loop {
+        if let AcpAttachEvent::MediaAck {
+            req_id,
+            upload_id: uid,
+            phase,
+            accepted,
+            code,
+            detail,
+            ..
+        } = recv_acp_event(stream, Duration::from_secs(5)).await?
+            && req_id == ereq
+            && uid == upload_id
+            && phase == "end"
+        {
+            if !accepted {
+                return Err(format!("end refused: {code} ({detail})").into());
+            }
+            break;
+        }
+    }
+    Ok(media_id)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_v16_image_attachments_end_to_end_and_security_matrix() -> TestResult {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
+
+    let home = tmp_home()?;
+    let script = write_mock_acp(home.path(), "mock-acp-v16.py")?;
+
+    // 1. Full Stop-and-Wait E2E (`promptCapabilities.image == {}` empty object!):
+    //    text + 2 images (multi-chunk PNG + JPEG) AND image-only WebP -> exact ACP
+    //    ContentBlock::Image (zero `uri`, verified SHA-256) + empty `acp-media/` +
+    //    `state.version` returns to `1` + `upload_id`-scoped abort + out-of-order
+    //    chunk cleanup + foreign media_id non-unlink + credit overflow disconnect!
+    let log1 = home.path().join("v16-e2e.log");
+    let c1 = acp_cfg(
+        home.path(),
+        "acp-v16-e2e",
+        format!(
+            "/usr/bin/env MOCK_ACP_IMAGE_CAP=empty_obj MOCK_ACP_LOG={} python3 -u {}",
+            log1.display(),
+            script.display()
+        ),
+    )?;
+    let r1 = start(c1.clone()).await?;
+    let (_resp, mut stream) = client(&c1).attach_stream("acp-v16-e2e", 24, 80).await?;
+
+    // Verify v2 Capabilities advertises image support on empty-object capability!
+    let mut saw_caps = false;
+    loop {
+        match recv_acp_event(&mut stream, Duration::from_secs(5)).await? {
+            AcpAttachEvent::Capabilities {
+                supports_image_attachments,
+                agent_supports_images,
+                max_image_bytes,
+                max_turn_images,
+                ..
+            } => {
+                assert!(supports_image_attachments);
+                assert!(agent_supports_images);
+                assert_eq!(max_image_bytes as usize, MAX_ACP_IMAGE_BYTES);
+                assert_eq!(max_turn_images, 4);
+                saw_caps = true;
+            }
+            AcpAttachEvent::ReplayEnd { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_caps, "expected v2 Capabilities advertising image support");
+
+    let png = make_test_png(MAX_ACP_MEDIA_CHUNK_BYTES * 2 + 321); // 3 chunks
+    let jpg = make_test_jpeg(4096);
+    let webp = make_test_webp(2048);
+
+    let mid_png = upload_image_stop_and_wait(&mut stream, "u-png", "image/png", "shot.png", &png).await?;
+    let mid_jpg = upload_image_stop_and_wait(&mut stream, "u-jpg", "image/jpeg", "pic.jpg", &jpg).await?;
+
+    // 1b. Repeated `media_begin` while another upload is active -> `request_in_progress`,
+    //     and `upload_id`-scoped `media_abort` on staged `u-extra` + stale `already_closed`
+    //     NEVER disturbs active upload `u-active`!
+    let mid_extra = upload_image_stop_and_wait(&mut stream, "u-extra", "image/webp", "ex.webp", &webp).await?;
+    assert!(!mid_extra.is_empty());
+    let b_act = encode_acp_media_begin_frame(&AcpMediaBegin {
+        req_id: "mb-act".into(),
+        upload_id: "u-active".into(),
+        mime_type: "image/webp".into(),
+        byte_len: webp.len() as u32,
+        sha256: sha256_hex(&webp),
+        name: "act.webp".into(),
+    })
+    .map_err(str::to_owned)?;
+    stream.send_frame(&b_act).await?;
+    let mid_act = loop {
+        if let AcpAttachEvent::MediaAck { req_id, accepted, media_id, .. } =
+            recv_acp_event(&mut stream, Duration::from_secs(5)).await?
+            && req_id == "mb-act"
+        {
+            assert!(accepted);
+            break media_id;
+        }
+    };
+    // Duplicate begin while `u-active` is open -> `request_in_progress`!
+    let b_dup = encode_acp_media_begin_frame(&AcpMediaBegin {
+        req_id: "mb-dup".into(),
+        upload_id: "u-dup".into(),
+        mime_type: "image/webp".into(),
+        byte_len: webp.len() as u32,
+        sha256: sha256_hex(&webp),
+        name: "dup.webp".into(),
+    })
+    .map_err(str::to_owned)?;
+    stream.send_frame(&b_dup).await?;
+    loop {
+        if let AcpAttachEvent::MediaAck { req_id, accepted, code, .. } =
+            recv_acp_event(&mut stream, Duration::from_secs(5)).await?
+            && req_id == "mb-dup"
+        {
+            assert!(!accepted);
+            assert_eq!(code, "request_in_progress");
+            break;
+        }
+    }
+    // Abort staged `u-extra` while `u-active` stays open!
+    let ab_ex = encode_acp_media_abort_frame(&AcpMediaAbort {
+        req_id: "ma-ex".into(),
+        upload_id: "u-extra".into(),
+    })
+    .map_err(str::to_owned)?;
+    stream.send_frame(&ab_ex).await?;
+    loop {
+        if let AcpAttachEvent::MediaAck { req_id, accepted, code, .. } =
+            recv_acp_event(&mut stream, Duration::from_secs(5)).await?
+            && req_id == "ma-ex"
+        {
+            assert!(accepted);
+            assert_eq!(code, "ok");
+            break;
+        }
+    }
+    // Stale repeat abort on `u-extra` -> `already_closed`, still NOT disturbing `u-active`!
+    let ab_stale = encode_acp_media_abort_frame(&AcpMediaAbort {
+        req_id: "ma-stale".into(),
+        upload_id: "u-extra".into(),
+    })
+    .map_err(str::to_owned)?;
+    stream.send_frame(&ab_stale).await?;
+    loop {
+        if let AcpAttachEvent::MediaAck { req_id, accepted, code, .. } =
+            recv_acp_event(&mut stream, Duration::from_secs(5)).await?
+            && req_id == "ma-stale"
+        {
+            assert!(accepted);
+            assert_eq!(code, "already_closed");
+            break;
+        }
+    }
+    // Out-of-order chunk on `u-active` (`seq=1` instead of `0`) -> terminal abort of ONLY `u-active`!
+    let bad_chunk = encode_acp_media_chunk_frame(&AcpMediaChunk {
+        req_id: "mc-badseq".into(),
+        upload_id: "u-active".into(),
+        seq: 1,
+        data_b64: base64_encode(&webp),
+    })
+    .map_err(str::to_owned)?;
+    stream.send_frame(&bad_chunk).await?;
+    loop {
+        if let AcpAttachEvent::MediaAck { req_id, accepted, code, .. } =
+            recv_acp_event(&mut stream, Duration::from_secs(5)).await?
+            && req_id == "mc-badseq"
+        {
+            assert!(!accepted);
+            assert_eq!(code, "invalid_attachment");
+            break;
+        }
+    }
+    assert!(
+        !c1.state_dir.join("acp-media").join(format!(".tmp.{mid_act}")).exists(),
+        "terminal chunk error must clean active temp file"
+    );
+
+    // 1c. Prompt referencing a foreign/missing media_id MUST refuse `attachment_not_found`
+    //     WITHOUT unlinking our valid staged `mid_png` / `mid_jpg`!
+    let bad_prompt = encode_acp_prompt_frame(&AcpPromptSubmit {
+        req_id: "p-bad-id".into(),
+        text: "bad".into(),
+        media_ids: vec![mid_png.clone(), "ffffffffffffffffffffffffffffffff".into()],
+    })
+    .map_err(str::to_owned)?;
+    stream.send_frame(&bad_prompt).await?;
+    loop {
+        if let AcpAttachEvent::PromptAck { req_id, accepted, code, .. } =
+            recv_acp_event(&mut stream, Duration::from_secs(5)).await?
+            && req_id == "p-bad-id"
+        {
+            assert!(!accepted);
+            assert_eq!(code, "attachment_not_found");
+            break;
+        }
+    }
+    assert!(c1.state_dir.join("acp-media").join(format!("{mid_png}.img")).exists());
+
+    // 1d. Submit text + 2 valid staged images (`mid_png`, `mid_jpg`)!
+    let p_ok = encode_acp_prompt_frame(&AcpPromptSubmit {
+        req_id: "p-two-imgs".into(),
+        text: "inspect two".into(),
+        media_ids: vec![mid_png.clone(), mid_jpg.clone()],
+    })
+    .map_err(str::to_owned)?;
+    stream.send_frame(&p_ok).await?;
+    let mut saw_turn_start_atts = false;
+    loop {
+        match recv_acp_event(&mut stream, Duration::from_secs(8)).await? {
+            AcpAttachEvent::TurnStart { attachments, .. } if !attachments.is_empty() => {
+                assert_eq!(attachments.len(), 2);
+                assert_eq!(attachments[0].name, "shot.png");
+                assert_eq!(attachments[1].name, "pic.jpg");
+                saw_turn_start_atts = true;
+            }
+            AcpAttachEvent::TurnEnd { .. } => break,
+            _ => {}
+        }
+    }
+    assert!(saw_turn_start_atts, "v2 TurnStart must include attachment summaries");
+
+    // 1e. Submit image-only turn (`text == ""`, 1 WebP)!
+    let mid_webp = upload_image_stop_and_wait(&mut stream, "u-webp", "image/webp", "only.webp", &webp).await?;
+    let p_img_only = encode_acp_prompt_frame(&AcpPromptSubmit {
+        req_id: "p-img-only".into(),
+        text: String::new(),
+        media_ids: vec![mid_webp],
+    })
+    .map_err(str::to_owned)?;
+    stream.send_frame(&p_img_only).await?;
+    loop {
+        if let AcpAttachEvent::TurnEnd { .. } =
+            recv_acp_event(&mut stream, Duration::from_secs(8)).await?
+        {
+            break;
+        }
+    }
+
+    // Verify mock ACP logged exact `ContentBlock::Image` payloads (zero `uri`, exact SHA-256)!
+    wait_state(&c1, Duration::from_secs(5), |s| {
+        s.pending_interactive.is_empty() && s.acp_inflight.is_none()
+    })
+    .await?;
+    let settled = status(&c1).await?.state;
+    assert_eq!(settled.version, 1, "settled ACP state with 0 media must revert to version=1");
+    let media_dir = c1.state_dir.join("acp-media");
+    let remaining_blobs: Vec<_> = std::fs::read_dir(&media_dir)?
+        .filter_map(|e| e.ok())
+        .collect();
+    assert!(
+        remaining_blobs.is_empty(),
+        "acp-media/ MUST be empty after turns settle: {remaining_blobs:?}"
+    );
+    let logs = read_log_entries(&log1);
+    let prompts: Vec<_> = logs
+        .iter()
+        .filter(|e| e.get("method").and_then(|m| m.as_str()) == Some("session/prompt"))
+        .collect();
+    assert_eq!(prompts.len(), 2);
+    let blocks0 = prompts[0]["params"]["prompt"]
+        .as_array()
+        .ok_or("missing prompt blocks 0")?;
+    assert_eq!(blocks0.len(), 3);
+    assert_eq!(blocks0[0]["type"], "text");
+    assert_eq!(blocks0[1]["type"], "image");
+    assert_eq!(blocks0[1]["mimeType"], "image/png");
+    assert_eq!(blocks0[1]["has_uri"], false);
+    assert_eq!(blocks0[1]["decoded_sha256"], sha256_hex(&png));
+    assert_eq!(blocks0[2]["mimeType"], "image/jpeg");
+    assert_eq!(blocks0[2]["has_uri"], false);
+    assert_eq!(blocks0[2]["decoded_sha256"], sha256_hex(&jpg));
+    let blocks1 = prompts[1]["params"]["prompt"]
+        .as_array()
+        .ok_or("missing prompt blocks 1")?;
+    assert_eq!(blocks1.len(), 1, "image-only turn must omit empty text block");
+    assert_eq!(blocks1[0]["type"], "image");
+    assert_eq!(blocks1[0]["mimeType"], "image/webp");
+    assert_eq!(blocks1[0]["decoded_sha256"], sha256_hex(&webp));
+
+    // Detach cleanly (wait for server detach/EOF before reconnect so `attach_in_use`
+    // can never race!), then confirm clean reattach works (`server.rs` proves 3rd-credit
+    // `DecodeErr` deterministically behind a blocked writer with zero sleeps, `R3 P2-7`)!
+    stream
+        .send_frame(&AttachFrame {
+            kind: "detach".into(),
+            ..AttachFrame::default()
+        })
+        .await?;
+    let det_dl = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < det_dl {
+        match tokio::time::timeout(Duration::from_secs(2), stream.recv_frame()).await? {
+            Ok(Some(f)) if f.kind == "detach" => break,
+            Ok(None) => break,
+            Ok(Some(_)) => {}
+            Err(_) => break,
+        }
+    }
+    drop(stream);
+    let (_r_reatt, st_reatt) = client(&c1).attach_stream("acp-v16-e2e", 24, 80).await?;
+    drop(st_reatt);
+    stop_and_join(r1).await?;
+
+    // 2. Non-empty object `promptCapabilities.image` (`{"maxBytes":1024}`) MUST fail closed
+    //    to `agent_supports_images == false` and refuse `media_begin` (`acp_image_unsupported`)!
+    let c2 = acp_cfg(
+        home.path(),
+        "acp-v16-badcap",
+        format!(
+            "/usr/bin/env MOCK_ACP_IMAGE_CAP=non_empty_obj python3 -u {}",
+            script.display()
+        ),
+    )?;
+    let r2 = start(c2.clone()).await?;
+    let (_resp2, mut st2) = client(&c2).attach_stream("acp-v16-badcap", 24, 80).await?;
+    loop {
+        match recv_acp_event(&mut st2, Duration::from_secs(5)).await? {
+            AcpAttachEvent::Capabilities {
+                supports_image_attachments,
+                agent_supports_images,
+                ..
+            } => {
+                assert!(supports_image_attachments);
+                assert!(!agent_supports_images, "non-empty object image cap must fail closed");
+            }
+            AcpAttachEvent::ReplayEnd { .. } => break,
+            _ => {}
+        }
+    }
+    let err_begin = upload_image_stop_and_wait(&mut st2, "u-nope", "image/png", "no.png", &png)
+        .await
+        .err()
+        .ok_or("expected acp_image_unsupported")?;
+    assert!(err_begin.to_string().contains("acp_image_unsupported"), "{err_begin}");
+    drop(st2);
+    stop_and_join(r2).await?;
+
+    // 3. `wait_only` refuses image admission AND startup with queued media;
+    //    production `auto` with persistent `wait` subscriber strips media metadata,
+    //    delivers text to waiter, NEVER claims image item, then ACP dispatches image item;
+    //    external `enqueue` does NOT dedup into human image item;
+    //    legacy v1 (`attach_acp_v2 = false`) strips attachments from attach response!
+    let log3 = home.path().join("v16-auto-v1.log");
+    let mut c3 = acp_cfg(
+        home.path(),
+        "acp-v16-auto-v1",
+        format!(
+            "/usr/bin/env MOCK_ACP_IMAGE_CAP=bool_true MOCK_ACP_LOG={} python3 -u {}",
+            log3.display(),
+            script.display()
+        ),
+    )?;
+    c3.interactive_delivery = WireInteractiveDelivery::Auto;
+    let r3 = start(c3.clone()).await?;
+    // Hold fence so queued items stay visible for v1 + external-dedup + Tier-1 checks!
+    assert_eq!(call(&c3, "hold", |_| {}).await?.code, "ok");
+
+    let (_r3a, mut st3) = client(&c3).attach_stream("acp-v16-auto-v1", 24, 80).await?;
+    loop {
+        if matches!(
+            recv_acp_event(&mut st3, Duration::from_secs(5)).await?,
+            AcpAttachEvent::ReplayEnd { .. }
+        ) {
+            break;
+        }
+    }
+    let mid_held = upload_image_stop_and_wait(&mut st3, "u-held", "image/png", "held.png", &png).await?;
+    let p_held = encode_acp_prompt_frame(&AcpPromptSubmit {
+        req_id: "p-held".into(),
+        text: "same text".into(),
+        media_ids: vec![mid_held],
+    })
+    .map_err(str::to_owned)?;
+    st3.send_frame(&p_held).await?;
+    let held_item_id = loop {
+        if let AcpAttachEvent::PromptAck { req_id, accepted, detail, .. } =
+            recv_acp_event(&mut st3, Duration::from_secs(5)).await?
+            && req_id == "p-held"
+        {
+            assert!(accepted);
+            break detail.split_whitespace().nth(1).unwrap_or("").to_owned();
+        }
+    };
+    // External enqueue with IDENTICAL text MUST NOT dedup/merge into human image item!
+    enqueue(&c3, "ext-same-text", "same text").await?;
+    let st_q = status(&c3).await?.state;
+    assert_eq!(st_q.pending_interactive.len(), 2);
+    // Explicit ID colliding with human image item MUST return `request_conflict`!
+    let conflict_resp = call(&c3, "enqueue", |r| {
+        r.notice = Notice {
+            id: held_item_id.clone(),
+            prompt: "collide".into(),
+            ..Notice::default()
+        };
+    })
+    .await?;
+    assert_eq!(conflict_resp.code, "request_conflict");
+
+    // Raw legacy v1 attach while v2 is active (`attach_in_use`) MUST strip attachments!
+    {
+        let mut raw_v1 = UnixStream::connect(&c3.host_socket).await?;
+        let req = serde_json::json!({
+            "op": "attach",
+            "execution": "acp-v16-auto-v1",
+            "attach_acp_v2": false,
+            "attach_rows": 24,
+            "attach_cols": 80
+        });
+        raw_v1.write_all(format!("{req}\n").as_bytes()).await?;
+        let mut line = String::new();
+        BufReader::new(&mut raw_v1).read_line(&mut line).await?;
+        let v1_resp: sanctuary_wire::Response = serde_json::from_str(&line)?;
+        assert_eq!(v1_resp.code, "attach_in_use");
+        assert!(
+            v1_resp
+                .state
+                .pending_interactive
+                .iter()
+                .all(|i| i.attachments.is_empty()),
+            "legacy v1 attach refusal MUST strip attachments"
+        );
+    }
+    drop(st3);
+
+    // Production `auto` + PERSISTENT Tier-1 `wait_stream` (`P2-6`):
+    // 1. Register persistent waiter (verified via `wait_subscribers == 1`),
+    // 2. Release fence -> waiter receives ONLY `ext-same-text` with stripped attachments,
+    // 3. ACK delivery while KEEPING `wait_stream` CONNECTED (`wait_subscribers == 1`!),
+    // 4. Verify ACP STILL dispatches and completes the queued image item while the
+    //    persistent waiter remains connected (proving `has_tier1_wait_eligible_items`),
+    //    and the waiter receives ZERO image items!
+    let mut ws = client(&c3)
+        .wait_stream("acp-v16-auto-v1", Duration::from_secs(5))
+        .await?;
+    assert!(
+        ws.armed_state()
+            .pending_interactive
+            .iter()
+            .all(|i| i.attachments.is_empty()),
+        "persistent wait_stream armed_state MUST strip pending attachments"
+    );
+    wait_state(&c3, Duration::from_secs(3), |s| s.wait_subscribers == 1).await?;
+    assert_eq!(call(&c3, "release", |_| {}).await?.code, "ok");
+    match ws.next_event().await? {
+        Some(sanctuary_transport::WaitStreamEvent::Batch { delivery, state }) => {
+            assert_eq!(delivery.items.len(), 1);
+            assert_eq!(delivery.items[0].id, "ext-same-text");
+            assert!(
+                state
+                    .pending_interactive
+                    .iter()
+                    .all(|i| i.attachments.is_empty()),
+                "Tier-1 wait_stream delivery state MUST strip pending attachments"
+            );
+            let acked = ws.ack(&delivery.delivery_id).await?;
+            assert!(
+                acked
+                    .pending_interactive
+                    .iter()
+                    .all(|i| i.attachments.is_empty()),
+                "Tier-1 wait_stream ACK state MUST strip pending attachments"
+            );
+        }
+        other => return Err(format!("expected WaitStreamEvent::Batch, got {other:?}").into()),
+    }
+    // Keep `ws` alive & connected while ACP dispatches the image-bearing item!
+    assert_eq!(status(&c3).await?.state.wait_subscribers, 1);
+    let st_after_img = wait_state(&c3, Duration::from_secs(8), |s| {
+        s.pending_interactive.is_empty() && s.acp_inflight.is_none()
+    })
+    .await?;
+    // Gate-2 R2 P2-9: prove ACTUAL image delivery & settlement (NOT quarantine!),
+    // with open fence, empty quarantine, continued waiter registration, and exact PNG SHA-256!
+    assert_eq!(st_after_img.fence, Some(WireFence::Open));
+    assert!(st_after_img.acp_media_quarantined_reason.is_empty());
+    assert_eq!(st_after_img.version, 1);
+    assert_eq!(st_after_img.wait_subscribers, 1);
+    let logs3 = read_log_entries(&log3);
+    let prompts3: Vec<_> = logs3
+        .iter()
+        .filter(|e| e.get("method").and_then(|m| m.as_str()) == Some("session/prompt"))
+        .collect();
+    assert_eq!(prompts3.len(), 1, "mock ACP must have received the queued image prompt");
+    let blocks3 = prompts3[0]["params"]["prompt"]
+        .as_array()
+        .ok_or("missing prompt blocks in log3")?;
+    assert_eq!(blocks3.len(), 2);
+    assert_eq!(blocks3[1]["type"], "image");
+    assert_eq!(blocks3[1]["mimeType"], "image/png");
+    assert_eq!(blocks3[1]["decoded_sha256"], sha256_hex(&png));
+    // Confirm the persistent waiter received NO image delivery while ACP ran it!
+    let no_img = tokio::time::timeout(Duration::from_millis(200), ws.next_event()).await;
+    assert!(
+        no_img.is_err(),
+        "persistent wait_stream must NOT receive image items: {no_img:?}"
+    );
+    drop(ws);
+    stop_and_join(r3).await?;
+
+    // 4. `wait_only` delivery mode refuses media admission (`acp_image_unsupported`)!
+    let mut c4 = acp_cfg(
+        home.path(),
+        "acp-v16-waitonly",
+        format!(
+            "/usr/bin/env MOCK_ACP_IMAGE_CAP=bool_true python3 -u {}",
+            script.display()
+        ),
+    )?;
+    c4.interactive_delivery = WireInteractiveDelivery::WaitOnly;
+    let r4 = start(c4.clone()).await?;
+    let (_r4a, mut st4) = client(&c4).attach_stream("acp-v16-waitonly", 24, 80).await?;
+    loop {
+        if matches!(
+            recv_acp_event(&mut st4, Duration::from_secs(5)).await?,
+            AcpAttachEvent::ReplayEnd { .. }
+        ) {
+            break;
+        }
+    }
+    let wo_err = upload_image_stop_and_wait(&mut st4, "u-wo", "image/png", "wo.png", &png)
+        .await
+        .err()
+        .ok_or("expected acp_image_unsupported in wait_only")?;
+    assert!(wo_err.to_string().contains("acp_image_unsupported"), "{wo_err}");
+    drop(st4);
+    stop_and_join(r4).await?;
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn acp_v16_large_stdin_replay_and_cross_backend_matrix() -> TestResult {
+    let home = tmp_home()?;
+    let script = write_mock_acp(home.path(), "mock-acp-v16-heavy.py")?;
+
+    // 1. Cross-backend direct `start` & `start --fresh` refusals (both directions)
+    //    AND same-backend ACP direct recovery with `acp_inflight` (`R3 P1-2`)!
+    let png = make_test_png(128);
+    let png_sha = sha256_hex(&png);
+    let seeded_mid = "0123456789abcdef0123456789abcdef".to_owned();
+    let c_x = acp_cfg(
+        home.path(),
+        "acp-v16-cross",
+        format!(
+            "/usr/bin/env MOCK_ACP_IMAGE_CAP=bool_true python3 -u {}",
+            script.display()
+        ),
+    )?;
+    {
+        create_private_state_dir(home.path(), &c_x.state_dir)?;
+        let store = SessionStore::open(&c_x.state_dir)?;
+        let mut s = State {
+            version: 5,
+            epoch: 2,
+            execution: "acp-v16-cross".into(),
+            adapter: "json-fixture".into(),
+            selection: Selection {
+                vendor: "fixture".into(),
+                model: "fixture-model".into(),
+                reasoning: "medium".into(),
+            },
+            mode: Some(WireMode::Interactive),
+            interactive_backend: Some(WireInteractiveBackend::Acp),
+            fence: Some(WireFence::Open),
+            input_state: Some(WireInputState::Idle),
+            access_mode: Some(WireAccessMode::Local),
+            acp_session_id: "sid-cross".into(),
+            acp_inflight: Some(AcpInflightTurn {
+                item_id: "h-1".into(),
+                item_rev: 1,
+                source: "human".into(),
+                acp_session_id: "sid-cross".into(),
+                rpc_id: 1,
+                started_at: String::new(),
+            }),
+            ..State::default()
+        };
+        s.pending_interactive.make_mut().push(InteractiveQueueItem {
+            id: "h-1".into(),
+            rev: 1,
+            source: "human".into(),
+            prompt: "keep me".into(),
+            attachments: vec![AcpImageAttachment {
+                media_id: seeded_mid.clone(),
+                mime_type: "image/png".into(),
+                byte_len: png.len() as u32,
+                sha256: png_sha.clone(),
+                name: "keep.png".into(),
+            }],
+            ..InteractiveQueueItem::default()
+        });
+        store.write(&s)?;
+    }
+    // Cross-backend `native` (both normal & `--fresh`) MUST refuse `reconciliation_required`
+    // BEFORE `store.reset()`, leaving `state.json` completely intact!
+    for fresh in [false, true] {
+        let mut c_nat = c_x.clone();
+        c_nat.interactive_backend = WireInteractiveBackend::Native;
+        c_nat.fresh = fresh;
+        let err = run_host(c_nat)
+            .await
+            .err()
+            .ok_or("expected cross-backend refusal")?;
+        assert_eq!(err.code(), "reconciliation_required", "fresh={fresh}");
+        assert!(c_x.state_dir.join("state.json").exists(), "fresh={fresh} must NOT reset state.json");
+    }
+    // Same-backend ACP direct recovery with `acp_inflight` MUST SUCCEED (`R3 P1-2`),
+    // entering `fence = Unknown` for explicit operator reconciliation!
+    let r_rec = start(c_x.clone()).await?;
+    let st_rec = status(&c_x).await?.state;
+    assert_eq!(st_rec.fence, Some(WireFence::Unknown));
+    assert!(st_rec.acp_inflight.is_some());
+    stop_and_join(r_rec).await?;
+
+    // Opposite direction: native `pending_pty_submit` refuses direct `start --fresh` to ACP!
+    let mut c_nat_seed = cfg(home.path(), "nat-to-acp-fresh")?;
+    c_nat_seed.mode = WireMode::Interactive;
+    c_nat_seed.interactive_backend = WireInteractiveBackend::Acp;
+    c_nat_seed.fresh = true;
+    c_nat_seed.cmd = Some(format!("python3 -u {}", script.display()));
+    {
+        create_private_state_dir(home.path(), &c_nat_seed.state_dir)?;
+        let store = SessionStore::open(&c_nat_seed.state_dir)?;
+        let s = State {
+            version: 1,
+            epoch: 1,
+            execution: "nat-to-acp-fresh".into(),
+            adapter: "json-fixture".into(),
+            selection: Selection {
+                vendor: "fixture".into(),
+                model: "fixture-model".into(),
+                reasoning: "medium".into(),
+            },
+            mode: Some(WireMode::Interactive),
+            interactive_backend: Some(WireInteractiveBackend::Native),
+            fence: Some(WireFence::Open),
+            input_state: Some(WireInputState::Idle),
+            access_mode: Some(WireAccessMode::Local),
+            pending_pty_submit: Some(PendingPtySubmit {
+                items: vec![PendingPtySubmitItem {
+                    id: "p1".into(),
+                    rev: 1,
+                    ..PendingPtySubmitItem::default()
+                }],
+                phase: PendingSubmitPhase::Submit,
+                created_at: "2026-12-29T00:00:00Z".into(),
+                ..PendingPtySubmit::default()
+            }),
+            ..State::default()
+        };
+        store.write(&s)?;
+    }
+    let err_opp = run_host(c_nat_seed.clone())
+        .await
+        .err()
+        .ok_or("expected native->acp --fresh refusal")?;
+    assert_eq!(err_opp.code(), "reconciliation_required");
+    assert!(c_nat_seed.state_dir.join("state.json").exists());
+
+    // 2. `session/load` replaying a `5.6 MiB` image `session/update` SUCCEEDS cleanly;
+    //    trailing `"id"` inside `> 1 MiB` replay AND `> 16 MiB` replay FAIL CLOSED!
+    for (label, env_flag, expect_ok) in [
+        ("replay_5_6mib_ok", "MOCK_ACP_REPLAY_IMAGE_BYTES=5600000", true),
+        ("replay_bad_id_fail", "MOCK_ACP_REPLAY_BAD_ID=1", false),
+        ("replay_over_16m_fail", "MOCK_ACP_REPLAY_OVER_16M=1", false),
+    ] {
+        let exec = format!("acp-v16-{label}");
+        let c_rep = acp_cfg(
+            home.path(),
+            &exec,
+            format!("/usr/bin/env {env_flag} python3 -u {}", script.display()),
+        )?;
+        {
+            create_private_state_dir(home.path(), &c_rep.state_dir)?;
+            let store = SessionStore::open(&c_rep.state_dir)?;
+            let s = State {
+                version: 1,
+                epoch: 1,
+                execution: exec.clone(),
+                adapter: "json-fixture".into(),
+                selection: Selection {
+                    vendor: "fixture".into(),
+                    model: "fixture-model".into(),
+                    reasoning: "medium".into(),
+                },
+                mode: Some(WireMode::Interactive),
+                interactive_backend: Some(WireInteractiveBackend::Acp),
+                fence: Some(WireFence::Open),
+                input_state: Some(WireInputState::Idle),
+                access_mode: Some(WireAccessMode::Local),
+                acp_session_id: "sid-replay-test".into(),
+                ..State::default()
+            };
+            store.write(&s)?;
+        }
+        if expect_ok {
+            let r_rep = start(c_rep.clone()).await?;
+            let st = wait_state(&c_rep, Duration::from_secs(6), |s| {
+                s.acp_session_id == "sid-replay-test" && s.fence == Some(WireFence::Open)
+            })
+            .await?;
+            assert_eq!(st.input_state, Some(WireInputState::Idle), "{label}");
+            stop_and_join(r_rep).await?;
+        } else {
+            let err = run_host(c_rep.clone())
+                .await
+                .err()
+                .ok_or_else(|| format!("{label}: expected fail-closed session/load rejection"))?;
+            assert!(
+                matches!(
+                    err.code(),
+                    "acp_line_too_large" | "acp_oversized_frame" | "acp_protocol_error"
+                ),
+                "{label}: unexpected fail-closed code: {}",
+                err.code()
+            );
+            // Explicit `--fresh-acp-session` recovery bypasses oversized `session/load` cleanly!
+            let mut c_fresh_sid = c_rep.clone();
+            c_fresh_sid.fresh_acp_session = true;
+            let r_fresh = start(c_fresh_sid.clone()).await?;
+            let st_f = status(&c_fresh_sid).await?.state;
+            assert_ne!(st_f.acp_session_id, "sid-replay-test");
+            stop_and_join(r_fresh).await?;
+        }
+    }
+
+    // 3. Large 2x 4 MiB max-size turn (`8 MiB` total, ~10.7 MiB JSON-RPC line) with
+    //    slow reader SUCCEEDS cleanly; deterministic partial-write EOF AND `5s` stall
+    //    timeout fail closed (`fence = Unknown`, blobs retained, child dead)!
+    let big_png = make_test_png(MAX_ACP_IMAGE_BYTES);
+    let log_big = home.path().join("v16-big.log");
+    let c_big = acp_cfg(
+        home.path(),
+        "acp-v16-big",
+        format!(
+            "/usr/bin/env MOCK_ACP_IMAGE_CAP=bool_true MOCK_ACP_SLOW_STDIN_READER=1 MOCK_ACP_LOG={} python3 -u {}",
+            log_big.display(),
+            script.display()
+        ),
+    )?;
+    let r_big = start(c_big.clone()).await?;
+    let (_rb, mut stb) = client(&c_big).attach_stream("acp-v16-big", 24, 80).await?;
+    loop {
+        if matches!(
+            recv_acp_event(&mut stb, Duration::from_secs(5)).await?,
+            AcpAttachEvent::ReplayEnd { .. }
+        ) {
+            break;
+        }
+    }
+    let m1 = upload_image_stop_and_wait(&mut stb, "u-4m-1", "image/png", "b1.png", &big_png).await?;
+    let m2 = upload_image_stop_and_wait(&mut stb, "u-4m-2", "image/png", "b2.png", &big_png).await?;
+    let p_big = encode_acp_prompt_frame(&AcpPromptSubmit {
+        req_id: "p-8m".into(),
+        text: "max turn".into(),
+        media_ids: vec![m1, m2],
+    })
+    .map_err(str::to_owned)?;
+    stb.send_frame(&p_big).await?;
+    loop {
+        if let AcpAttachEvent::TurnEnd { stop_reason, .. } =
+            recv_acp_event(&mut stb, Duration::from_secs(20)).await?
+        {
+            assert_eq!(stop_reason, "end_turn");
+            break;
+        }
+    }
+    wait_state(&c_big, Duration::from_secs(5), |s| {
+        s.pending_interactive.is_empty() && s.acp_inflight.is_none()
+    })
+    .await?;
+    drop(stb);
+    stop_and_join(r_big).await?;
+
+    // 4. Deterministic partial-write EOF (`MOCK_ACP_PARTIAL_STDIN_EOF=1`, isolated
+    //    `os.close(0)` with child sleeping 30s!) AND `5s` stall timeout
+    //    (`MOCK_ACP_STALL_STDIN_FOREVER=1`): asserts exact write failure log,
+    //    ZERO `TurnEnd` events, retained blobs + `acp_inflight`, `fence = Unknown`,
+    //    and confirmed child termination (`P2-7`)!
+    for (label, env_flag, expected_log_token) in [
+        ("partial_eof", "MOCK_ACP_PARTIAL_STDIN_EOF=1", "acp_stdin_write_failed"),
+        ("stall_timeout", "MOCK_ACP_STALL_STDIN_FOREVER=1", "acp_stdin_write_timeout"),
+    ] {
+        let exec = format!("acp-v16-{label}");
+        let c_wf = acp_cfg(
+            home.path(),
+            &exec,
+            format!(
+                "/usr/bin/env MOCK_ACP_IMAGE_CAP=bool_true {env_flag} python3 -u {}",
+                script.display()
+            ),
+        )?;
+        let r_wf = start(c_wf.clone()).await?;
+        let (_rwf, mut stwf) = client(&c_wf).attach_stream(&exec, 24, 80).await?;
+        loop {
+            if matches!(
+                recv_acp_event(&mut stwf, Duration::from_secs(5)).await?,
+                AcpAttachEvent::ReplayEnd { .. }
+            ) {
+                break;
+            }
+        }
+        let m_wf = upload_image_stop_and_wait(&mut stwf, "u-wf", "image/png", "wf.png", &big_png).await?;
+        let child_pid = status(&c_wf).await?.state.runner_pid;
+        let p_wf = encode_acp_prompt_frame(&AcpPromptSubmit {
+            req_id: "p-wf".into(),
+            text: "write fail".into(),
+            media_ids: vec![m_wf.clone()],
+        })
+        .map_err(str::to_owned)?;
+        stwf.send_frame(&p_wf).await?;
+
+        // Drain attach events while waiting for `fence == Unknown`, asserting 0 `TurnEnd`!
+        let mut saw_turn_end = false;
+        let wf_dl = Instant::now() + Duration::from_secs(15);
+        let st_unk = loop {
+            if let Ok(Ok(Some(f))) =
+                tokio::time::timeout(Duration::from_millis(80), stwf.recv_frame()).await
+                && f.kind == "acp_event"
+                && let Ok(ev) = serde_json::from_slice::<AcpAttachEvent>(&f.data)
+                && matches!(ev, AcpAttachEvent::TurnEnd { .. })
+            {
+                saw_turn_end = true;
+            }
+            let cur = status(&c_wf).await?.state;
+            if cur.fence == Some(WireFence::Unknown) && cur.acp_inflight.is_some() {
+                break cur;
+            }
+            if Instant::now() >= wf_dl {
+                return Err(format!("{label}: timed out waiting for fence=Unknown").into());
+            }
+        };
+        // Drain any remaining buffered events for 150ms to confirm ZERO late `TurnEnd`!
+        let drain_dl = Instant::now() + Duration::from_millis(150);
+        while Instant::now() < drain_dl {
+            match tokio::time::timeout(Duration::from_millis(30), stwf.recv_frame()).await {
+                Ok(Ok(Some(f))) if f.kind == "acp_event" => {
+                    if let Ok(AcpAttachEvent::TurnEnd { .. }) =
+                        serde_json::from_slice::<AcpAttachEvent>(&f.data)
+                    {
+                        saw_turn_end = true;
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(!saw_turn_end, "{label}: indeterminate write failure MUST emit 0 TurnEnd");
+        assert_eq!(st_unk.version, 5, "{label}: retained media state must keep version=5");
+        assert!(
+            c_wf.state_dir.join("acp-media").join(format!("{m_wf}.img")).exists(),
+            "{label}: indeterminate stdin write failure MUST retain blob"
+        );
+        let host_log = std::fs::read_to_string(c_wf.state_dir.join("host.log"))?;
+        assert!(
+            host_log.contains(expected_log_token),
+            "{label}: host.log must record exact failure token {expected_log_token}: {host_log}"
+        );
+        assert!(
+            child_pid > 1,
+            "{label}: expected valid ACP child PID before checking termination, got {child_pid}"
+        );
+        let dead_deadline = Instant::now() + Duration::from_secs(5);
+        while pid_is_alive(child_pid) && Instant::now() < dead_deadline {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(!pid_is_alive(child_pid), "{label}: child PID {child_pid} must be reaped");
+        drop(stwf);
+        stop_and_join(r_wf).await?;
+    }
+
+    // 4b. Gate-2 R2 P2-7: BOTH ordinary direct startup (`fresh=false`) AND `--fresh`
+    //     (`fresh=true`) MUST normalize unreadable/corrupt prior `state.json` to
+    //     `reconciliation_required` while preserving `state.json` bytes untouched!
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let c_corr = acp_cfg(
+            home.path(),
+            "acp-v16-corrupt-prior",
+            format!("python3 -u {}", script.display()),
+        )?;
+        create_private_state_dir(home.path(), &c_corr.state_dir)?;
+        let corrupt_bytes = b"{not-valid-json";
+        let state_path = c_corr.state_dir.join("state.json");
+        std::fs::write(&state_path, corrupt_bytes)?;
+        std::fs::set_permissions(&state_path, std::fs::Permissions::from_mode(0o600))?;
+        for fresh in [false, true] {
+            let mut c_try = c_corr.clone();
+            c_try.fresh = fresh;
+            let err = run_host(c_try)
+                .await
+                .err()
+                .ok_or_else(|| format!("expected reconciliation_required on corrupt state fresh={fresh}"))?;
+            assert_eq!(err.code(), "reconciliation_required", "fresh={fresh}");
+            assert_eq!(
+                std::fs::read(&state_path)?,
+                corrupt_bytes,
+                "fresh={fresh} must preserve unreadable state.json untouched"
+            );
+        }
+    }
+
+    // 5. Real persistent media quarantine lifecycle across ordinary `stop` -> restart
+    //    `--resume-stopped` -> `release` -> normal dispatch (`P1-6` + `P2-4`),
+    //    verifying BOTH `input_state == Idle` AND `input_state == Unknown` are
+    //    strictly preserved through same-backend resume before `release`!
+    {
+        let exec_q = "acp-v16-quar-life";
+        let c_q_img = acp_cfg(
+            home.path(),
+            exec_q,
+            format!(
+                "/usr/bin/env MOCK_ACP_IMAGE_CAP=bool_true python3 -u {}",
+                script.display()
+            ),
+        )?;
+        let r_q1 = start(c_q_img.clone()).await?;
+        assert_eq!(call(&c_q_img, "hold", |_| {}).await?.code, "ok");
+        let (_rq1, mut stq1) = client(&c_q_img).attach_stream(exec_q, 24, 80).await?;
+        loop {
+            if matches!(
+                recv_acp_event(&mut stq1, Duration::from_secs(5)).await?,
+                AcpAttachEvent::ReplayEnd { .. }
+            ) {
+                break;
+            }
+        }
+        let mq = upload_image_stop_and_wait(&mut stq1, "u-ql", "image/png", "ql.png", &png).await?;
+        let pq = encode_acp_prompt_frame(&AcpPromptSubmit {
+            req_id: "p-ql".into(),
+            text: "will quarantine".into(),
+            media_ids: vec![mq.clone()],
+        })
+        .map_err(str::to_owned)?;
+        stq1.send_frame(&pq).await?;
+        loop {
+            if let AcpAttachEvent::PromptAck { req_id, accepted, .. } =
+                recv_acp_event(&mut stq1, Duration::from_secs(5)).await?
+                && req_id == "p-ql"
+            {
+                assert!(accepted);
+                break;
+            }
+        }
+        drop(stq1);
+        stop_and_join(r_q1).await?;
+
+        // Restart with an agent that does NOT support images -> release -> hits
+        // pre-dispatch `acp_image_unsupported` persistent quarantine (`fence = Unknown`,
+        // `input_state = Idle`)!
+        let mut c_q_noimg = acp_cfg(
+            home.path(),
+            exec_q,
+            format!(
+                "/usr/bin/env MOCK_ACP_IMAGE_CAP=none python3 -u {}",
+                script.display()
+            ),
+        )?;
+        c_q_noimg.resume_stopped = true;
+        let r_q2 = start(c_q_noimg.clone()).await?;
+        assert_eq!(call(&c_q_noimg, "release", |_| {}).await?.code, "ok");
+        let st_quar = wait_state(&c_q_noimg, Duration::from_secs(6), |s| {
+            s.acp_media_quarantined_reason == "acp_image_unsupported"
+                && s.fence == Some(WireFence::Unknown)
+        })
+        .await?;
+        assert_eq!(st_quar.version, 5);
+        assert_eq!(st_quar.input_state, Some(WireInputState::Idle));
+        assert!(st_quar.pending_interactive.is_empty());
+
+        // Perform an ORDINARY UNTARGETED `stop` while persistently quarantined!
+        stop_and_join(r_q2).await?;
+
+        // Cross-backend `native` restart MUST still refuse `reconciliation_required`!
+        let mut c_q_nat = c_q_noimg.clone();
+        c_q_nat.interactive_backend = WireInteractiveBackend::Native;
+        let err_nat = run_host(c_q_nat)
+            .await
+            .err()
+            .ok_or("expected cross-backend refusal on stopped quarantined ACP seat")?;
+        assert_eq!(err_nat.code(), "reconciliation_required");
+
+        // Same-backend ACP restart with `--resume-stopped` MUST succeed, clearing
+        // ONLY `stop_requested` while STRICTLY preserving `fence = Unknown`,
+        // `input_state = Idle` (NOT overwritten to `Unknown`!), `acp_media_quarantined_reason`,
+        // and `version = 5` with a healthy ACP child!
+        let r_q3 = start(c_q_noimg.clone()).await?;
+        let st_resumed = status(&c_q_noimg).await?.state;
+        assert!(!st_resumed.stop_requested, "ordinary stop latch must clear on same-backend ACP resume");
+        assert_eq!(st_resumed.fence, Some(WireFence::Unknown), "quarantine Unknown fence MUST survive resume");
+        assert_eq!(
+            st_resumed.input_state,
+            Some(WireInputState::Idle),
+            "persisted Idle input_state MUST NOT be overwritten during quarantine resume (P2-4)"
+        );
+        assert_eq!(st_resumed.acp_media_quarantined_reason, "acp_image_unsupported");
+        assert_eq!(st_resumed.version, 5);
+        assert!(st_resumed.runner_pid > 1, "healthy ACP child must publish after quarantine resume");
+
+        // Explicit operator `release` clears quarantine, reopens fence & reverts `version == 1`!
+        assert_eq!(call(&c_q_noimg, "release", |_| {}).await?.code, "ok");
+        let st_clear = status(&c_q_noimg).await?.state;
+        assert!(st_clear.acp_media_quarantined_reason.is_empty());
+        assert_eq!(st_clear.fence, Some(WireFence::Open));
+        assert_eq!(st_clear.input_state, Some(WireInputState::Idle));
+        assert_eq!(st_clear.version, 1);
+
+        enqueue(&c_q_noimg, "post-quar-ok", "hello after release").await?;
+        wait_state(&c_q_noimg, Duration::from_secs(6), |s| {
+            s.pending_interactive.is_empty() && s.acp_inflight.is_none()
+        })
+        .await?;
+        stop_and_join(r_q3).await?;
+
+        // Second fixture (`P2-4`): quarantined seat with persisted `input_state == Unknown`
+        // preserves `Unknown` across `stop -> --resume-stopped` and reconciles `Unknown -> Idle` on `release`!
+        let exec_qu = "acp-v16-quar-unk";
+        let mut c_qu = acp_cfg(
+            home.path(),
+            exec_qu,
+            format!("python3 -u {}", script.display()),
+        )?;
+        c_qu.resume_stopped = true;
+        {
+            create_private_state_dir(home.path(), &c_qu.state_dir)?;
+            let store = SessionStore::open(&c_qu.state_dir)?;
+            let s = State {
+                version: 5,
+                epoch: 2,
+                execution: exec_qu.into(),
+                adapter: "json-fixture".into(),
+                selection: Selection {
+                    vendor: "fixture".into(),
+                    model: "fixture-model".into(),
+                    reasoning: "medium".into(),
+                },
+                mode: Some(WireMode::Interactive),
+                interactive_backend: Some(WireInteractiveBackend::Acp),
+                fence: Some(WireFence::Unknown),
+                input_state: Some(WireInputState::Unknown),
+                stop_requested: true,
+                access_mode: Some(WireAccessMode::Local),
+                acp_media_quarantined_reason: "acp_media_corrupt".into(),
+                ..State::default()
+            };
+            store.write(&s)?;
+        }
+        let r_qu = start(c_qu.clone()).await?;
+        let st_qu = status(&c_qu).await?.state;
+        assert!(!st_qu.stop_requested);
+        assert_eq!(st_qu.fence, Some(WireFence::Unknown));
+        assert_eq!(
+            st_qu.input_state,
+            Some(WireInputState::Unknown),
+            "persisted Unknown input_state MUST remain Unknown before explicit release"
+        );
+        assert_eq!(st_qu.acp_media_quarantined_reason, "acp_media_corrupt");
+        assert_eq!(call(&c_qu, "release", |_| {}).await?.code, "ok");
+        let st_qu_rel = status(&c_qu).await?.state;
+        assert_eq!(st_qu_rel.fence, Some(WireFence::Open));
+        assert_eq!(st_qu_rel.input_state, Some(WireInputState::Idle));
+        assert_eq!(st_qu_rel.version, 1);
+        stop_and_join(r_qu).await?;
+    }
 
     Ok(())
 }

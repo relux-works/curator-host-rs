@@ -6,16 +6,23 @@ use crate::{
     HostConfig, TransportError,
     host::{DeliveryClaimToken, Host, Interactive, WaitClaim},
     ipc::{self, AuthenticatedIo, BoxIo, ListenAcl},
+    media_custody::{
+        ActiveUploadIo, CleanupOutcome, SPOOL_TEARDOWN_BUDGET, recv_or_close_drain, spawn_spool_io,
+    },
     pty::{
         BracketedPasteTracker, contains_full_screen_clear, ensure_replay_bracketed_paste,
         normalize_attach_replay,
     },
     util::coded,
 };
+use sanctuary_store::StoreError;
 use sanctuary_wire::{
-    AcpAttachEvent, AcpPromoteQueuedSubmit, AcpPromptSubmit, AcpSetModelSubmit, AttachFrame,
-    ControlOp, GoBytes, GoSlice, MAX_CONCURRENT_RPC, MAX_FRAME_BYTES, Request, Response, State,
-    WaitAck, WireAccessMode, encode_acp_attach_frame, validate_acp_model_id, validate_acp_req_id,
+    AcpAttachEvent, AcpMediaAbort, AcpMediaBegin, AcpMediaChunk, AcpMediaEnd,
+    AcpPromoteQueuedSubmit, AcpPromptSubmit, AcpSetModelSubmit, AttachFrame, ControlOp, GoBytes,
+    GoSlice, MAX_ACP_TURN_IMAGES, MAX_CONCURRENT_RPC, MAX_FRAME_BYTES, Request, Response, State,
+    WaitAck, WireAccessMode, WireInteractiveBackend, WireMode, encode_acp_attach_frame,
+    validate_acp_media_id, validate_acp_model_id, validate_acp_req_id,
+    validate_acp_upload_id,
 };
 use std::{
     collections::VecDeque,
@@ -653,7 +660,7 @@ async fn serve_drain<W: AsyncWrite + Unpin>(
             Ok(()) => "acked".to_owned(),
             Err(e) => error_code(&e),
         };
-        send_bounded_response(&mut w, response(code, host.snapshot()), timeout).await;
+        send_bounded_response(&mut w, response(code, host.snapshot_without_media()), timeout).await;
     }
     reader_task.abort();
 }
@@ -730,7 +737,7 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
         if req.wait_stream {
             h.compact_control_snapshot()
         } else {
-            h.snapshot()
+            h.snapshot_without_media()
         }
     };
     loop {
@@ -793,8 +800,12 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
                                 Err(e) => error_code(&e),
                             };
                             let ok = code == "acked";
-                            send_bounded_response(&mut w, response(code, host.snapshot()), timeout)
-                                .await
+                            send_bounded_response(
+                                &mut w,
+                                response(code, host.snapshot_without_media()),
+                                timeout,
+                            )
+                            .await
                                 && ok
                         }
                         _ => false,
@@ -948,14 +959,20 @@ async fn serve_attach<W: AsyncWrite + Unpin + Send + 'static>(
 ) {
     let timeout = io_timeout(&host);
     let write_timeout = attach_write_timeout(&host);
-    let state = host.snapshot();
+    let acp_v2 = req.attach_acp_v2;
+    let state = host.snapshot_for_attach(acp_v2);
     let execution = state.execution.clone();
     if !req.execution.is_empty() && req.execution != state.execution {
         send(&mut w, &response("stale_session", state), timeout).await;
         return;
     }
     if let Err(err) = host.check_attach_admitted() {
-        send(&mut w, &response(error_code(&err), host.snapshot()), timeout).await;
+        send(
+            &mut w,
+            &response(error_code(&err), host.snapshot_for_attach(acp_v2)),
+            timeout,
+        )
+        .await;
         return;
     }
     if host.is_acp_backend() {
@@ -973,7 +990,12 @@ async fn serve_attach<W: AsyncWrite + Unpin + Send + 'static>(
         busy
     };
     if busy {
-        send(&mut w, &response("attach_in_use", host.snapshot()), timeout).await;
+        send(
+            &mut w,
+            &response("attach_in_use", host.snapshot_for_attach(acp_v2)),
+            timeout,
+        )
+        .await;
         return;
     }
     let guard = AttachGuard { host: host.clone() };
@@ -1209,11 +1231,25 @@ fn project_acp_event_for_client(ev: AcpAttachEvent, acp_v2: bool) -> Option<AcpA
     }
     match ev {
         AcpAttachEvent::ReplayEnd { .. }
-        | AcpAttachEvent::TurnStart { .. }
         | AcpAttachEvent::AssistantChunk { .. }
         | AcpAttachEvent::TurnEnd { .. }
         | AcpAttachEvent::SystemNotice { .. }
         | AcpAttachEvent::PromptAck { .. } => Some(ev),
+        AcpAttachEvent::TurnStart {
+            seq,
+            turn_id,
+            source,
+            text,
+            continuation,
+            ..
+        } => Some(AcpAttachEvent::TurnStart {
+            seq,
+            turn_id,
+            source,
+            text,
+            continuation,
+            attachments: Vec::new(),
+        }),
         AcpAttachEvent::Status {
             seq,
             input_state,
@@ -1251,6 +1287,7 @@ fn project_acp_event_for_client(ev: AcpAttachEvent, acp_v2: bool) -> Option<AcpA
         | AcpAttachEvent::UsageUpdate { .. }
         | AcpAttachEvent::SetModelAck { .. }
         | AcpAttachEvent::Capabilities { .. }
+        | AcpAttachEvent::MediaAck { .. }
         | AcpAttachEvent::QueueSnapshot { .. }
         | AcpAttachEvent::PromoteAck { .. } => None,
     }
@@ -1277,8 +1314,18 @@ async fn serve_attach_acp<W: AsyncWrite + Unpin + Send + 'static>(
 }
 
 const ATTACH_DEFERRED_REQS: usize = 8;
-const ATTACH_BROADCAST_CAP: usize = 48;
+/// Partitioned strictly within `ATTACH_QUEUE_FRAMES` (64):
+/// `47` broadcasts + `15` regular ACKs + `1` `SetModel` ACK + `1` `Media` ACK = `64` (`HS-ACP-013`).
+const ATTACH_BROADCAST_CAP: usize = 47;
+/// Reserved headroom inside `pending_broadcasts` for atomic lag recovery burst
+/// `[LagNotice, QueueRefresh, CapabilitiesRefresh, Frame]` (`HS-ACP-013`).
+const ATTACH_BROADCAST_LAG_HEADROOM: usize = 4;
+#[cfg(test)]
+const ATTACH_BROADCAST_SAT_DEPTH: usize =
+    ATTACH_BROADCAST_CAP - ATTACH_BROADCAST_LAG_HEADROOM + 1;
 const ATTACH_ACK_CAP: usize = 15;
+/// Maximum unacknowledged in-flight media frames tracked through completed socket writes (`HS-ACP-013`).
+const MAX_MEDIA_INFLIGHT_CREDITS: usize = 2;
 
 /// Exhaustive closed refusal-code mapping for `AcpAttachEvent::PromoteAck`
 /// (`DIR-264` Pillar 3B / Gate-2 P2): guarantees ONLY the closed 9-code
@@ -1324,6 +1371,35 @@ impl Drop for AckInflightGuard {
     }
 }
 
+struct MediaCreditGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl MediaCreditGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>) -> Option<Self> {
+        loop {
+            let cur = counter.load(Ordering::Acquire);
+            if cur >= MAX_MEDIA_INFLIGHT_CREDITS {
+                return None;
+            }
+            if counter
+                .compare_exchange(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(Self {
+                    counter: Arc::clone(counter),
+                });
+            }
+        }
+    }
+}
+
+impl Drop for MediaCreditGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 enum AcpControlFrame {
     Detach,
     Cancel,
@@ -1336,32 +1412,45 @@ enum DeferredAcpReq {
     PromoteQueued(AcpPromoteQueuedSubmit),
 }
 
+enum DeferredMediaReq {
+    Begin(AcpMediaBegin),
+    Chunk(AcpMediaChunk),
+    End(AcpMediaEnd),
+    Abort(AcpMediaAbort),
+}
+
 /// Splits inbound ACP attach frames into an always-responsive control channel
-/// (`detach`, `cancel`, `decode_err`; `resize` coalesced/ignored at zero cost)
-/// and a bounded 8-slot request channel (`prompt`, `set_model`, `promote_queued`)
-/// so up to 8 deferred requests under a stalled writer never block controls (`DIR-264`).
+/// (`detach`, `cancel`, `decode_err`; `resize` coalesced/ignored at zero cost),
+/// a bounded 8-slot request channel (`prompt`, `set_model`, `promote_queued`),
+/// and a credit-gated 2-slot media channel (`media_begin`/`chunk`/`end`/`abort`).
+/// ALL deferred sends use non-blocking `try_send` so queue overflow fails closed
+/// cleanly and NEVER blocks reading `detach`/`cancel` (`HS-ACP-008`, `HS-ACP-013`).
+#[allow(clippy::type_complexity)]
 fn spawn_acp_attach_frame_reader(
     mut reader: BufReader<ReadHalf<BoxIo>>,
     acp_v2: bool,
+    media_credits: Arc<AtomicUsize>,
 ) -> (
     mpsc::Receiver<AcpControlFrame>,
     mpsc::Receiver<DeferredAcpReq>,
+    mpsc::Receiver<(DeferredMediaReq, MediaCreditGuard)>,
     tokio::task::JoinHandle<()>,
 ) {
     let (ctrl_tx, ctrl_rx) = mpsc::channel(16);
     let (req_tx, req_rx) = mpsc::channel(ATTACH_DEFERRED_REQS);
+    let (media_tx, media_rx) = mpsc::channel(MAX_MEDIA_INFLIGHT_CREDITS);
     let task = tokio::spawn(async move {
         loop {
             let raw = match ipc::read_frame(&mut reader).await {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break,
                 Err(_) => {
-                    let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                    let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                     break;
                 }
             };
             let Ok(f) = ipc::decode::<AttachFrame>(&raw) else {
-                let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                 break;
             };
             match f.kind.as_str() {
@@ -1377,66 +1466,138 @@ fn spawn_acp_attach_frame_reader(
                 "resize" => {}
                 "prompt" => {
                     let Ok(submit) = serde_json::from_slice::<AcpPromptSubmit>(&f.data) else {
-                        let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
                     };
-                    if validate_acp_req_id(&submit.req_id).is_err() {
-                        let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                    if validate_acp_req_id(&submit.req_id).is_err()
+                        || (!acp_v2 && !submit.media_ids.is_empty())
+                        || submit.media_ids.len() > MAX_ACP_TURN_IMAGES
+                        || submit
+                            .media_ids
+                            .iter()
+                            .any(|id| validate_acp_media_id(id).is_err())
+                    {
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
                     }
-                    if req_tx.send(DeferredAcpReq::Prompt(submit)).await.is_err() {
-                        break;
+                    match req_tx.try_send(DeferredAcpReq::Prompt(submit)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 "set_model" => {
                     if !acp_v2 {
-                        let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
                     }
                     let Ok(submit) = serde_json::from_slice::<AcpSetModelSubmit>(&f.data) else {
-                        let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
                     };
                     if validate_acp_req_id(&submit.req_id).is_err()
                         || validate_acp_model_id(&submit.model_id).is_err()
                     {
-                        let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
                     }
-                    if req_tx.send(DeferredAcpReq::SetModel(submit)).await.is_err() {
-                        break;
+                    match req_tx.try_send(DeferredAcpReq::SetModel(submit)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 "promote_queued" => {
                     if !acp_v2 {
-                        let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
                     }
                     let Ok(submit) = serde_json::from_slice::<AcpPromoteQueuedSubmit>(&f.data)
                     else {
-                        let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
                     };
                     if validate_acp_req_id(&submit.req_id).is_err() || submit.item_id.len() > 128 {
-                        let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
                     }
-                    if req_tx
-                        .send(DeferredAcpReq::PromoteQueued(submit))
-                        .await
-                        .is_err()
-                    {
+                    match req_tx.try_send(DeferredAcpReq::PromoteQueued(submit)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
+                    }
+                }
+                "media_begin" | "media_chunk" | "media_end" | "media_abort" => {
+                    if !acp_v2 {
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                         break;
+                    }
+                    let Some(credit) = MediaCreditGuard::try_acquire(&media_credits) else {
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
+                        break;
+                    };
+                    let parsed = match f.kind.as_str() {
+                        "media_begin" => serde_json::from_slice::<AcpMediaBegin>(&f.data)
+                            .ok()
+                            .filter(|m| {
+                                validate_acp_req_id(&m.req_id).is_ok()
+                                    && validate_acp_upload_id(&m.upload_id).is_ok()
+                            })
+                            .map(DeferredMediaReq::Begin),
+                        "media_chunk" => serde_json::from_slice::<AcpMediaChunk>(&f.data)
+                            .ok()
+                            .filter(|m| {
+                                validate_acp_req_id(&m.req_id).is_ok()
+                                    && validate_acp_upload_id(&m.upload_id).is_ok()
+                            })
+                            .map(DeferredMediaReq::Chunk),
+                        "media_end" => serde_json::from_slice::<AcpMediaEnd>(&f.data)
+                            .ok()
+                            .filter(|m| {
+                                validate_acp_req_id(&m.req_id).is_ok()
+                                    && validate_acp_upload_id(&m.upload_id).is_ok()
+                                    && validate_acp_media_id(&m.media_id).is_ok()
+                            })
+                            .map(DeferredMediaReq::End),
+                        _ => serde_json::from_slice::<AcpMediaAbort>(&f.data)
+                            .ok()
+                            .filter(|m| {
+                                validate_acp_req_id(&m.req_id).is_ok()
+                                    && validate_acp_upload_id(&m.upload_id).is_ok()
+                            })
+                            .map(DeferredMediaReq::Abort),
+                    };
+                    let Some(media_req) = parsed else {
+                        drop(credit);
+                        let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
+                        break;
+                    };
+                    match media_tx.try_send((media_req, credit)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
+                            break;
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
                 _ => {
-                    let _ = ctrl_tx.send(AcpControlFrame::DecodeErr).await;
+                    let _ = ctrl_tx.try_send(AcpControlFrame::DecodeErr);
                     break;
                 }
             }
         }
     });
-    (ctrl_rx, req_rx, task)
+    (ctrl_rx, req_rx, media_rx, task)
 }
 
 async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
@@ -1458,10 +1619,16 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
         busy
     };
     if busy {
-        send(&mut w, &response("attach_in_use", host.snapshot()), timeout).await;
+        send(
+            &mut w,
+            &response("attach_in_use", host.snapshot_for_attach(acp_v2)),
+            timeout,
+        )
+        .await;
         return;
     }
     let guard = AttachGuard { host: host.clone() };
+    let conn_id = host.alloc_attach_conn_id();
     let transcript = host.acp_transcript();
     let (raw_replay, cap_snapshot, replay_end_seq, mut rx) =
         transcript.snapshot_and_subscribe_with_caps();
@@ -1474,19 +1641,22 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
     let initial_status =
         project_acp_event_for_client(host.current_acp_status_event(None), acp_v2)
             .unwrap_or_else(|| host.current_acp_status_event(None));
+    let initial_caps_ev = cap_snapshot.capabilities_event(replay_end_seq);
     let mut cap_events = if acp_v2 {
         cap_snapshot.into_private_events(replay_end_seq)
     } else {
         Vec::new()
     };
     if acp_v2 {
-        cap_events.push(AcpAttachEvent::Capabilities {
-            seq: replay_end_seq,
-            supports_promote_queued: true,
-        });
+        cap_events.push(initial_caps_ev);
         cap_events.push(host.current_acp_queue_snapshot(replay_end_seq));
     }
-    if let Err(reason) = send_attach(&mut w, &response("ok", host.snapshot()), write_timeout).await
+    if let Err(reason) = send_attach(
+        &mut w,
+        &response("ok", host.snapshot_for_attach(acp_v2)),
+        write_timeout,
+    )
+    .await
     {
         drop(guard);
         host.append_host_log(&format!(
@@ -1501,8 +1671,12 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
         replay.len()
     ));
     let inflight_acks = Arc::new(AtomicUsize::new(0));
-    let (out_tx, mut out_rx) =
-        mpsc::channel::<(AttachFrame, Option<AckInflightGuard>)>(ATTACH_QUEUE_FRAMES);
+    let media_credits = Arc::new(AtomicUsize::new(0));
+    let (out_tx, mut out_rx) = mpsc::channel::<(
+        AttachFrame,
+        Option<AckInflightGuard>,
+        Option<MediaCreditGuard>,
+    )>(ATTACH_QUEUE_FRAMES);
     let mut writer_task = tokio::spawn(async move {
         for ev in replay {
             let Ok(af) = encode_acp_attach_frame(&ev) else {
@@ -1524,30 +1698,33 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
             };
             send_attach(&mut w, &af, write_timeout).await?;
         }
-        while let Some((af, ack_guard)) = out_rx.recv().await {
+        while let Some((af, ack_guard, media_credit)) = out_rx.recv().await {
             let res = send_attach(&mut w, &af, write_timeout).await;
             drop(ack_guard);
+            drop(media_credit);
             res?;
         }
         Ok::<(), &'static str>(())
     });
-    // Partitioned bounded queues within aggregate `ATTACH_QUEUE_FRAMES` (64):
-    // 48 broadcasts + 16 FIFO ACKs (15 regular + 1 reserved `set_model` slot) = 64
-    // so neither broadcast floods nor repeated model switches can ever starve
-    // queued `PromptAck` / `PromoteAck` frames (`DIR-264` Gate-2 P1).
+    // Partitioned bounded queues strictly within `ATTACH_QUEUE_FRAMES` (64):
+    // 47 broadcasts + 17 FIFO ACKs (15 regular + 1 reserved `set_model` + 1 reserved `media`) = 64
+    // (`DIR-264` Gate-2 P1, `HS-ACP-013`).
     enum PendingBroadcast {
         Frame(AttachFrame),
         LagNotice { skipped: u64 },
         QueueRefresh,
+        CapabilitiesRefresh,
     }
     enum PendingAck {
         Regular(AttachFrame),
         SetModel(AttachFrame),
+        Media(AttachFrame, MediaCreditGuard),
     }
     impl PendingAck {
-        fn into_frame(self) -> AttachFrame {
+        fn into_outbound(self) -> (AttachFrame, Option<MediaCreditGuard>) {
             match self {
-                Self::Regular(af) | Self::SetModel(af) => af,
+                Self::Regular(af) | Self::SetModel(af) => (af, None),
+                Self::Media(af, credit) => (af, Some(credit)),
             }
         }
     }
@@ -1556,12 +1733,14 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
             *prev = prev.saturating_add(skipped);
             if acp_v2 {
                 q.push_back(PendingBroadcast::QueueRefresh);
+                q.push_back(PendingBroadcast::CapabilitiesRefresh);
             }
             return;
         }
-        if matches!(q.back(), Some(PendingBroadcast::QueueRefresh))
-            && q.len() >= 2
-            && let Some(PendingBroadcast::LagNotice { skipped: prev }) = q.get_mut(q.len() - 2)
+        if matches!(q.back(), Some(PendingBroadcast::CapabilitiesRefresh))
+            && q.len() >= 3
+            && matches!(q.get(q.len() - 2), Some(PendingBroadcast::QueueRefresh))
+            && let Some(PendingBroadcast::LagNotice { skipped: prev }) = q.get_mut(q.len() - 3)
         {
             *prev = prev.saturating_add(skipped);
             return;
@@ -1569,6 +1748,7 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
         q.push_back(PendingBroadcast::LagNotice { skipped });
         if acp_v2 {
             q.push_back(PendingBroadcast::QueueRefresh);
+            q.push_back(PendingBroadcast::CapabilitiesRefresh);
         }
     }
     let materialize_broadcast = |item: PendingBroadcast| -> Option<AttachFrame> {
@@ -1586,29 +1766,51 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
                 let q_ev = host.current_acp_queue_snapshot(transcript.next_private_seq());
                 encode_acp_attach_frame(&q_ev).ok()
             }
+            PendingBroadcast::CapabilitiesRefresh => {
+                let c_ev = transcript.current_capabilities_event(transcript.next_private_seq());
+                encode_acp_attach_frame(&c_ev).ok()
+            }
         }
     };
     let mut pending_broadcasts: VecDeque<PendingBroadcast> =
         VecDeque::with_capacity(ATTACH_BROADCAST_CAP);
-    let mut pending_acks: VecDeque<PendingAck> = VecDeque::with_capacity(ATTACH_ACK_CAP + 1);
+    let mut pending_acks: VecDeque<PendingAck> = VecDeque::with_capacity(ATTACH_ACK_CAP + 2);
     let mut regular_ack_count: usize = 0;
     let mut has_set_model_ack = false;
+    let mut has_media_ack = false;
     let mut last_broadcast_seq: u64 = replay_end_seq;
     struct InflightSetModel {
         req_id: String,
         model_id: String,
         rx: tokio::sync::oneshot::Receiver<Result<String, TransportError>>,
     }
+    struct MediaOpOutcome {
+        ack: AcpAttachEvent,
+        active_io: Option<ActiveUploadIo>,
+        hard_disconnect: Option<&'static str>,
+    }
+    struct InflightMediaOp {
+        credit: MediaCreditGuard,
+        rx: tokio::sync::oneshot::Receiver<MediaOpOutcome>,
+    }
     let mut inflight_set_model: Option<InflightSetModel> = None;
+    let mut active_upload_io: Option<ActiveUploadIo> = None;
+    let mut inflight_media_op: Option<InflightMediaOp> = None;
     let mut ack_burst: u8 = 0;
     let mut ctrl_closed = false;
     let mut req_closed = false;
+    let mut media_closed = false;
     let mut close_flush_ack = false;
-    let (mut ctrl_rx, mut req_rx, reader_task) = spawn_acp_attach_frame_reader(reader, acp_v2);
+    let (mut ctrl_rx, mut req_rx, mut media_rx, reader_task) =
+        spawn_acp_attach_frame_reader(reader, acp_v2, Arc::clone(&media_credits));
     let mut shutdown = host.shutdown_rx();
 
     let disconnect_reason = loop {
-        if ctrl_closed && req_closed && inflight_set_model.is_none() {
+        if ctrl_closed
+            && req_closed
+            && inflight_set_model.is_none()
+            && (media_closed || inflight_media_op.is_some())
+        {
             break "eof";
         }
 
@@ -1616,19 +1818,23 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
         let has_outbound = has_ack_outbound || !pending_broadcasts.is_empty();
         #[cfg(test)]
         if let Some(tx) = pending_depth_tx.as_ref() {
-            let reserved_inflight = usize::from(inflight_set_model.is_some() && !has_set_model_ack);
+            let reserved_inflight = usize::from(inflight_set_model.is_some() && !has_set_model_ack)
+                .saturating_add(usize::from(inflight_media_op.is_some() && !has_media_ack));
             let total_pending = pending_broadcasts
                 .len()
                 .saturating_add(pending_acks.len())
                 .saturating_add(reserved_inflight);
             tx.send_replace(total_pending);
         }
-        // Leave 3 slots headroom in `pending_broadcasts` (48 - 3 = 45) so a lag
-        // recovery burst can atomically enqueue `[LagNotice, QueueRefresh, Frame]`
-        // without exceeding `ATTACH_BROADCAST_CAP` or starving retained events (`DIR-264`).
-        let can_recv_broadcast = pending_broadcasts.len() <= ATTACH_BROADCAST_CAP.saturating_sub(3);
+        // Leave `ATTACH_BROADCAST_LAG_HEADROOM` (4) slots headroom in
+        // `pending_broadcasts` (47 - 4 = 43) so a lag recovery burst atomically
+        // enqueues `[LagNotice, QueueRefresh, CapabilitiesRefresh, Frame]` (`HS-ACP-013`).
+        let can_recv_broadcast =
+            pending_broadcasts.len() <= ATTACH_BROADCAST_CAP.saturating_sub(ATTACH_BROADCAST_LAG_HEADROOM);
         let can_complete_set_model = inflight_set_model.is_some() && !has_set_model_ack;
+        let can_complete_media = inflight_media_op.is_some() && !has_media_ack;
         let can_recv_req = !req_closed && regular_ack_count < ATTACH_ACK_CAP;
+        let can_recv_media = !media_closed && inflight_media_op.is_none() && !has_media_ack;
         tokio::select! {
             done = &mut writer_task => {
                 break done.ok().and_then(Result::err).unwrap_or("eof");
@@ -1641,23 +1847,27 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
                         if let Some(next_item) = pending_broadcasts.pop_front() {
                             ack_burst = 0;
                             if let Some(next) = materialize_broadcast(next_item) {
-                                permit.send((next, None));
+                                permit.send((next, None, None));
                             }
                         }
                     } else if let Some(ack_item) = pending_acks.pop_front() {
-                        let next = match ack_item {
+                        let (next, media_credit) = match ack_item {
                             PendingAck::Regular(af) => {
                                 regular_ack_count = regular_ack_count.saturating_sub(1);
-                                af
+                                (af, None)
                             }
                             PendingAck::SetModel(af) => {
                                 has_set_model_ack = false;
-                                af
+                                (af, None)
+                            }
+                            PendingAck::Media(af, credit) => {
+                                has_media_ack = false;
+                                (af, Some(credit))
                             }
                         };
                         ack_burst = ack_burst.saturating_add(1);
                         let ack_guard = AckInflightGuard::enter(&inflight_acks);
-                        permit.send((next, Some(ack_guard)));
+                        permit.send((next, Some(ack_guard), media_credit));
                     }
                 }
             }
@@ -1779,13 +1989,441 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
                 }
                 Err(RecvError::Closed) => break "transcript_closed",
             },
+            res = async {
+                match inflight_media_op.as_mut() {
+                    Some(op) => (&mut op.rx).await,
+                    None => std::future::pending().await,
+                }
+            }, if can_complete_media => {
+                if let Some(InflightMediaOp { credit, .. }) = inflight_media_op.take() {
+                    match res {
+                        Ok(outcome) => {
+                            active_upload_io = outcome.active_io;
+                            if let Ok(af) = encode_acp_attach_frame(&outcome.ack) {
+                                pending_acks.push_back(PendingAck::Media(af, credit));
+                                has_media_ack = true;
+                            }
+                            if let Some(reason) = outcome.hard_disconnect {
+                                close_flush_ack = true;
+                                break reason;
+                            }
+                        }
+                        Err(_) => {
+                            drop(credit);
+                            break "shutdown";
+                        }
+                    }
+                }
+            }
+            incoming_media = media_rx.recv(), if can_recv_media => match incoming_media {
+                None => {
+                    media_closed = true;
+                }
+                Some((media_req, credit)) => {
+                    let ack_seq = transcript.next_private_seq();
+                    let host_c = Arc::clone(&host);
+                    let conn_op_guard = host_c.media_begin_conn_op(conn_id);
+                    let prev_io = active_upload_io.take();
+                    let (tx, rx_done) = tokio::sync::oneshot::channel();
+                    tokio::spawn(async move {
+                        let _conn_op_guard = conn_op_guard;
+                        let outcome = match media_req {
+                            DeferredMediaReq::Begin(begin) => {
+                                if prev_io.is_some() {
+                                    MediaOpOutcome {
+                                        ack: AcpAttachEvent::media_ack(
+                                            ack_seq,
+                                            begin.req_id,
+                                            begin.upload_id,
+                                            "begin",
+                                            false,
+                                            "",
+                                            "request_in_progress",
+                                            "another media upload is already active on this connection",
+                                        ),
+                                        active_io: prev_io,
+                                        hard_disconnect: None,
+                                    }
+                                } else {
+                                    match host_c
+                                        .media_begin_open(
+                                            conn_id,
+                                            &begin.upload_id,
+                                            &begin.mime_type,
+                                            begin.byte_len,
+                                            &begin.sha256,
+                                            &begin.name,
+                                        )
+                                        .await
+                                    {
+                                        Ok((media_id, io)) => MediaOpOutcome {
+                                            ack: AcpAttachEvent::media_ack(
+                                                ack_seq,
+                                                begin.req_id,
+                                                begin.upload_id,
+                                                "begin",
+                                                true,
+                                                media_id,
+                                                "ok",
+                                                "",
+                                            ),
+                                            active_io: Some(io),
+                                            hard_disconnect: None,
+                                        },
+                                        Err((code, detail)) => {
+                                            let hard = match code {
+                                                "security_stopped" => Some("security_stopped"),
+                                                "session_stopped" => Some("shutdown"),
+                                                "session_frozen" => Some("session_frozen"),
+                                                "access_locked" => Some("access_locked"),
+                                                _ => None,
+                                            };
+                                            MediaOpOutcome {
+                                                ack: AcpAttachEvent::media_ack(
+                                                    ack_seq,
+                                                    begin.req_id,
+                                                    begin.upload_id,
+                                                    "begin",
+                                                    false,
+                                                    "",
+                                                    code,
+                                                    &detail,
+                                                ),
+                                                active_io: None,
+                                                hard_disconnect: hard,
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            DeferredMediaReq::Chunk(chunk) => {
+                                let matches_active = prev_io
+                                    .as_ref()
+                                    .is_some_and(|io| io.upload_id == chunk.upload_id);
+                                if !matches_active {
+                                    MediaOpOutcome {
+                                        ack: AcpAttachEvent::media_ack(
+                                            ack_seq,
+                                            chunk.req_id,
+                                            chunk.upload_id,
+                                            "chunk",
+                                            false,
+                                            "",
+                                            "attachment_not_found",
+                                            "no active upload matching upload_id",
+                                        ),
+                                        active_io: prev_io,
+                                        hard_disconnect: None,
+                                    }
+                                } else if let Some(io) = prev_io {
+                                    let up_id = chunk.upload_id.clone();
+                                    let seq = chunk.seq;
+                                    let b64 = chunk.data_b64;
+                                    let worker_rx = spawn_spool_io("acp-media-chunk", move || {
+                                        io.append_chunk(&up_id, seq, &b64)
+                                    });
+                                    match worker_rx.await {
+                                        Ok(Ok(next_io)) => {
+                                            let mid = next_io.media_id.clone();
+                                            MediaOpOutcome {
+                                                ack: AcpAttachEvent::media_ack(
+                                                    ack_seq,
+                                                    chunk.req_id,
+                                                    chunk.upload_id,
+                                                    "chunk",
+                                                    true,
+                                                    mid,
+                                                    "ok",
+                                                    "",
+                                                ),
+                                                active_io: Some(next_io),
+                                                hard_disconnect: None,
+                                            }
+                                        }
+                                        Ok(Err((code, failed_names))) => {
+                                            host_c.media_finish_active_failed(
+                                                conn_id,
+                                                &chunk.upload_id,
+                                                CleanupOutcome::from_failed_names(failed_names),
+                                            );
+                                            MediaOpOutcome {
+                                                ack: AcpAttachEvent::media_ack(
+                                                    ack_seq,
+                                                    chunk.req_id,
+                                                    chunk.upload_id,
+                                                    "chunk",
+                                                    false,
+                                                    "",
+                                                    code,
+                                                    "media chunk rejected; upload aborted",
+                                                ),
+                                                active_io: None,
+                                                hard_disconnect: None,
+                                            }
+                                        }
+                                        Err(_) => {
+                                            host_c.media_finish_active_failed(
+                                                conn_id,
+                                                &chunk.upload_id,
+                                                CleanupOutcome::Unconfirmed {
+                                                    include_final: false,
+                                                },
+                                            );
+                                            MediaOpOutcome {
+                                                ack: AcpAttachEvent::media_ack(
+                                                    ack_seq,
+                                                    chunk.req_id,
+                                                    chunk.upload_id,
+                                                    "chunk",
+                                                    false,
+                                                    "",
+                                                    "host_unavailable",
+                                                    "spool worker exited",
+                                                ),
+                                                active_io: None,
+                                                hard_disconnect: Some("shutdown"),
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    MediaOpOutcome {
+                                        ack: AcpAttachEvent::media_ack(
+                                            ack_seq,
+                                            chunk.req_id,
+                                            chunk.upload_id,
+                                            "chunk",
+                                            false,
+                                            "",
+                                            "attachment_not_found",
+                                            "no active upload",
+                                        ),
+                                        active_io: None,
+                                        hard_disconnect: None,
+                                    }
+                                }
+                            }
+                            DeferredMediaReq::End(end) => {
+                                let matches_active = prev_io.as_ref().is_some_and(|io| {
+                                    io.upload_id == end.upload_id && io.media_id == end.media_id
+                                });
+                                if !matches_active {
+                                    MediaOpOutcome {
+                                        ack: AcpAttachEvent::media_ack(
+                                            ack_seq,
+                                            end.req_id,
+                                            end.upload_id,
+                                            "end",
+                                            false,
+                                            "",
+                                            "attachment_not_found",
+                                            "no active upload matching (upload_id, media_id)",
+                                        ),
+                                        active_io: prev_io,
+                                        hard_disconnect: None,
+                                    }
+                                } else if let Some(io) = prev_io {
+                                    let up_id = end.upload_id.clone();
+                                    let mid = end.media_id.clone();
+                                    let exp = end.expected_chunks;
+                                    let worker_rx = spawn_spool_io("acp-media-end", move || {
+                                        io.finalize(&up_id, &mid, exp)
+                                    });
+                                    match worker_rx.await {
+                                        Ok(Ok(())) => {
+                                            let promoted = host_c.media_finish_active_to_staged(
+                                                conn_id,
+                                                &end.upload_id,
+                                                &end.media_id,
+                                            );
+                                            if promoted {
+                                                MediaOpOutcome {
+                                                    ack: AcpAttachEvent::media_ack(
+                                                        ack_seq,
+                                                        end.req_id,
+                                                        end.upload_id,
+                                                        "end",
+                                                        true,
+                                                        end.media_id,
+                                                        "ok",
+                                                        "",
+                                                    ),
+                                                    active_io: None,
+                                                    hard_disconnect: None,
+                                                }
+                                            } else {
+                                                host_c
+                                                    .media_reconcile_unpromoted_final(
+                                                        conn_id,
+                                                        &end.upload_id,
+                                                        &end.media_id,
+                                                    )
+                                                    .await;
+                                                MediaOpOutcome {
+                                                    ack: AcpAttachEvent::media_ack(
+                                                        ack_seq,
+                                                        end.req_id,
+                                                        end.upload_id,
+                                                        "end",
+                                                        false,
+                                                        "",
+                                                        "attachment_not_found",
+                                                        "upload registration lost",
+                                                    ),
+                                                    active_io: None,
+                                                    hard_disconnect: None,
+                                                }
+                                            }
+                                        }
+                                        Ok(Err((code, failed_names))) => {
+                                            host_c.media_finish_active_failed(
+                                                conn_id,
+                                                &end.upload_id,
+                                                CleanupOutcome::from_failed_names(failed_names),
+                                            );
+                                            MediaOpOutcome {
+                                                ack: AcpAttachEvent::media_ack(
+                                                    ack_seq,
+                                                    end.req_id,
+                                                    end.upload_id,
+                                                    "end",
+                                                    false,
+                                                    "",
+                                                    code,
+                                                    "media verification/publish failed",
+                                                ),
+                                                active_io: None,
+                                                hard_disconnect: None,
+                                            }
+                                        }
+                                        Err(_) => {
+                                            host_c.media_finish_active_failed(
+                                                conn_id,
+                                                &end.upload_id,
+                                                CleanupOutcome::Unconfirmed {
+                                                    include_final: true,
+                                                },
+                                            );
+                                            MediaOpOutcome {
+                                                ack: AcpAttachEvent::media_ack(
+                                                    ack_seq,
+                                                    end.req_id,
+                                                    end.upload_id,
+                                                    "end",
+                                                    false,
+                                                    "",
+                                                    "host_unavailable",
+                                                    "spool worker exited",
+                                                ),
+                                                active_io: None,
+                                                hard_disconnect: Some("shutdown"),
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    MediaOpOutcome {
+                                        ack: AcpAttachEvent::media_ack(
+                                            ack_seq,
+                                            end.req_id,
+                                            end.upload_id,
+                                            "end",
+                                            false,
+                                            "",
+                                            "attachment_not_found",
+                                            "no active upload",
+                                        ),
+                                        active_io: None,
+                                        hard_disconnect: None,
+                                    }
+                                }
+                            }
+                            DeferredMediaReq::Abort(abort) => {
+                                // HS-ACP-013: strictly scoped to matching `(conn_id, upload_id)`.
+                                // Stale `upload_id` NEVER disturbs another active/staged upload!
+                                let matches_active = prev_io
+                                    .as_ref()
+                                    .is_some_and(|io| io.upload_id == abort.upload_id);
+                                if matches_active && let Some(mut io) = prev_io {
+                                    let up_id = abort.upload_id.clone();
+                                    let worker_rx = spawn_spool_io("acp-media-abort", move || {
+                                        let failed = io.cleanup_temp_now();
+                                        drop(io);
+                                        failed
+                                    });
+                                    let cleanup_outcome = match worker_rx.await {
+                                        Ok(failed) => CleanupOutcome::from_failed_names(failed),
+                                        Err(_) => CleanupOutcome::Unconfirmed {
+                                            include_final: false,
+                                        },
+                                    };
+                                    host_c.media_finish_active_failed(
+                                        conn_id,
+                                        &up_id,
+                                        cleanup_outcome,
+                                    );
+                                    MediaOpOutcome {
+                                        ack: AcpAttachEvent::media_ack(
+                                            ack_seq,
+                                            abort.req_id,
+                                            abort.upload_id,
+                                            "abort",
+                                            true,
+                                            "",
+                                            "ok",
+                                            "active upload aborted",
+                                        ),
+                                        active_io: None,
+                                        hard_disconnect: None,
+                                    }
+                                } else {
+                                    let removed = host_c
+                                        .media_abort_staged_upload(conn_id, &abort.upload_id)
+                                        .await;
+                                    let code = if removed { "ok" } else { "already_closed" };
+                                    let detail = if removed {
+                                        "staged upload aborted"
+                                    } else {
+                                        "upload already closed"
+                                    };
+                                    MediaOpOutcome {
+                                        ack: AcpAttachEvent::media_ack(
+                                            ack_seq,
+                                            abort.req_id,
+                                            abort.upload_id,
+                                            "abort",
+                                            true,
+                                            "",
+                                            code,
+                                            detail,
+                                        ),
+                                        active_io: prev_io,
+                                        hard_disconnect: None,
+                                    }
+                                }
+                            }
+                        };
+                        if let Err(mut abandoned) = tx.send(outcome)
+                            && let Some(io) = abandoned.active_io.take()
+                        {
+                            host_c.media_reconcile_abandoned_active_io(conn_id, io).await;
+                        }
+                    });
+                    inflight_media_op = Some(InflightMediaOp {
+                        credit,
+                        rx: rx_done,
+                    });
+                }
+            },
             incoming_req = req_rx.recv(), if can_recv_req => match incoming_req {
                 None => {
                     req_closed = true;
                 }
                 Some(DeferredAcpReq::Prompt(submit)) => {
                     let ack_seq = transcript.next_private_seq();
-                    match host.enqueue_acp_human_prompt(&submit.text) {
+                    match host.enqueue_acp_human_prompt_with_media(
+                        conn_id,
+                        &submit.text,
+                        &submit.media_ids,
+                    ) {
                         Ok((item_id, item_rev)) => {
                             let ack = AcpAttachEvent::prompt_ack(
                                 ack_seq,
@@ -1800,9 +2438,50 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
                             }
                         }
                         Err(err) => {
-                            let code = error_code(&err);
-                            let raw_code = err.code().to_owned();
-                            let detail = err.to_string();
+                            if !submit.media_ids.is_empty() {
+                                host.spawn_drain_pending_media_deletes();
+                            }
+                            let is_uncertain = matches!(
+                                &err,
+                                TransportError::Store(
+                                    StoreError::StateUpdateUnknown
+                                        | StoreError::StateSyncUnknown(_)
+                                        | StoreError::StateUnreadable(_)
+                                )
+                            );
+                            let is_poisoned_storage = is_uncertain
+                                || host.is_poisoned()
+                                || matches!(
+                                    &err,
+                                    TransportError::Store(StoreError::StateWriteFailed(_))
+                                );
+                            let (code, detail, hard_disconnect) = if is_poisoned_storage {
+                                let detail = if is_uncertain {
+                                    "host storage outcome uncertain; recovery required".to_owned()
+                                } else {
+                                    "host storage failure; recovery required".to_owned()
+                                };
+                                (
+                                    "host_storage_unavailable".to_owned(),
+                                    detail,
+                                    Some("shutdown"),
+                                )
+                            } else {
+                                let code = error_code(&err);
+                                let raw_code = err.code().to_owned();
+                                let detail = err.to_string();
+                                let hard = match raw_code.as_str() {
+                                    "security_stopped" => Some("security_stopped"),
+                                    "session_stopped" => Some("shutdown"),
+                                    "session_frozen" => Some("session_frozen"),
+                                    "access_locked" => Some("access_locked"),
+                                    "host_unavailable" | "host_storage_unavailable" => {
+                                        Some("shutdown")
+                                    }
+                                    _ => None,
+                                };
+                                (code, detail, hard)
+                            };
                             let ack = AcpAttachEvent::prompt_ack(
                                 ack_seq,
                                 submit.req_id,
@@ -1814,14 +2493,6 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
                                 pending_acks.push_back(PendingAck::Regular(af));
                                 regular_ack_count = regular_ack_count.saturating_add(1);
                             }
-                            let hard_disconnect = match raw_code.as_str() {
-                                "security_stopped" => Some("security_stopped"),
-                                "session_stopped" => Some("shutdown"),
-                                "session_frozen" => Some("session_frozen"),
-                                "access_locked" => Some("access_locked"),
-                                "host_unavailable" | "host_storage_unavailable" => Some("shutdown"),
-                                _ => None,
-                            };
                             if let Some(reason) = hard_disconnect {
                                 close_flush_ack = true;
                                 break reason;
@@ -1933,6 +2604,50 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
         }
     };
     reader_task.abort();
+    // Atomically mark `conn_id` closing FIRST so any late in-flight Begin/End
+    // worker cannot reserve or promote after our disconnect sweep (`HS-ACP-013` P1-2).
+    host.media_mark_conn_closing(conn_id);
+    // Disconnect cleanup strictly BEFORE dropping `AttachGuard`: await any
+    // in-flight media op via `recv_or_close_drain` (atomically closing & draining
+    // any accepted outcome across the timeout boundary so ownership can NEVER be
+    // lost!), unlink active temp + ONLY remaining `Staged` entries owned by
+    // `conn_id` (NEVER `Uncertain` or `Committed`!, `HS-ACP-013` Gate-2 R2 P1-2).
+    if let Some(op) = inflight_media_op.take() {
+        let mut credit = Some(op.credit);
+        if let Some(outcome) = recv_or_close_drain(op.rx, SPOOL_TEARDOWN_BUDGET).await {
+            if outcome.active_io.is_some() {
+                active_upload_io = outcome.active_io;
+            }
+            // Gate-2 R3 P2-1: on half-close EOF, enqueue a completed MediaAck
+            // (retaining its credit through the existing writer flush) so a
+            // readable peer never receives bare EOF without its correlated result!
+            if disconnect_reason == "eof"
+                && let Ok(af) = encode_acp_attach_frame(&outcome.ack)
+                && let Some(c) = credit.take()
+            {
+                pending_acks.push_back(PendingAck::Media(af, c));
+                close_flush_ack = true;
+            }
+        }
+        drop(credit);
+    }
+    if let Some(mut io) = active_upload_io.take() {
+        let up_id = io.upload_id.clone();
+        let rx_clean = spawn_spool_io("acp-media-disc-clean", move || {
+            let failed = io.cleanup_temp_now();
+            drop(io);
+            failed
+        });
+        let outcome = match recv_or_close_drain(rx_clean, SPOOL_TEARDOWN_BUDGET).await {
+            Some(failed) => CleanupOutcome::from_failed_names(failed),
+            None => CleanupOutcome::Unconfirmed {
+                include_final: false,
+            },
+        };
+        host.media_finish_active_failed(conn_id, &up_id, outcome);
+    }
+    host.media_cleanup_conn_staged(conn_id).await;
+    host.media_finish_conn_disconnect(conn_id);
     drop(guard);
     host.append_host_log(&format!(
         "attach event=disconnected backend=acp execution={execution} reason={disconnect_reason}"
@@ -1954,11 +2669,12 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
     let finish = async {
         for next_ack in pending_acks {
             let ack_guard = AckInflightGuard::enter(&inflight_acks);
-            out_tx.send((next_ack.into_frame(), Some(ack_guard))).await.ok()?;
+            let (af, credit) = next_ack.into_outbound();
+            out_tx.send((af, Some(ack_guard), credit)).await.ok()?;
         }
         for next_item in pending_broadcasts {
             if let Some(next) = materialize_broadcast(next_item) {
-                out_tx.send((next, None)).await.ok()?;
+                out_tx.send((next, None, None)).await.ok()?;
             }
         }
         let kind = match disconnect_reason {
@@ -1970,7 +2686,7 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
             | "attach_refused" => "exit",
             _ => return None,
         };
-        out_tx.send((frame(kind, Vec::new()), None)).await.ok()
+        out_tx.send((frame(kind, Vec::new()), None, None)).await.ok()
     };
     let _ = tokio::time::timeout_at(deadline, finish).await;
     drop(out_tx);
@@ -2372,6 +3088,12 @@ pub(crate) fn tls_local_addr_file(cfg: &HostConfig) -> std::path::PathBuf {
 
 /// Full host lifecycle (`start` / `serve`).
 pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
+    run_inner(cfg, None).await
+}
+
+type ReadyHostHook = Box<dyn FnOnce(&Arc<Host>) + Send>;
+
+async fn run_inner(cfg: HostConfig, on_ready: Option<ReadyHostHook>) -> Result<(), TransportError> {
     sanctuary_wire::ExecutionId::parse(&cfg.execution).map_err(coded)?;
     let socket_path = sanctuary_store::SocketPath::parse(&cfg.host_socket)?;
     if cfg.mode == sanctuary_wire::WireMode::Headless {
@@ -2441,10 +3163,47 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
         crate::detach::create_private_dir_tree(parent)?;
     }
     let store = sanctuary_store::SessionStore::open(&cfg.state_dir)?;
-    if cfg.fresh {
+    let target_mode_str = match cfg.mode {
+        WireMode::Headless => "headless",
+        WireMode::Interactive => "interactive",
+    };
+    let target_backend_str = if cfg.mode == WireMode::Interactive {
+        match cfg.interactive_backend {
+            WireInteractiveBackend::Native => "native",
+            WireInteractiveBackend::Tmux => "tmux",
+            WireInteractiveBackend::Acp => "acp",
+        }
+    } else {
+        ""
+    };
+    let read_prior_checked = || -> Result<Option<State>, TransportError> {
+        store.read().map_err(|err| {
+            TransportError::coded(
+                "reconciliation_required",
+                format!("prior state unreadable ({err})"),
+            )
+        })
+    };
+    let prior = if cfg.fresh {
+        // HS-ACP-013 / Gate-2 P2-5: inspect locked prior state via the shared
+        // action-aware compatibility preflight BEFORE destructive reset,
+        // normalizing unreadable prior state to `reconciliation_required` on
+        // BOTH `--fresh` and ordinary direct startup paths.
+        if let Some(existing) = read_prior_checked()?
+            && let Err((code, why)) = crate::ops::check_state_backend_compat(
+                target_mode_str,
+                target_backend_str,
+                &existing,
+                crate::ops::BackendCompatIntent::DirectFreshStart,
+            )
+        {
+            return Err(TransportError::coded(code, why));
+        }
         store.reset()?;
-    }
-    let prior = store.read()?;
+        None
+    } else {
+        read_prior_checked()?
+    };
     // Bind reclaims only positively stale sockets, under the same host lock.
     let listener = ipc::bind_socket(&socket_path, acl, Some(&cfg.state_dir)).await?;
     drop(cross_root_lock);
@@ -2506,6 +3265,7 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
         Ok(tls) => tls,
         Err(e) => {
             host.trigger_shutdown();
+            host.begin_spool_shutdown();
             signal_task.abort();
             let _ = signal_task.await;
             host.close().await;
@@ -2517,6 +3277,9 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
             return Err(e);
         }
     };
+    if let Some(hook) = on_ready {
+        hook(&host);
+    }
     if let Some((l, _)) = &tls
         && let Ok(addr) = l.local_addr() {
             let _ = std::fs::write(tls_local_addr_file(&host.cfg), addr.to_string());
@@ -2531,6 +3294,10 @@ pub(crate) async fn run(cfg: HostConfig) -> Result<(), TransportError> {
     ];
     accept_loop(host.clone(), listener, acl, tls).await;
     host.trigger_shutdown();
+    // HS-ACP-013: close spool admission BEFORE joining `dispatcher_task` so no
+    // new unlocked spool reads start and any wedged read returns promptly while
+    // retaining its `SpoolOpGuard` (`Arc<SessionStore>`) for `Host::close()`.
+    host.begin_spool_shutdown();
     for task in &tasks {
         task.abort();
     }
@@ -2781,6 +3548,7 @@ mod tests {
             let prompt_frame = encode_acp_prompt_frame(&AcpPromptSubmit {
                 req_id: req_id.clone(),
                 text: (*text).to_owned(),
+                media_ids: Vec::new(),
             })?;
             ipc::write_frame(stream_a.get_mut(), &prompt_frame).await?;
             let mut saw_refusal = false;
@@ -3162,7 +3930,7 @@ mod tests {
         };
 
         // 1. Sub-case A: deterministically stall writer + wait on retained `stalled_rx`
-        //    and broadcast partition saturation (`ATTACH_BROADCAST_CAP - 2 == 46`),
+        //    and broadcast partition saturation (`ATTACH_BROADCAST_SAT_DEPTH == 44`),
         //    then verify `"detach"` on dedicated `ctrl_rx` completes promptly (< 2s).
         let mut h_a = open_gated_attach(Arc::clone(&host), true).await?;
         h_a.block.store(true, Ordering::Release);
@@ -3175,7 +3943,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(2),
             h_a.depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2),
+                .wait_for(|&d| d >= super::ATTACH_BROADCAST_SAT_DEPTH),
         )
         .await??;
         assert!(*h_a.depth_rx.borrow() <= super::ATTACH_BROADCAST_CAP);
@@ -3195,7 +3963,7 @@ mod tests {
         );
 
         // 2. Sub-case B (partitioned fair queues + valid-submission ACK guarantee):
-        //    Saturate broadcast partition (`46`), then submit `set_model` + 3 prompts
+        //    Saturate broadcast partition (`44`), then submit `set_model` + 3 prompts
         //    (`sat-p-0..2`); dedicated ACK partition admits all 4 without broadcast
         //    starvation (`total_pending <= ATTACH_QUEUE_FRAMES`), and unblocking
         //    delivers ALL 4 ACKs cleanly!
@@ -3209,7 +3977,7 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(2),
             h_b.depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2),
+                .wait_for(|&d| d >= super::ATTACH_BROADCAST_SAT_DEPTH),
         )
         .await??;
         let sm_frame = encode_acp_set_model_frame(&AcpSetModelSubmit {
@@ -3221,13 +3989,14 @@ mod tests {
             let pf = encode_acp_prompt_frame(&AcpPromptSubmit {
                 req_id: format!("sat-p-{idx}"),
                 text: format!("prompt-{idx}"),
+                media_ids: Vec::new(),
             })?;
             ipc::write_frame(&mut h_b.client_in, &pf).await?;
         }
         tokio::time::timeout(
             Duration::from_secs(2),
             h_b.depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2 + 4),
+                .wait_for(|&d| d >= super::ATTACH_BROADCAST_SAT_DEPTH + 4),
         )
         .await??;
         assert!(*h_b.depth_rx.borrow() <= super::ATTACH_QUEUE_FRAMES);
@@ -3303,20 +4072,21 @@ mod tests {
         tokio::time::timeout(
             Duration::from_secs(2),
             h_v1.depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2),
+                .wait_for(|&d| d >= super::ATTACH_BROADCAST_SAT_DEPTH),
         )
         .await??;
         for idx in 0..3 {
             let pf = encode_acp_prompt_frame(&AcpPromptSubmit {
                 req_id: format!("v1-p-{idx}"),
                 text: format!("v1-prompt-{idx}"),
+                media_ids: Vec::new(),
             })?;
             ipc::write_frame(&mut h_v1.client_in, &pf).await?;
         }
         tokio::time::timeout(
             Duration::from_secs(2),
             h_v1.depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2 + 3),
+                .wait_for(|&d| d >= super::ATTACH_BROADCAST_SAT_DEPTH + 3),
         )
         .await??;
         assert!(*h_v1.depth_rx.borrow() <= super::ATTACH_QUEUE_FRAMES);
@@ -3395,23 +4165,34 @@ mod tests {
             Duration::from_secs(2),
             h_ctrl
                 .depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2),
+                .wait_for(|&d| d >= super::ATTACH_BROADCAST_SAT_DEPTH),
         )
         .await??;
-        for idx in 0..(super::ATTACH_ACK_CAP + super::ATTACH_DEFERRED_REQS) {
+        // Synchronize filling the 15 ACK slots FIRST before filling the 8 non-blocking
+        // `req_tx` slots so `try_send` does not overflow prematurely (`HS-ACP-013`).
+        for idx in 0..super::ATTACH_ACK_CAP {
             let pf = encode_acp_prompt_frame(&AcpPromptSubmit {
                 req_id: format!("ctrl-p-{idx}"),
                 text: format!("p-{idx}"),
+                media_ids: Vec::new(),
+            })?;
+            ipc::write_frame(&mut h_ctrl.client_in, &pf).await?;
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                h_ctrl
+                    .depth_rx
+                    .wait_for(|&d| d > super::ATTACH_BROADCAST_SAT_DEPTH + idx),
+            )
+            .await??;
+        }
+        for idx in super::ATTACH_ACK_CAP..(super::ATTACH_ACK_CAP + super::ATTACH_DEFERRED_REQS) {
+            let pf = encode_acp_prompt_frame(&AcpPromptSubmit {
+                req_id: format!("ctrl-p-{idx}"),
+                text: format!("p-{idx}"),
+                media_ids: Vec::new(),
             })?;
             ipc::write_frame(&mut h_ctrl.client_in, &pf).await?;
         }
-        tokio::time::timeout(
-            Duration::from_secs(2),
-            h_ctrl
-                .depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2 + super::ATTACH_ACK_CAP),
-        )
-        .await??;
         // Saturated `"cancel"` on dedicated `ctrl_rx` MUST reach active turn promptly
         // while `out_tx`, broadcast partition, 15 ACK slots, and 8 `req_rx` slots are ALL full!
         let cancels_before = mock.cancel_count();
@@ -3462,12 +4243,13 @@ mod tests {
             Duration::from_secs(2),
             h_fair
                 .depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2),
+                .wait_for(|&d| d >= super::ATTACH_BROADCAST_SAT_DEPTH),
         )
         .await??;
         let fair_p1 = encode_acp_prompt_frame(&AcpPromptSubmit {
             req_id: "fair-p-1".to_owned(),
             text: "fair-prompt-1".to_owned(),
+            media_ids: Vec::new(),
         })?;
         let fair_sm1 = encode_acp_set_model_frame(&AcpSetModelSubmit {
             req_id: "fair-sm-1".to_owned(),
@@ -3476,13 +4258,14 @@ mod tests {
         let fair_p2 = encode_acp_prompt_frame(&AcpPromptSubmit {
             req_id: "fair-p-2".to_owned(),
             text: "fair-prompt-2".to_owned(),
+            media_ids: Vec::new(),
         })?;
         ipc::write_frame(&mut h_fair.client_in, &fair_p1).await?;
         tokio::time::timeout(
             Duration::from_secs(2),
             h_fair
                 .depth_rx
-                .wait_for(|&d| d > super::ATTACH_BROADCAST_CAP - 2),
+                .wait_for(|&d| d > super::ATTACH_BROADCAST_SAT_DEPTH),
         )
         .await??;
         ipc::write_frame(&mut h_fair.client_in, &fair_sm1).await?;
@@ -3498,7 +4281,7 @@ mod tests {
             Duration::from_secs(2),
             h_fair
                 .depth_rx
-                .wait_for(|&d| d >= super::ATTACH_BROADCAST_CAP - 2 + 3),
+                .wait_for(|&d| d >= super::ATTACH_BROADCAST_SAT_DEPTH + 3),
         )
         .await??;
         h_fair.unblock();
@@ -3539,6 +4322,7 @@ mod tests {
                             let next_p = encode_acp_prompt_frame(&AcpPromptSubmit {
                                 req_id: format!("fair-p-{}", extra_sent + 2),
                                 text: format!("fair-prompt-{}", extra_sent + 2),
+                                media_ids: Vec::new(),
                             })?;
                             ipc::write_frame(&mut h_fair.client_in, &next_sm).await?;
                             ipc::write_frame(&mut h_fair.client_in, &next_p).await?;
@@ -3599,17 +4383,23 @@ mod tests {
                 }
             }
         });
+        // Gate-2 R3 P2-8: update authoritative image capability before unblocking
+        // so lag recovery MUST emit refreshed `Capabilities { agent_supports_images: true }`!
+        host.acp_transcript()
+            .reset_capabilities_for_promoted_generation(2, true);
         h_lag.unblock();
         prod_go.notify_one();
         let mut lag_reader = BufReader::new(&mut h_lag.client_out);
         let mut saw_lag_warn = false;
         let mut max_reported_skipped = 0u64;
         let mut saw_lag_qsnap = false;
+        let mut saw_lag_caps_img = false;
         let mut post_lag_seqs: Vec<u64> = Vec::new();
         let mut saw_live_post_unblock = false;
         let dl_lag = Instant::now() + Duration::from_secs(5);
         while (!saw_lag_warn
             || !saw_lag_qsnap
+            || !saw_lag_caps_img
             || post_lag_seqs.len() < 3
             || !saw_live_post_unblock)
             && Instant::now() < dl_lag
@@ -3636,6 +4426,15 @@ mod tests {
                     }
                     AcpAttachEvent::QueueSnapshot { .. } if saw_lag_warn => {
                         saw_lag_qsnap = true;
+                    }
+                    AcpAttachEvent::Capabilities {
+                        supports_image_attachments,
+                        agent_supports_images,
+                        ..
+                    } if saw_lag_warn => {
+                        if supports_image_attachments && agent_supports_images {
+                            saw_lag_caps_img = true;
+                        }
                     }
                     AcpAttachEvent::AssistantChunk { seq, text, .. } if saw_lag_warn => {
                         assert!(
@@ -3665,6 +4464,10 @@ mod tests {
             "expected accurate lag omission count >= 512 (got {max_reported_skipped})"
         );
         assert!(saw_lag_qsnap, "expected authoritative QueueSnapshot right after lag");
+        assert!(
+            saw_lag_caps_img,
+            "expected authoritative Capabilities refresh with agent_supports_images=true after lag (R3 P2-8)"
+        );
         assert!(
             post_lag_seqs.len() >= 3 && saw_live_post_unblock,
             "concurrent producer must deliver >=3 strictly increasing post-lag events incl. live post-unblock chunks (got {post_lag_seqs:?}, live={saw_live_post_unblock})"
@@ -3790,6 +4593,7 @@ mod tests {
         let shut_pf = encode_acp_prompt_frame(&AcpPromptSubmit {
             req_id: "shut-ack-1".to_owned(),
             text: "survive shutdown flush".to_owned(),
+            media_ids: Vec::new(),
         })?;
         ipc::write_frame(&mut h_shut.client_in, &shut_pf).await?;
         tokio::time::timeout(Duration::from_secs(2), h_shut.stalled_rx.wait_for(|&v| v)).await??;
@@ -3830,6 +4634,699 @@ mod tests {
             "host shutdown during ACK flush must finish with reason=shutdown"
         );
         host.close().await;
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dir294_real_shutdown_stalled_first_open_and_wire_poisoned_media_ack() -> TestResult {
+        use crate::host::Host;
+        use crate::{ControlClient, HostConfig};
+        use sanctuary_store::{SessionStore, StoreError};
+        use sanctuary_wire::{
+            AcpAttachEvent, AcpMediaBegin, AcpMediaChunk, AcpMediaEnd, AcpPromptSubmit,
+            AttachFrame, Request, WireInteractiveBackend, WireMode, base64_encode,
+            encode_acp_media_begin_frame, encode_acp_media_chunk_frame,
+            encode_acp_media_end_frame, encode_acp_prompt_frame, sha256_hex,
+        };
+        use std::sync::{Arc, Weak};
+        use std::time::{Duration, Instant};
+        use tokio::io::BufReader;
+
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        png.extend_from_slice(b"\x00\x00\x00\x0dIHDR");
+        png.extend_from_slice(&[0u8; 48]);
+        let png_sha = sha256_hex(&png);
+
+        // 1. P1-1 / P2-7: Exercise ACTUAL `server::run` daemon teardown while an
+        //    unopened first-open `SpoolOpGuard` is stalled on a detached OS thread!
+        //    Proves `server::run` returns `Err(acp_cleanup_failed)` without hanging
+        //    Tokio teardown, drops ALL `Arc<Host>` references, yet keeps `host.lock`
+        //    physically pinned (`HostAlreadyActive`) until the detached worker drops
+        //    its `SpoolOpGuard`, after which `CustodyUnresolved` blocks reopen!
+        {
+            let tmp = tempfile::Builder::new().prefix("srv-p11-").tempdir_in("/tmp")?;
+            let script = tmp.path().join("mock-acp-p11.py");
+            std::fs::write(
+                &script,
+                concat!(
+                    "import json, sys\n",
+                    "for raw in sys.stdin:\n",
+                    "    msg = json.loads(raw)\n",
+                    "    m = msg.get('method')\n",
+                    "    rid = msg.get('id')\n",
+                    "    if m == 'initialize':\n",
+                    "        out = {'jsonrpc':'2.0','id':rid,'result':{'protocolVersion':1,'agentCapabilities':{'promptCapabilities':{'image':True}}}}\n",
+                    "        sys.stdout.write(json.dumps(out)+'\\n'); sys.stdout.flush()\n",
+                    "    elif m == 'session/new':\n",
+                    "        out = {'jsonrpc':'2.0','id':rid,'result':{'sessionId':'sid-p11'}}\n",
+                    "        sys.stdout.write(json.dumps(out)+'\\n'); sys.stdout.flush()\n",
+                ),
+            )?;
+            let mut cfg = HostConfig::for_session(tmp.path(), "srv-stalled-first-open")?;
+            cfg.mode = WireMode::Interactive;
+            cfg.interactive_backend = WireInteractiveBackend::Acp;
+            cfg.cmd = Some(format!("python3 -u {}", script.display()));
+            cfg.selection = sanctuary_wire::Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+            let state_dir = cfg.state_dir.clone();
+            let sock = cfg.host_socket.clone();
+
+            let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<Weak<Host>>();
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            let (guard_held_tx, guard_held_rx) = std::sync::mpsc::channel::<()>();
+            let run_task = tokio::spawn(super::run_inner(
+                cfg,
+                Some(Box::new(move |host: &Arc<Host>| {
+                    let weak = Arc::downgrade(host);
+                    let guard = host.test_acquire_unopened_spool_op();
+                    if let Ok(guard) = guard {
+                        let _ = std::thread::Builder::new()
+                            .name("test-stalled-first-open".to_owned())
+                            .spawn(move || {
+                                let _ = guard_held_tx.send(());
+                                let _ = release_rx.recv();
+                                drop(guard);
+                            });
+                    }
+                    let _ = ready_tx.send(weak);
+                })),
+            ));
+
+            let weak_host = tokio::time::timeout(Duration::from_secs(10), ready_rx).await??;
+            guard_held_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| "stalled first-open worker never acquired guard")?;
+            // Confirm `acp-media/` has NOT been created yet (pure first-open window!)
+            assert!(!state_dir.join("acp-media").exists());
+
+            // Request real daemon shutdown over `host.sock` with the live epoch!
+            let cli = ControlClient::unix(&sock, Duration::from_secs(3));
+            let st_resp = cli
+                .request(&Request {
+                    op: "status".to_owned(),
+                    ..Request::default()
+                })
+                .await?;
+            assert_eq!(st_resp.code, "ok");
+            let stop_resp = cli
+                .request(&Request {
+                    op: "stop".to_owned(),
+                    execution: st_resp.state.execution,
+                    epoch: st_resp.state.epoch,
+                    ..Request::default()
+                })
+                .await?;
+            assert_eq!(stop_resp.code, "ok");
+
+            // `server::run` MUST finish with `acp_cleanup_failed` within teardown budget!
+            let run_res = tokio::time::timeout(Duration::from_secs(12), run_task).await??;
+            let err = run_res
+                .err()
+                .ok_or("expected Err(acp_cleanup_failed) when first-open guard is stalled")?;
+            assert_eq!(err.code(), "acp_cleanup_failed");
+            assert!(
+                weak_host.upgrade().is_none(),
+                "all Arc<Host> references must drop once server::run returns"
+            );
+            assert!(
+                state_dir.join("custody.unresolved").exists(),
+                "custody.unresolved MUST remain latched on disk"
+            );
+            assert!(
+                matches!(SessionStore::open(&state_dir), Err(StoreError::HostAlreadyActive)),
+                "unopened SpoolOpGuard MUST keep host.lock pinned after server::run returns"
+            );
+
+            // Release the stalled worker -> drops SpoolOpGuard -> releases flock -> CustodyUnresolved!
+            let _ = release_tx.send(());
+            let unlock_dl = Instant::now() + Duration::from_secs(3);
+            loop {
+                match SessionStore::open(&state_dir) {
+                    Err(StoreError::CustodyUnresolved) => break,
+                    Err(StoreError::HostAlreadyActive) if Instant::now() < unlock_dl => {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    other => {
+                        return Err(format!("expected CustodyUnresolved after guard drop, got {other:?}").into());
+                    }
+                }
+            }
+        }
+
+        // 2. P2-7 / P2-10: Parameterized wire-level poisoned media prompt admission over
+        //    `serve_attach_acp_inner` covering ALL THREE storage outcomes:
+        //    - `StateUpdateUnknown` -> PromptAck(host_storage_unavailable) + disconnect + blob RETAINED
+        //    - `StateSyncUnknown`   -> PromptAck(host_storage_unavailable) + disconnect + blob RETAINED
+        //    - `StateWriteFailed`   -> PromptAck(host_storage_unavailable) + disconnect + blob UNLINKED!
+        for (label, injected, expect_retained) in [
+            ("update_unknown", StoreError::StateUpdateUnknown, true),
+            (
+                "sync_unknown",
+                StoreError::StateSyncUnknown(std::io::Error::other("fsync EIO")),
+                true,
+            ),
+            (
+                "definite_write_fail",
+                StoreError::StateWriteFailed(std::io::Error::other("ENOSPC")),
+                false,
+            ),
+        ] {
+            let tmp = tempfile::Builder::new().prefix("srv-pois-").tempdir_in("/tmp")?;
+            let exec_name = format!("srv-wire-poison-{label}");
+            let mut cfg = HostConfig::for_session(tmp.path(), &exec_name)?;
+            cfg.mode = WireMode::Interactive;
+            cfg.interactive_backend = WireInteractiveBackend::Acp;
+            cfg.cmd = Some("true".to_owned());
+            cfg.selection = sanctuary_wire::Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+            let state_dir = cfg.state_dir.clone();
+            let store = SessionStore::open(&state_dir)?;
+            let host = Host::new(cfg, store, None)?;
+            host.commit(|_, s| {
+                s.fence = Some(sanctuary_wire::WireFence::Open);
+                s.input_state = Some(sanctuary_wire::WireInputState::Idle);
+                Ok(())
+            })?;
+            let sink: Arc<dyn crate::structured::StructuredEventSink> = host.acp_transcript();
+            let mock = crate::structured::MockStructuredBackend::new(
+                1,
+                "mock-pois",
+                1,
+                Duration::ZERO,
+                Some(sink),
+            );
+            mock.set_supports_images(true);
+            let mock_dyn: Arc<dyn crate::structured::StructuredBackend> = mock;
+            host.lock().interactive = Some(crate::host::Interactive::Acp(mock_dyn));
+
+            let (mut client_in, server_in) = tokio::net::UnixStream::pair()?;
+            let (stream, _) =
+                ipc::peer_allowed(server_in, ipc::ListenAcl::Private)?.into_parts();
+            let (server_io, _) = tokio::io::split(stream);
+            let (client_out, server_out) = tokio::io::duplex(256 * 1024);
+            let req = Request {
+                op: "attach".into(),
+                execution: exec_name.clone(),
+                attach_rows: 24,
+                attach_cols: 80,
+                attach_acp_v2: true,
+                ..Request::default()
+            };
+            let srv_task = tokio::spawn(super::serve_attach_acp_inner(
+                Arc::clone(&host),
+                BufReader::new(server_io),
+                server_out,
+                req,
+                None,
+            ));
+
+            let mut reader = BufReader::new(client_out);
+            let ok_raw = ipc::read_frame(&mut reader)
+                .await?
+                .ok_or("missing attach ok response")?;
+            let ok_resp: Response = serde_json::from_slice(&ok_raw)?;
+            assert_eq!(ok_resp.code, "ok");
+
+            let recv_ev = async |reader: &mut BufReader<tokio::io::DuplexStream>| -> Result<Option<AcpAttachEvent>, Box<dyn std::error::Error>> {
+                loop {
+                    let Some(raw) = tokio::time::timeout(
+                        Duration::from_secs(5),
+                        ipc::read_frame(reader),
+                    )
+                    .await
+                    .map_err(|_| "timed out reading attach frame")??
+                    else {
+                        return Ok(None);
+                    };
+                    let f: AttachFrame = serde_json::from_slice(&raw)?;
+                    if f.kind == "detach" {
+                        return Ok(None);
+                    }
+                    if f.kind == "acp_event" {
+                        return Ok(Some(serde_json::from_slice::<AcpAttachEvent>(&f.data)?));
+                    }
+                }
+            };
+            while let Some(ev) = recv_ev(&mut reader).await? {
+                if matches!(ev, AcpAttachEvent::ReplayEnd { .. }) {
+                    break;
+                }
+            }
+            let begin = encode_acp_media_begin_frame(&AcpMediaBegin {
+                req_id: "wp-b1".into(),
+                upload_id: "wp-u1".into(),
+                mime_type: "image/png".into(),
+                byte_len: png.len() as u32,
+                sha256: png_sha.clone(),
+                name: "poison.png".into(),
+            })?;
+            ipc::write_frame(&mut client_in, &begin).await?;
+            let media_id = loop {
+                let Some(ev) = recv_ev(&mut reader).await? else {
+                    return Err("unexpected EOF waiting for begin MediaAck".into());
+                };
+                if let AcpAttachEvent::MediaAck { req_id, accepted, media_id, .. } = ev
+                    && req_id == "wp-b1"
+                {
+                    assert!(accepted);
+                    break media_id;
+                }
+            };
+            let chunk = encode_acp_media_chunk_frame(&AcpMediaChunk {
+                req_id: "wp-c1".into(),
+                upload_id: "wp-u1".into(),
+                seq: 0,
+                data_b64: base64_encode(&png),
+            })?;
+            ipc::write_frame(&mut client_in, &chunk).await?;
+            loop {
+                let Some(ev) = recv_ev(&mut reader).await? else {
+                    return Err("unexpected EOF waiting for chunk MediaAck".into());
+                };
+                if let AcpAttachEvent::MediaAck { req_id, accepted, .. } = ev
+                    && req_id == "wp-c1"
+                {
+                    assert!(accepted);
+                    break;
+                }
+            }
+            let end = encode_acp_media_end_frame(&AcpMediaEnd {
+                req_id: "wp-e1".into(),
+                upload_id: "wp-u1".into(),
+                media_id: media_id.clone(),
+                expected_chunks: 1,
+            })?;
+            ipc::write_frame(&mut client_in, &end).await?;
+            loop {
+                let Some(ev) = recv_ev(&mut reader).await? else {
+                    return Err("unexpected EOF waiting for end MediaAck".into());
+                };
+                if let AcpAttachEvent::MediaAck { req_id, accepted, .. } = ev
+                    && req_id == "wp-e1"
+                {
+                    assert!(accepted);
+                    break;
+                }
+            }
+            let blob_path = state_dir.join("acp-media").join(format!("{media_id}.img"));
+            assert!(blob_path.exists());
+
+            host.test_set_inject_next_write_error(Some(injected));
+            let prompt = encode_acp_prompt_frame(&AcpPromptSubmit {
+                req_id: "wp-p1".into(),
+                text: format!("trigger {label}"),
+                media_ids: vec![media_id.clone()],
+            })?;
+            ipc::write_frame(&mut client_in, &prompt).await?;
+
+            let mut saw_poison_ack = false;
+            while let Some(ev) = recv_ev(&mut reader).await? {
+                if let AcpAttachEvent::PromptAck {
+                    req_id,
+                    accepted,
+                    code,
+                    ..
+                } = ev
+                    && req_id == "wp-p1"
+                {
+                    assert!(!accepted, "{label}");
+                    assert_eq!(code, "host_storage_unavailable", "{label}");
+                    saw_poison_ack = true;
+                }
+            }
+            assert!(
+                saw_poison_ack,
+                "{label}: wire attach client MUST receive PromptAck(host_storage_unavailable) before disconnect"
+            );
+            tokio::time::timeout(Duration::from_secs(3), srv_task).await??;
+            assert!(host.is_poisoned(), "{label}: host MUST be poisoned");
+            if expect_retained {
+                assert!(
+                    blob_path.exists(),
+                    "{label}: Uncertain blob MUST remain on disk after disconnect"
+                );
+                assert_eq!(host.test_spool_usage(), (1, png.len()), "{label}");
+            } else {
+                // Definite `StateWriteFailed`: wait for background delete drain -> unlinked & quota released!
+                let dl = Instant::now() + Duration::from_secs(3);
+                while (blob_path.exists() || host.test_spool_usage() != (0, 0))
+                    && Instant::now() < dl
+                {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                assert!(!blob_path.exists(), "{label}: definite write failure MUST unlink blob");
+                assert_eq!(host.test_spool_usage(), (0, 0), "{label}");
+            }
+            assert_eq!(host.test_closing_conns_len(), 0, "{label}: closing_conns must retire");
+            host.close().await;
+        }
+
+        // 3. Gate-2 R2 P1-1 + P1-2 + P2-1 + P2-9:
+        //    (a) Stalled media worker + raw socket EOF (NO `detach` frame) MUST enter
+        //        bounded `SPOOL_TEARDOWN_BUDGET` teardown, release `AttachGuard` so a
+        //        2nd attach succeeds (`code == "ok"`, NOT `attach_in_use`), and when the
+        //        late worker eventually finishes, reconcile its `.tmp.<id>`, release quota,
+        //        and retire `closing_conns` cleanly (`len == 0`)!
+        //    (b) Synchronized `recv_or_close_drain` timeout-boundary proof: BOTH pre-close
+        //        send and post-close send preserve 100% ownership with zero lost cleanup!
+        //    (c) Deterministic `GatedWriter` credit-exhaustion proof (`P2-9`): hold
+        //        2 outstanding credits behind a blocked socket write, send 3rd media
+        //        frame -> immediate `reason=decode_err` disconnect!
+        {
+            use crate::media_custody::{recv_or_close_drain, recv_or_close_drain_with_hook};
+            // (b) Synchronized timeout-boundary proof (`R3 P2-5`):
+            //     Inject `tx.send(77)` STRICTLY AFTER `timeout` fires `Err(Elapsed)`
+            //     and BEFORE `rx.close()`, proving the drain branch itself recovers `Some(77)`!
+            let (tx_mid, rx_mid) = tokio::sync::oneshot::channel::<u32>();
+            let recovered = recv_or_close_drain_with_hook(rx_mid, Duration::from_millis(5), || {
+                assert!(tx_mid.send(77).is_ok());
+            })
+            .await;
+            assert_eq!(
+                recovered,
+                Some(77),
+                "send accepted strictly between timeout expiry and rx.close() MUST be recovered by try_recv()"
+            );
+            let (tx_post, rx_post) = tokio::sync::oneshot::channel::<u32>();
+            assert_eq!(
+                recv_or_close_drain(rx_post, Duration::ZERO).await,
+                None,
+                "unanswered channel must close at timeout"
+            );
+            assert_eq!(
+                tx_post.send(99),
+                Err(99),
+                "late send after close() MUST return Err(val) so worker retains reconciliation ownership"
+            );
+
+            // (a) Stalled `media_begin_open` + raw socket EOF -> bounded teardown + reattach + late cleanup!
+            let tmp = tempfile::Builder::new().prefix("srv-eof-").tempdir_in("/tmp")?;
+            let mut cfg = HostConfig::for_session(tmp.path(), "srv-eof-stall")?;
+            cfg.mode = WireMode::Interactive;
+            cfg.interactive_backend = WireInteractiveBackend::Acp;
+            cfg.cmd = Some("true".to_owned());
+            cfg.selection = sanctuary_wire::Selection {
+                vendor: "fixture".to_owned(),
+                model: "fixture-model".to_owned(),
+                reasoning: "medium".to_owned(),
+            };
+            crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+            let state_dir = cfg.state_dir.clone();
+            let store = SessionStore::open(&state_dir)?;
+            let host = Host::new(cfg, store, None)?;
+            host.commit(|_, s| {
+                s.fence = Some(sanctuary_wire::WireFence::Open);
+                s.input_state = Some(sanctuary_wire::WireInputState::Idle);
+                Ok(())
+            })?;
+            let sink: Arc<dyn crate::structured::StructuredEventSink> = host.acp_transcript();
+            let mock = crate::structured::MockStructuredBackend::new(
+                1,
+                "mock-eof",
+                1,
+                Duration::ZERO,
+                Some(sink),
+            );
+            mock.set_supports_images(true);
+            let mock_dyn: Arc<dyn crate::structured::StructuredBackend> = mock;
+            host.lock().interactive = Some(crate::host::Interactive::Acp(mock_dyn));
+
+            let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
+            let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+            host.test_set_media_begin_barrier(entered_tx, release_rx);
+
+            let (mut client_in, server_in) = tokio::net::UnixStream::pair()?;
+            let (stream, _) =
+                ipc::peer_allowed(server_in, ipc::ListenAcl::Private)?.into_parts();
+            let (server_io, _) = tokio::io::split(stream);
+            let (client_out, server_out) = tokio::io::duplex(256 * 1024);
+            let req = Request {
+                op: "attach".into(),
+                execution: "srv-eof-stall".into(),
+                attach_rows: 24,
+                attach_cols: 80,
+                attach_acp_v2: true,
+                ..Request::default()
+            };
+            let srv_task = tokio::spawn(super::serve_attach_acp_inner(
+                Arc::clone(&host),
+                BufReader::new(server_io),
+                server_out,
+                req,
+                None,
+            ));
+            let mut r1 = BufReader::new(client_out);
+            let ok1: Response = serde_json::from_slice(
+                &ipc::read_frame(&mut r1).await?.ok_or("missing ok1")?,
+            )?;
+            assert_eq!(ok1.code, "ok");
+
+            let begin = encode_acp_media_begin_frame(&AcpMediaBegin {
+                req_id: "eof-b1".into(),
+                upload_id: "eof-u1".into(),
+                mime_type: "image/png".into(),
+                byte_len: png.len() as u32,
+                sha256: png_sha.clone(),
+                name: "stalled.png".into(),
+            })?;
+            ipc::write_frame(&mut client_in, &begin).await?;
+            // Wait until detached OS worker has created `.tmp.<id>` and is stalled!
+            entered_rx
+                .recv_timeout(Duration::from_secs(3))
+                .map_err(|_| "media_begin worker never reached barrier")?;
+            // Drop socket WITHOUT sending `detach` (raw EOF while media worker is stalled!)
+            drop(client_in);
+            drop(r1);
+            // Server MUST exit within bounded `SPOOL_TEARDOWN_BUDGET` (~5s) and drop AttachGuard!
+            tokio::time::timeout(Duration::from_secs(8), srv_task).await??;
+
+            // 2nd attach MUST succeed IMMEDIATELY (`code == "ok"`, NOT `attach_in_use`)
+            // even while the 1st connection's late worker is STILL blocked!
+            let (mut c2_in, s2_in) = tokio::net::UnixStream::pair()?;
+            let (st2, _) = ipc::peer_allowed(s2_in, ipc::ListenAcl::Private)?.into_parts();
+            let (s2_io, _) = tokio::io::split(st2);
+            let (c2_out, s2_out) = tokio::io::duplex(256 * 1024);
+            // Also verify deterministic 3rd-credit disconnect (`P2-9`) using a blocked writer!
+            let block2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waker2 = Arc::new(std::sync::Mutex::new(None));
+            let (stalled2_tx, mut stalled2_rx) = tokio::sync::watch::channel(false);
+            struct BlockableDuplex {
+                inner: tokio::io::DuplexStream,
+                block: Arc<std::sync::atomic::AtomicBool>,
+                stalled_tx: tokio::sync::watch::Sender<bool>,
+                waker: Arc<std::sync::Mutex<Option<std::task::Waker>>>,
+            }
+            impl tokio::io::AsyncWrite for BlockableDuplex {
+                fn poll_write(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                    buf: &[u8],
+                ) -> std::task::Poll<std::io::Result<usize>> {
+                    if self.block.load(std::sync::atomic::Ordering::Acquire) {
+                        if let Ok(mut w) = self.waker.lock() {
+                            *w = Some(cx.waker().clone());
+                        }
+                        let _ = self.stalled_tx.send(true);
+                        return std::task::Poll::Pending;
+                    }
+                    std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+                }
+                fn poll_flush(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+                }
+                fn poll_shutdown(
+                    mut self: std::pin::Pin<&mut Self>,
+                    cx: &mut std::task::Context<'_>,
+                ) -> std::task::Poll<std::io::Result<()>> {
+                    std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+                }
+            }
+            let gated2 = BlockableDuplex {
+                inner: s2_out,
+                block: Arc::clone(&block2),
+                stalled_tx: stalled2_tx,
+                waker: Arc::clone(&waker2),
+            };
+            let req2 = Request {
+                op: "attach".into(),
+                execution: "srv-eof-stall".into(),
+                attach_rows: 24,
+                attach_cols: 80,
+                attach_acp_v2: true,
+                ..Request::default()
+            };
+            let srv_task2 = tokio::spawn(super::serve_attach_acp_inner(
+                Arc::clone(&host),
+                BufReader::new(s2_io),
+                gated2,
+                req2,
+                None,
+            ));
+            let mut r2 = BufReader::new(c2_out);
+            let ok2: Response = serde_json::from_slice(
+                &ipc::read_frame(&mut r2).await?.ok_or("missing ok2")?,
+            )?;
+            assert_eq!(ok2.code, "ok", "reattach after stalled-worker EOF MUST succeed");
+            // Drain ALL initial handshake frames (`ReplayEnd`, `Capabilities`, `QueueSnapshot`)
+            // while unblocked so `block2` stalls strictly on `ab1`'s `MediaAck` (`R3 P2-7`)!
+            let mut saw_r2 = false;
+            let mut saw_c2 = false;
+            loop {
+                let raw = ipc::read_frame(&mut r2).await?.ok_or("eof2")?;
+                let f: AttachFrame = serde_json::from_slice(&raw)?;
+                if f.kind == "acp_event" {
+                    match serde_json::from_slice::<AcpAttachEvent>(&f.data)? {
+                        AcpAttachEvent::ReplayEnd { .. } => saw_r2 = true,
+                        AcpAttachEvent::Capabilities { .. } if saw_r2 => saw_c2 = true,
+                        AcpAttachEvent::QueueSnapshot { .. } if saw_r2 && saw_c2 => break,
+                        _ => {}
+                    }
+                }
+            }
+            // Now unblock conn 1's late stalled worker -> MUST reconcile its `.tmp.<id>`,
+            // release quota to (0, 0), AND retire `closing_conns` cleanly!
+            let _ = release_tx.send(());
+            let clean_dl = Instant::now() + Duration::from_secs(3);
+            while (host.test_spool_usage() != (0, 0) || host.test_closing_conns_len() != 0)
+                && Instant::now() < clean_dl
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                host.test_spool_usage(),
+                (0, 0),
+                "late stalled Begin worker MUST clean up its temp file & release quota"
+            );
+            assert_eq!(
+                host.test_closing_conns_len(),
+                0,
+                "closing_conns MUST drop to 0 once late worker finishes"
+            );
+            let leftovers: Vec<_> = std::fs::read_dir(state_dir.join("acp-media"))?
+                .filter_map(|e| e.ok())
+                .collect();
+            assert!(leftovers.is_empty(), "zero leftover temp files expected: {leftovers:?}");
+
+            // (c) Zero-sleep deterministic `BlockableDuplex` credit-exhaustion proof (`R3 P2-7`):
+            //     Initial handshake frames are drained; block outbound writes -> send `ab1` ->
+            //     synchronize via `stalled2_rx` on `ab1`'s `MediaAck` holding credit #1 ->
+            //     send `ab2` (holds credit #2) + `ab3` (trips credit cap!) -> keep writer
+            //     blocked until `host.log` confirms `reason=decode_err` -> ONLY THEN unblock!
+            let log_before_c2 = std::fs::read_to_string(state_dir.join("host.log"))?;
+            block2.store(true, std::sync::atomic::Ordering::Release);
+            let ab1 = sanctuary_wire::encode_acp_media_abort_frame(&sanctuary_wire::AcpMediaAbort {
+                req_id: "g-ab-1".into(),
+                upload_id: "g-u-1".into(),
+            })?;
+            ipc::write_frame(&mut c2_in, &ab1).await?;
+            tokio::time::timeout(Duration::from_secs(2), stalled2_rx.wait_for(|&v| v)).await??;
+            // Credit #1 is now GUARANTEED held inside blocked `writer_task` on `ab1`'s MediaAck!
+            let ab2 = sanctuary_wire::encode_acp_media_abort_frame(&sanctuary_wire::AcpMediaAbort {
+                req_id: "g-ab-2".into(),
+                upload_id: "g-u-2".into(),
+            })?;
+            let ab3 = sanctuary_wire::encode_acp_media_abort_frame(&sanctuary_wire::AcpMediaAbort {
+                req_id: "g-ab-3".into(),
+                upload_id: "g-u-3".into(),
+            })?;
+            ipc::write_frame(&mut c2_in, &ab2).await?;
+            ipc::write_frame(&mut c2_in, &ab3).await?;
+            // Keep writer BLOCKED until server records `reason=decode_err` (zero timing sleeps!)
+            let cred_dl = Instant::now() + Duration::from_secs(3);
+            let mut saw_decode_err = false;
+            while Instant::now() < cred_dl {
+                let log_now = std::fs::read_to_string(state_dir.join("host.log"))?;
+                if log_now[log_before_c2.len()..].contains("reason=decode_err") {
+                    saw_decode_err = true;
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(
+                saw_decode_err,
+                "3rd unacked media credit MUST log reason=decode_err while writer remains blocked"
+            );
+            block2.store(false, std::sync::atomic::Ordering::Release);
+            if let Ok(mut w) = waker2.lock()
+                && let Some(wk) = w.take()
+            {
+                wk.wake();
+            }
+            tokio::time::timeout(Duration::from_secs(3), srv_task2).await??;
+            assert_eq!(host.test_closing_conns_len(), 0);
+
+            // (d) Gate-2 R3 P2-1: Half-close EOF while `media_abort` is completing MUST flush
+            //     the correlated `MediaAck` to the readable peer before closing!
+            let (mut c3_in, s3_in) = tokio::net::UnixStream::pair()?;
+            let (st3, _) = ipc::peer_allowed(s3_in, ipc::ListenAcl::Private)?.into_parts();
+            let (s3_io, _) = tokio::io::split(st3);
+            let (c3_out, s3_out) = tokio::io::duplex(256 * 1024);
+            let req3 = Request {
+                op: "attach".into(),
+                execution: "srv-eof-stall".into(),
+                attach_rows: 24,
+                attach_cols: 80,
+                attach_acp_v2: true,
+                ..Request::default()
+            };
+            let srv_task3 = tokio::spawn(super::serve_attach_acp_inner(
+                Arc::clone(&host),
+                BufReader::new(s3_io),
+                s3_out,
+                req3,
+                None,
+            ));
+            let mut r3 = BufReader::new(c3_out);
+            let ok3: Response = serde_json::from_slice(
+                &ipc::read_frame(&mut r3).await?.ok_or("missing ok3")?,
+            )?;
+            assert_eq!(ok3.code, "ok");
+            let ab_hc = sanctuary_wire::encode_acp_media_abort_frame(&sanctuary_wire::AcpMediaAbort {
+                req_id: "hc-ab-1".into(),
+                upload_id: "hc-u-1".into(),
+            })?;
+            ipc::write_frame(&mut c3_in, &ab_hc).await?;
+            // Immediately half-close client write half while keeping read half open!
+            drop(c3_in);
+            let mut saw_hc_ack = false;
+            let hc_dl = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < hc_dl {
+                match tokio::time::timeout_at(hc_dl.into(), ipc::read_frame(&mut r3)).await?? {
+                    None => break,
+                    Some(raw) => {
+                        let f: AttachFrame = serde_json::from_slice(&raw)?;
+                        if f.kind == "acp_event"
+                            && let AcpAttachEvent::MediaAck { req_id, phase, accepted, .. } =
+                                serde_json::from_slice::<AcpAttachEvent>(&f.data)?
+                            && req_id == "hc-ab-1"
+                        {
+                            assert_eq!(phase, "abort");
+                            assert!(accepted);
+                            saw_hc_ack = true;
+                        }
+                    }
+                }
+            }
+            assert!(
+                saw_hc_ack,
+                "half-close EOF during in-flight media_abort MUST flush correlated MediaAck before closing (R3 P2-1)"
+            );
+            tokio::time::timeout(Duration::from_secs(3), srv_task3).await??;
+            assert_eq!(host.test_closing_conns_len(), 0);
+            host.close().await;
+        }
         Ok(())
     }
 }

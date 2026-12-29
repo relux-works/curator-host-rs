@@ -1844,43 +1844,93 @@ async fn lock_seat_for_up(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BackendCompatIntent {
+    TargetedRestart { will_stop: bool },
+    DirectStart,
+    DirectFreshStart,
+}
+
+/// Shared action-aware backend compatibility & recovery preflight (`HS-ACP-001`,
+/// `HS-ACP-004`, `HS-ACP-013` Gate-2 P2-5). Distinguishes targeted restart/switch
+/// (which refuses `acp_inflight` and non-resumable latches across all backends)
+/// from direct startup / `--fresh` (which preserves same-backend ACP recovery
+/// with `acp_inflight` or media quarantine while failing closed on cross-backend
+/// transitions in both directions).
+pub(crate) fn check_state_backend_compat(
+    target_mode: &str,
+    target_backend: &str,
+    state: &State,
+    intent: BackendCompatIntent,
+) -> Result<(), (&'static str, String)> {
+    let target_is_acp = target_mode != LAUNCH_MODE_HEADLESS && target_backend == "acp";
+    match intent {
+        BackendCompatIntent::TargetedRestart { will_stop } => {
+            if state.acp_inflight.is_some() {
+                return Err((
+                    "reconciliation_required",
+                    "unresolved acp_inflight turn blocks restarting or switching seat".to_owned(),
+                ));
+            }
+            if !target_is_acp && sanctuary_wire::state_has_acp_media(state) {
+                return Err((
+                    "reconciliation_required",
+                    "queued ACP image attachments or unresolved media quarantine block switching away from acp backend".to_owned(),
+                ));
+            }
+            if target_is_acp
+                && (state.pending_pty_submit.is_some() || !state.pending_pty_submits.is_empty())
+            {
+                return Err((
+                    "reconciliation_required",
+                    "unresolved pending_pty_submit blocks switching to acp backend".to_owned(),
+                ));
+            }
+            if target_is_acp
+                && (will_stop || state.stop_requested)
+                && !crate::host::is_stop_resumable(state)
+                && !crate::host::is_acp_media_quarantine_stop_resumable(state)
+            {
+                return Err((
+                    "reconciliation_required",
+                    "non-resumable security or fence latch blocks ACP restart/resume".to_owned(),
+                ));
+            }
+        }
+        BackendCompatIntent::DirectStart | BackendCompatIntent::DirectFreshStart => {
+            if !target_is_acp
+                && (state.acp_inflight.is_some() || sanctuary_wire::state_has_acp_media(state))
+            {
+                return Err((
+                    "reconciliation_required",
+                    "unresolved acp_inflight turn, queued ACP images, or media quarantine block starting non-acp backend".to_owned(),
+                ));
+            }
+            if target_is_acp
+                && (state.pending_pty_submit.is_some() || !state.pending_pty_submits.is_empty())
+            {
+                return Err((
+                    "reconciliation_required",
+                    "unresolved pending_pty_submit blocks starting acp backend".to_owned(),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn check_state_cross_backend(
     target_mode: &str,
     target_backend: &str,
     state: &State,
     will_stop: bool,
 ) -> Result<(), (&'static str, String)> {
-    // ANY unresolved `acp_inflight` turn blocks targeted restart/switch —
-    // INCLUDING same-backend `acp -> acp`, because `resume_stopped_state`
-    // refuses to clear `stop_requested` alongside `acp_inflight` (`HS-ACP-001`).
-    if state.acp_inflight.is_some() {
-        return Err((
-            "reconciliation_required",
-            "unresolved acp_inflight turn blocks restarting or switching seat".to_owned(),
-        ));
-    }
-    let target_is_acp = target_mode != LAUNCH_MODE_HEADLESS && target_backend == "acp";
-    if target_is_acp
-        && (state.pending_pty_submit.is_some() || !state.pending_pty_submits.is_empty())
-    {
-        return Err((
-            "reconciliation_required",
-            "unresolved pending_pty_submit blocks switching to acp backend".to_owned(),
-        ));
-    }
-    // Stopping a seat for an ACP replacement persists `stop_requested = true`,
-    // which the new ACP host can clear ONLY if `is_stop_resumable(state)` holds;
-    // refusing upfront preserves security and unknown-fence latches (`HS-ACP-001`).
-    if target_is_acp
-        && (will_stop || state.stop_requested)
-        && !crate::host::is_stop_resumable(state)
-    {
-        return Err((
-            "reconciliation_required",
-            "non-resumable security or fence latch blocks ACP restart/resume".to_owned(),
-        ));
-    }
-    Ok(())
+    check_state_backend_compat(
+        target_mode,
+        target_backend,
+        state,
+        BackendCompatIntent::TargetedRestart { will_stop },
+    )
 }
 
 /// Preflights live or inactive persisted state before stopping, resetting

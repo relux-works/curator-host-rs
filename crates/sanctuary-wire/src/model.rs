@@ -268,6 +268,8 @@ pub struct State {
     pub acp_session_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub acp_inflight: Option<AcpInflightTurn>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub acp_media_quarantined_reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub goal: Option<GoalStatus>,
     #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
@@ -421,6 +423,8 @@ pub struct InteractiveQueueItem {
     pub coalesced_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub internal_origin: Option<InternalNoticeOrigin>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<AcpImageAttachment>,
 }
 
 /// Host-enforced opt-in exclusive consumer lease for stateless `exec-loop`
@@ -1217,8 +1221,202 @@ pub const MAX_ACP_MODEL_ID_BYTES: usize = 128;
 pub const MAX_ACP_ATTACH_EVENT_BYTES: usize = 32_768;
 /// Maximum UTF-8 byte length per chunk when splitting long ACP text events.
 pub const MAX_ACP_TEXT_CHUNK_BYTES: usize = 16_384;
-/// Maximum serialized UTF-8 JSON size of a `PromptAck` / `SetModelAck` event (`HS-ACP-008`).
+/// Maximum serialized UTF-8 JSON size of a `PromptAck` / `SetModelAck` / `MediaAck` event (`HS-ACP-008`, `HS-ACP-013`).
 pub const MAX_ACP_PROMPT_ACK_JSON_BYTES: usize = 1024;
+/// Maximum raw byte size of one attached image (`4 MiB`, `HS-ACP-013`).
+pub const MAX_ACP_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum number of images attached to one ACP human prompt (`HS-ACP-013`).
+pub const MAX_ACP_TURN_IMAGES: usize = 4;
+/// Maximum aggregate raw image bytes per ACP human prompt (`8 MiB`, `HS-ACP-013`).
+pub const MAX_ACP_TURN_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+/// Maximum concurrent spool files per seat across all ownership states (`HS-ACP-013`).
+pub const MAX_ACP_SEAT_SPOOL_FILES: usize = 16;
+/// Maximum aggregate spool bytes per seat across all ownership states (`16 MiB`, `HS-ACP-013`).
+pub const MAX_ACP_SEAT_SPOOL_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum decoded byte size per `media_chunk` frame (`24 KiB` raw -> `<= 44 KiB` framed, `HS-ACP-013`).
+pub const MAX_ACP_MEDIA_CHUNK_BYTES: usize = 24 * 1024;
+/// Maximum UTF-8 byte length of a sanitized attachment display basename (`HS-ACP-013`).
+pub const MAX_ACP_ATTACHMENT_NAME_BYTES: usize = 64;
+/// Maximum byte length of a persisted `acp_media_quarantined_reason` (`HS-ACP-013`).
+pub const MAX_ACP_MEDIA_QUARANTINE_REASON_BYTES: usize = 128;
+/// Prefix bytes captured during streaming upload for authoritative magic sniffing (`HS-ACP-013`).
+pub const MEDIA_MAGIC_PREFIX_BYTES: usize = 32;
+/// Maximum byte length of an ACP media `upload_id` (`HS-ACP-013`).
+pub const MAX_ACP_UPLOAD_ID_BYTES: usize = 64;
+
+/// Validates an ACP media `upload_id` (`1..=64` ASCII `[A-Za-z0-9._-]`, `HS-ACP-013`).
+pub fn validate_acp_upload_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty()
+        || id.len() > MAX_ACP_UPLOAD_ID_BYTES
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("invalid_attachment");
+    }
+    Ok(())
+}
+
+/// Validates a daemon-minted 128-bit lowercase hex `media_id` (`HS-ACP-013`).
+pub fn validate_acp_media_id(id: &str) -> Result<(), &'static str> {
+    if id.len() != 32 || !id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("invalid_attachment");
+    }
+    Ok(())
+}
+
+/// Validates the closed allowlist of ACP image MIME types (`HS-ACP-013`).
+pub fn validate_acp_image_mime(mime: &str) -> Result<&'static str, &'static str> {
+    match mime {
+        "image/png" => Ok("image/png"),
+        "image/jpeg" => Ok("image/jpeg"),
+        "image/webp" => Ok("image/webp"),
+        "image/gif" => Ok("image/gif"),
+        _ => Err("unsupported_media_type"),
+    }
+}
+
+/// Validates a lowercase 64-hex SHA-256 digest (`HS-ACP-013`).
+pub fn validate_sha256_hex(hex_str: &str) -> Result<(), &'static str> {
+    if hex_str.len() != 64
+        || !hex_str
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err("invalid_attachment");
+    }
+    Ok(())
+}
+
+/// Authoritative magic-byte sniffer for the closed ACP image MIME allowlist (`HS-ACP-013`).
+/// Requires minimum header framing so truncated magic prefixes are rejected cleanly:
+/// - PNG: `>= 24 B`, `\x89PNG\r\n\x1a\n` + `00 00 00 0D IHDR`
+/// - JPEG: `>= 4 B`, `FF D8 FF` + valid JPEG marker (`>= 0xC0 && != 0xFF`)
+/// - WebP: `>= 16 B`, `RIFF` + LE size `>= 8` + `WEBP` + `VP8 ` | `VP8L` | `VP8X`
+/// - GIF: `>= 13 B`, `GIF87a` | `GIF89a` + 7-byte logical screen descriptor
+pub fn sniff_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 24
+        && &bytes[0..8] == b"\x89PNG\r\n\x1a\n"
+        && &bytes[8..16] == b"\x00\x00\x00\x0dIHDR"
+    {
+        return Some("image/png");
+    }
+    if bytes.len() >= 4
+        && bytes[0] == 0xFF
+        && bytes[1] == 0xD8
+        && bytes[2] == 0xFF
+        && bytes[3] >= 0xC0
+        && bytes[3] != 0xFF
+    {
+        return Some("image/jpeg");
+    }
+    if bytes.len() >= 16
+        && &bytes[0..4] == b"RIFF"
+        && u32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) >= 8
+        && &bytes[8..12] == b"WEBP"
+        && matches!(&bytes[12..16], b"VP8 " | b"VP8L" | b"VP8X")
+    {
+        return Some("image/webp");
+    }
+    if bytes.len() >= 13 && (&bytes[0..6] == b"GIF87a" || &bytes[0..6] == b"GIF89a") {
+        return Some("image/gif");
+    }
+    None
+}
+
+/// Validates a persisted or transmitted attachment display basename (`1..=64` UTF-8 B,
+/// zero path separators, NUL, ASCII controls, C1, or Unicode bidi controls, `HS-ACP-013`).
+pub fn validate_acp_attachment_name(name: &str) -> Result<(), &'static str> {
+    if name.is_empty()
+        || name.len() > MAX_ACP_ATTACHMENT_NAME_BYTES
+        || name.trim() != name
+        || name.contains('/')
+        || name.contains('\\')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || crate::sanitize_terminal_text(name, true) != name
+    {
+        return Err("invalid_attachment");
+    }
+    Ok(())
+}
+
+/// Computes lowercase 64-hex SHA-256 of `bytes` (`HS-ACP-013`).
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    hex::encode(Sha256::digest(bytes))
+}
+
+/// Encodes `bytes` as standard padded RFC 4648 base64 (`HS-ACP-013`).
+pub fn base64_encode(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    base64::engine::general_purpose::STANDARD.encode(bytes)
+}
+
+/// Extracts a sanitized basename (`<= 64` UTF-8 bytes) suitable for terminal display
+/// and JSON metadata (never used as a filesystem path; falls back to `"image"`).
+pub fn sanitize_acp_attachment_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let cleaned = crate::sanitize_terminal_text(base, true);
+    let compact: String = cleaned
+        .chars()
+        .filter(|&c| c != '/' && c != '\\' && !c.is_control())
+        .collect();
+    let trimmed = compact.trim();
+    let bounded = truncate_utf8_bytes(trimmed, MAX_ACP_ATTACHMENT_NAME_BYTES).trim();
+    if bounded.is_empty() {
+        "image".to_owned()
+    } else {
+        bounded.to_owned()
+    }
+}
+
+/// Validates a persisted `State.acp_media_quarantined_reason` (`HS-ACP-013`).
+pub fn validate_acp_media_quarantine_reason(reason: &str) -> Result<(), &'static str> {
+    if reason.is_empty()
+        || reason.len() > MAX_ACP_MEDIA_QUARANTINE_REASON_BYTES
+        || reason.trim() != reason
+        || !reason.bytes().all(|b| (0x20..=0x7e).contains(&b))
+    {
+        return Err("state_corrupt");
+    }
+    Ok(())
+}
+
+/// Returns `true` iff `state` carries any queued ACP image attachments or an
+/// active persisted media quarantine reason (requiring `state.version == 5`, `HS-ACP-013`).
+pub fn state_has_acp_media(state: &State) -> bool {
+    state
+        .pending_interactive
+        .iter()
+        .any(|item| !item.attachments.is_empty())
+        || !state.acp_media_quarantined_reason.is_empty()
+}
+
+/// Projects `state` for Tier-1 (`wait`/`drain`) and legacy v1 (`!acp_v2`) attach
+/// responses by stripping attachment metadata from all queued interactive items (`HS-ACP-013`).
+pub fn strip_pending_attachments(mut state: State) -> State {
+    if state
+        .pending_interactive
+        .iter()
+        .any(|item| !item.attachments.is_empty())
+    {
+        for item in state.pending_interactive.make_mut() {
+            item.attachments.clear();
+        }
+    }
+    state.acp_media_quarantined_reason.clear();
+    state
+}
+
+/// Exact serialized Go-JSON byte accounting for an item's nonempty `attachments`
+/// array including `"attachments":`, brackets, commas, indentation, and escaping (`HS-ACP-013`).
+pub fn interactive_attachment_accounting_bytes(attachments: &[AcpImageAttachment]) -> usize {
+    if attachments.is_empty() {
+        return 0;
+    }
+    let arr_len = to_go_json_pretty(attachments).map_or(usize::MAX, |s| s.len());
+    arr_len.saturating_add(r#","attachments":"#.len())
+}
 
 /// Validates an ACP `sessionId` (`1..=256` bytes, zero ASCII control bytes `< 0x20` or `0x7f`).
 pub fn validate_acp_session_id(id: &str) -> Result<(), &'static str> {
@@ -1348,13 +1546,85 @@ pub struct QueuedPromptPreview {
     pub urgent: bool,
 }
 
+/// Persisted metadata reference for one spooled image attachment (`HS-ACP-013`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpImageAttachment {
+    pub media_id: String,
+    pub mime_type: String,
+    pub byte_len: u32,
+    pub sha256: String,
+    pub name: String,
+}
+
+/// Lightweight v2 transcript summary attached to `AcpAttachEvent::TurnStart` (`HS-ACP-013`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AcpAttachmentSummary {
+    pub name: String,
+    pub mime_type: String,
+    pub byte_len: u32,
+}
+
+impl From<&AcpImageAttachment> for AcpAttachmentSummary {
+    fn from(att: &AcpImageAttachment) -> Self {
+        Self {
+            name: att.name.clone(),
+            mime_type: att.mime_type.clone(),
+            byte_len: att.byte_len,
+        }
+    }
+}
+
 /// Structured client->host prompt submission payload carried inside
-/// `AttachFrame { kind: "prompt", data: <UTF-8 JSON> }` (`HS-ACP-008`).
+/// `AttachFrame { kind: "prompt", data: <UTF-8 JSON> }` (`HS-ACP-008`, `HS-ACP-013`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AcpPromptSubmit {
     pub req_id: String,
     pub text: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub media_ids: Vec<String>,
+}
+
+/// Structured client->host `media_begin` upload request (`HS-ACP-013`, v2-only).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpMediaBegin {
+    pub req_id: String,
+    pub upload_id: String,
+    pub mime_type: String,
+    pub byte_len: u32,
+    pub sha256: String,
+    pub name: String,
+}
+
+/// Structured client->host `media_chunk` upload frame (`HS-ACP-013`, v2-only).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpMediaChunk {
+    pub req_id: String,
+    pub upload_id: String,
+    pub seq: u32,
+    pub data_b64: String,
+}
+
+/// Structured client->host `media_end` finalization frame (`HS-ACP-013`, v2-only).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpMediaEnd {
+    pub req_id: String,
+    pub upload_id: String,
+    pub media_id: String,
+    pub expected_chunks: u32,
+}
+
+/// Structured client->host `media_abort` frame scoped to one `upload_id` (`HS-ACP-013`, v2-only).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AcpMediaAbort {
+    pub req_id: String,
+    pub upload_id: String,
 }
 
 /// Structured client->host runtime model switch payload carried inside
@@ -1408,6 +1678,8 @@ pub enum AcpAttachEvent {
         text: String,
         #[serde(default, skip_serializing_if = "is_zero")]
         continuation: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        attachments: Vec<AcpAttachmentSummary>,
     },
     ThoughtChunk {
         seq: u64,
@@ -1481,12 +1753,35 @@ pub enum AcpAttachEvent {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         detail: String,
     },
-    /// Explicit v2 daemon capability advertisement (`DIR-264`), enabling safe
-    /// feature gating against both pre-DIR-259 v1 daemons and DIR-259 v2 daemons.
+    /// Explicit v2 daemon capability advertisement (`DIR-264`, `HS-ACP-013`), enabling safe
+    /// feature gating against both pre-DIR-259 v1 daemons and legacy v2 daemons.
     Capabilities {
         seq: u64,
         #[serde(default, skip_serializing_if = "is_zero")]
         supports_promote_queued: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        supports_image_attachments: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        agent_supports_images: bool,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        max_image_bytes: u32,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        max_turn_images: u8,
+        #[serde(default, skip_serializing_if = "is_zero")]
+        max_turn_image_bytes: u32,
+    },
+    /// Private per-request acknowledgement for `media_begin`/`chunk`/`end`/`abort` (`HS-ACP-013`, v2-only).
+    MediaAck {
+        seq: u64,
+        req_id: String,
+        upload_id: String,
+        phase: String,
+        accepted: bool,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        media_id: String,
+        code: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        detail: String,
     },
     /// Monotonically versioned waiting-queue preview (`DIR-264`, v2-only).
     QueueSnapshot {
@@ -1532,6 +1827,7 @@ impl AcpAttachEvent {
             | Self::UsageUpdate { seq, .. }
             | Self::SetModelAck { seq, .. }
             | Self::Capabilities { seq, .. }
+            | Self::MediaAck { seq, .. }
             | Self::QueueSnapshot { seq, .. }
             | Self::PromoteAck { seq, .. } => *seq,
         }
@@ -1553,6 +1849,7 @@ impl AcpAttachEvent {
             | Self::UsageUpdate { seq, .. }
             | Self::SetModelAck { seq, .. }
             | Self::Capabilities { seq, .. }
+            | Self::MediaAck { seq, .. }
             | Self::QueueSnapshot { seq, .. }
             | Self::PromoteAck { seq, .. } => *seq = next,
         }
@@ -1656,6 +1953,46 @@ impl AcpAttachEvent {
             max_detail /= 2;
         }
     }
+
+    /// Builds a `MediaAck` guaranteed to serialize within
+    /// `MAX_ACP_PROMPT_ACK_JSON_BYTES` (`1024 B`) even under worst-case escaping (`HS-ACP-013`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn media_ack(
+        seq: u64,
+        req_id: impl Into<String>,
+        upload_id: impl Into<String>,
+        phase: impl Into<String>,
+        accepted: bool,
+        media_id: impl Into<String>,
+        code: impl Into<String>,
+        detail: &str,
+    ) -> Self {
+        let req_id = truncate_utf8_bytes(&req_id.into(), MAX_ACP_REQ_ID_BYTES).to_owned();
+        let upload_id = truncate_utf8_bytes(&upload_id.into(), MAX_ACP_UPLOAD_ID_BYTES).to_owned();
+        let phase = truncate_utf8_bytes(&phase.into(), 16).to_owned();
+        let media_id = truncate_utf8_bytes(&media_id.into(), 64).to_owned();
+        let code = truncate_utf8_bytes(&code.into(), 64).to_owned();
+        let mut max_detail = detail.len().min(512);
+        loop {
+            let candidate = Self::MediaAck {
+                seq,
+                req_id: req_id.clone(),
+                upload_id: upload_id.clone(),
+                phase: phase.clone(),
+                accepted,
+                media_id: media_id.clone(),
+                code: code.clone(),
+                detail: truncate_utf8_bytes(detail, max_detail).to_owned(),
+            };
+            if serde_json::to_vec(&candidate)
+                .is_ok_and(|raw| raw.len() <= MAX_ACP_PROMPT_ACK_JSON_BYTES)
+                || max_detail == 0
+            {
+                return candidate;
+            }
+            max_detail /= 2;
+        }
+    }
 }
 
 /// Encodes one `AcpAttachEvent` into an `AttachFrame { kind: "acp_event" }`,
@@ -1680,13 +2017,151 @@ pub fn encode_acp_attach_frame(event: &AcpAttachEvent) -> Result<AttachFrame, &'
 }
 
 /// Encodes and preflights a client `AcpPromptSubmit` into an
-/// `AttachFrame { kind: "prompt" }`, enforcing `validate_acp_req_id` and the
-/// exact serialized JSON+Base64+newline `MAX_FRAME_BYTES` ceiling (`HS-ACP-008`).
+/// `AttachFrame { kind: "prompt" }`, enforcing `validate_acp_req_id`, optional
+/// `media_ids` bounds, and the exact serialized JSON+Base64+newline `MAX_FRAME_BYTES` ceiling (`HS-ACP-008`, `HS-ACP-013`).
 pub fn encode_acp_prompt_frame(submit: &AcpPromptSubmit) -> Result<AttachFrame, &'static str> {
     validate_acp_req_id(&submit.req_id)?;
+    if submit.media_ids.len() > MAX_ACP_TURN_IMAGES {
+        return Err("invalid_attachment");
+    }
+    for id in &submit.media_ids {
+        validate_acp_media_id(id)?;
+    }
     let payload = serde_json::to_vec(submit).map_err(|_| "invalid_frame")?;
     let frame = AttachFrame {
         kind: "prompt".to_owned(),
+        data: GoBytes::from(payload),
+        rows: 0,
+        cols: 0,
+    };
+    let wire = to_go_json(&frame).map_err(|_| "invalid_frame")?;
+    if wire.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(frame)
+}
+
+/// Encodes and preflights a client `AcpMediaBegin` into `AttachFrame { kind: "media_begin" }` (`HS-ACP-013`).
+pub fn encode_acp_media_begin_frame(begin: &AcpMediaBegin) -> Result<AttachFrame, &'static str> {
+    validate_acp_req_id(&begin.req_id)?;
+    validate_acp_upload_id(&begin.upload_id)?;
+    validate_acp_image_mime(&begin.mime_type)?;
+    if begin.byte_len == 0 || (begin.byte_len as usize) > MAX_ACP_IMAGE_BYTES {
+        return Err("attachment_too_large");
+    }
+    validate_sha256_hex(&begin.sha256)?;
+    validate_acp_attachment_name(&begin.name)?;
+    let payload = serde_json::to_vec(begin).map_err(|_| "invalid_frame")?;
+    let frame = AttachFrame {
+        kind: "media_begin".to_owned(),
+        data: GoBytes::from(payload),
+        rows: 0,
+        cols: 0,
+    };
+    let wire = to_go_json(&frame).map_err(|_| "invalid_frame")?;
+    if wire.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(frame)
+}
+
+/// Maximum base64-encoded length of one `24 KiB` raw chunk (`ceil(24576 / 3) * 4 = 32768`).
+pub const MAX_ACP_MEDIA_CHUNK_B64_BYTES: usize = MAX_ACP_MEDIA_CHUNK_BYTES.div_ceil(3) * 4;
+
+/// Validates strict standard base64 alphabet and padding (`[A-Za-z0-9+/]`,
+/// length multiple of 4, at most 2 trailing `'='`) BEFORE any JSON
+/// serialization or decode allocation so non-base64 escaping can never blow up
+/// wire frame bounds (`HS-ACP-013` Gate-2 P2-3).
+pub fn validate_standard_base64_str(s: &str) -> Result<(), &'static str> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return Err("invalid_attachment");
+    }
+    let pad = if bytes.ends_with(b"==") {
+        2
+    } else if bytes.ends_with(b"=") {
+        1
+    } else {
+        0
+    };
+    let data_len = bytes.len() - pad;
+    if data_len == 0 {
+        return Err("invalid_attachment");
+    }
+    if !bytes[..data_len]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'+' || *b == b'/')
+    {
+        return Err("invalid_attachment");
+    }
+    Ok(())
+}
+
+/// Encodes and preflights a client `AcpMediaChunk` into `AttachFrame { kind: "media_chunk" }` (`HS-ACP-013`).
+pub fn encode_acp_media_chunk_frame(chunk: &AcpMediaChunk) -> Result<AttachFrame, &'static str> {
+    validate_acp_req_id(&chunk.req_id)?;
+    validate_acp_upload_id(&chunk.upload_id)?;
+    if chunk.data_b64.len() > MAX_ACP_MEDIA_CHUNK_B64_BYTES {
+        return Err("invalid_attachment");
+    }
+    validate_standard_base64_str(&chunk.data_b64)?;
+    // Every field is now proven pure unescaped ASCII (`[A-Za-z0-9._+/=-]`), so
+    // the exact upper bound on serialized inner JSON + base64 outer AttachFrame
+    // + `\n` is known BEFORE allocating either serialized buffer!
+    let max_inner_json = 96usize
+        .saturating_add(chunk.req_id.len())
+        .saturating_add(chunk.upload_id.len())
+        .saturating_add(10)
+        .saturating_add(chunk.data_b64.len());
+    let max_outer_wire = 64usize
+        .saturating_add(max_inner_json.div_ceil(3).saturating_mul(4))
+        .saturating_add(1);
+    if max_outer_wire > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    let payload = serde_json::to_vec(chunk).map_err(|_| "invalid_frame")?;
+    let frame = AttachFrame {
+        kind: "media_chunk".to_owned(),
+        data: GoBytes::from(payload),
+        rows: 0,
+        cols: 0,
+    };
+    let wire = to_go_json(&frame).map_err(|_| "invalid_frame")?;
+    if wire.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(frame)
+}
+
+/// Encodes and preflights a client `AcpMediaEnd` into `AttachFrame { kind: "media_end" }` (`HS-ACP-013`).
+pub fn encode_acp_media_end_frame(end: &AcpMediaEnd) -> Result<AttachFrame, &'static str> {
+    validate_acp_req_id(&end.req_id)?;
+    validate_acp_upload_id(&end.upload_id)?;
+    validate_acp_media_id(&end.media_id)?;
+    if end.expected_chunks == 0 {
+        return Err("invalid_attachment");
+    }
+    let payload = serde_json::to_vec(end).map_err(|_| "invalid_frame")?;
+    let frame = AttachFrame {
+        kind: "media_end".to_owned(),
+        data: GoBytes::from(payload),
+        rows: 0,
+        cols: 0,
+    };
+    let wire = to_go_json(&frame).map_err(|_| "invalid_frame")?;
+    if wire.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err("frame_too_large");
+    }
+    Ok(frame)
+}
+
+/// Encodes and preflights a client `AcpMediaAbort` into `AttachFrame { kind: "media_abort" }` (`HS-ACP-013`).
+pub fn encode_acp_media_abort_frame(abort: &AcpMediaAbort) -> Result<AttachFrame, &'static str> {
+    validate_acp_req_id(&abort.req_id)?;
+    validate_acp_upload_id(&abort.upload_id)?;
+    let payload = serde_json::to_vec(abort).map_err(|_| "invalid_frame")?;
+    let frame = AttachFrame {
+        kind: "media_abort".to_owned(),
         data: GoBytes::from(payload),
         rows: 0,
         cols: 0,
@@ -1844,6 +2319,139 @@ mod tests {
             )
             .is_err()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn hs_acp_013_magic_sniffing_validators_framing_and_accounting() -> Result<(), Box<dyn std::error::Error>> {
+        use base64::Engine as _;
+
+        // Valid minimal PNG (24 B: 8 B sig + 4 B IHDR len=13 + 4 B IHDR + 8 B payload)
+        let mut png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
+        png.extend_from_slice(&[0u8; 8]);
+        assert_eq!(sniff_image_mime(&png), Some("image/png"));
+        // Truncated 8 B PNG signature MUST fail
+        assert_eq!(sniff_image_mime(b"\x89PNG\r\n\x1a\n"), None);
+        // Wrong IHDR length MUST fail
+        let mut bad_png = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0cIHDR"[..]);
+        bad_png.extend_from_slice(&[0u8; 8]);
+        assert_eq!(sniff_image_mime(&bad_png), None);
+
+        // Valid JPEG vs truncated / invalid marker
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xE0]), Some("image/jpeg"));
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF]), None);
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0xFF]), None);
+        assert_eq!(sniff_image_mime(&[0xFF, 0xD8, 0xFF, 0x00]), None);
+
+        // Valid WebP (VP8 / VP8L / VP8X) vs truncated / zero RIFF size / bad FourCC
+        for fourcc in [b"VP8 ", b"VP8L", b"VP8X"] {
+            let mut webp = Vec::from(&b"RIFF"[..]);
+            webp.extend_from_slice(&12u32.to_le_bytes());
+            webp.extend_from_slice(b"WEBP");
+            webp.extend_from_slice(fourcc);
+            assert_eq!(sniff_image_mime(&webp), Some("image/webp"));
+        }
+        assert_eq!(sniff_image_mime(b"RIFF\x0c\x00\x00\x00WEBP"), None);
+        assert_eq!(sniff_image_mime(b"RIFF\x04\x00\x00\x00WEBPVP8 "), None);
+        assert_eq!(sniff_image_mime(b"RIFF\x0c\x00\x00\x00WEBPEVIL"), None);
+
+        // Valid GIF87a/GIF89a (13 B) vs truncated 6 B
+        let mut gif89 = Vec::from(&b"GIF89a"[..]);
+        gif89.extend_from_slice(&[0u8; 7]);
+        assert_eq!(sniff_image_mime(&gif89), Some("image/gif"));
+        let mut gif87 = Vec::from(&b"GIF87a"[..]);
+        gif87.extend_from_slice(&[0u8; 7]);
+        assert_eq!(sniff_image_mime(&gif87), Some("image/gif"));
+        assert_eq!(sniff_image_mime(b"GIF89a"), None);
+        assert_eq!(sniff_image_mime(b"<html>not an image</html>"), None);
+
+        // Validators
+        assert!(validate_acp_upload_id("up-1.a_Z").is_ok());
+        assert!(validate_acp_upload_id("").is_err());
+        assert!(validate_acp_upload_id(&"a".repeat(65)).is_err());
+        assert!(validate_acp_upload_id("bad id").is_err());
+        assert!(validate_acp_media_id(&"a".repeat(32)).is_ok());
+        assert!(validate_acp_media_id(&"A".repeat(32)).is_err());
+        assert!(validate_acp_media_id("short").is_err());
+        assert!(validate_sha256_hex(&"0".repeat(64)).is_ok());
+        assert!(validate_sha256_hex(&"G".repeat(64)).is_err());
+        assert!(validate_acp_image_mime("image/png").is_ok());
+        assert!(validate_acp_image_mime("image/svg+xml").is_err());
+        assert_eq!(
+            sanitize_acp_attachment_name("/tmp/evil\x1b[31m/\u{202e}pic.png"),
+            "pic.png"
+        );
+        assert_eq!(sanitize_acp_attachment_name("///"), "image");
+        assert!(validate_acp_attachment_name("pic.png").is_ok());
+        assert!(validate_acp_attachment_name("../pic.png").is_err());
+        assert!(validate_acp_attachment_name("a\x1b[31mb").is_err());
+
+        // Worst-case 24 KiB chunk + 64 B req_id + 64 B upload_id + u32::MAX seq <= 65,536 B
+        let raw_chunk = vec![0xABu8; MAX_ACP_MEDIA_CHUNK_BYTES];
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&raw_chunk);
+        let chunk = AcpMediaChunk {
+            req_id: "r".repeat(MAX_ACP_REQ_ID_BYTES),
+            upload_id: "u".repeat(MAX_ACP_UPLOAD_ID_BYTES),
+            seq: u32::MAX,
+            data_b64: b64,
+        };
+        let framed = encode_acp_media_chunk_frame(&chunk)?;
+        let wire = to_go_json(&framed)?;
+        assert!(wire.len() < MAX_FRAME_BYTES, "wire len {}", wire.len() + 1);
+
+        // `AcpPromptSubmit` omits `media_ids` when empty (legacy v2 daemon compatibility)
+        let plain = AcpPromptSubmit {
+            req_id: "req-1".to_owned(),
+            text: "hi".to_owned(),
+            media_ids: Vec::new(),
+        };
+        let plain_val = serde_json::to_value(&plain)?;
+        assert!(plain_val.get("media_ids").is_none());
+
+        // `MediaAck` stays strictly <= 1024 B under worst-case escaping
+        let ack = AcpAttachEvent::media_ack(
+            1,
+            "r".repeat(64),
+            "u".repeat(64),
+            "chunk",
+            false,
+            "0".repeat(32),
+            "invalid_attachment",
+            &"\"".repeat(600),
+        );
+        assert!(serde_json::to_vec(&ack)?.len() <= MAX_ACP_PROMPT_ACK_JSON_BYTES);
+
+        // Array-inclusive escaped-name accounting (`HS-ACP-013` R2:19 exact check)
+        let att = AcpImageAttachment {
+            media_id: "0".repeat(32),
+            mime_type: "image/png".to_owned(),
+            byte_len: 24,
+            sha256: "a".repeat(64),
+            name: "&".repeat(64),
+        };
+        let accounted = interactive_attachment_accounting_bytes(std::slice::from_ref(&att));
+        assert!(accounted >= 609, "escaped singleton array charge was {accounted}");
+        assert_eq!(interactive_attachment_accounting_bytes(&[]), 0);
+
+        // `strip_pending_attachments` removes metadata cleanly
+        let mut st = State {
+            version: 5,
+            acp_media_quarantined_reason: "acp_media_corrupt".to_owned(),
+            pending_interactive: vec![InteractiveQueueItem {
+                id: "h-1".to_owned(),
+                source: "human".to_owned(),
+                prompt: "look".to_owned(),
+                rev: 1,
+                attachments: vec![att],
+                ..InteractiveQueueItem::default()
+            }]
+            .into(),
+            ..State::default()
+        };
+        assert!(state_has_acp_media(&st));
+        st = strip_pending_attachments(st);
+        assert!(!state_has_acp_media(&st));
+        assert!(st.pending_interactive[0].attachments.is_empty());
         Ok(())
     }
 }

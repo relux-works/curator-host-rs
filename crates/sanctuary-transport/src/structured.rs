@@ -42,6 +42,13 @@ impl TurnOrigin {
     }
 }
 
+/// Verified binary image block attached to a [`SubmitTurn`] (`HS-ACP-013`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SubmitTurnImage {
+    pub mime_type: String,
+    pub data: Vec<u8>,
+}
+
 /// Normalized turn submission request crossing the `StructuredBackend` seam.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SubmitTurn {
@@ -50,6 +57,7 @@ pub struct SubmitTurn {
     pub origin: TurnOrigin,
     pub source: String,
     pub text: String,
+    pub images: Vec<SubmitTurnImage>,
 }
 
 /// Sparse turn usage patch preserving per-counter presence across streaming
@@ -296,6 +304,11 @@ pub(crate) trait StructuredBackend: Send + Sync {
     fn generation(&self) -> u64;
     fn pid(&self) -> i64;
     fn session_id(&self) -> &str;
+    /// Whether the connected structured runtime advertised image prompt support
+    /// during authoritative handshake initialization (`HS-ACP-013`).
+    fn supports_images(&self) -> bool {
+        false
+    }
     fn is_alive(&self) -> bool;
     fn exited(&self) -> watch::Receiver<bool>;
     fn allocate_turn_seq(&self) -> u64;
@@ -387,6 +400,7 @@ fn lock_gate<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 pub(crate) struct MockStructuredBackend {
     generation: u64,
     session_id: String,
+    supports_images: AtomicBool,
     next_rpc_id: AtomicU64,
     alive: AtomicBool,
     paused: AtomicBool,
@@ -421,6 +435,7 @@ impl MockStructuredBackend {
         Arc::new(Self {
             generation,
             session_id: session_id.into(),
+            supports_images: AtomicBool::new(false),
             next_rpc_id: AtomicU64::new(start_rpc_id),
             alive: AtomicBool::new(true),
             paused: AtomicBool::new(false),
@@ -451,6 +466,11 @@ impl MockStructuredBackend {
     #[cfg(test)]
     pub(crate) fn set_model_error(&self, code: Option<&'static str>) {
         *lock_gate(&self.set_model_error) = code;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_supports_images(&self, supported: bool) {
+        self.supports_images.store(supported, Ordering::Release);
     }
 
     pub(crate) fn current_model(&self) -> String {
@@ -504,6 +524,10 @@ impl StructuredBackend for MockStructuredBackend {
 
     fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    fn supports_images(&self) -> bool {
+        self.supports_images.load(Ordering::Acquire)
     }
 
     fn is_alive(&self) -> bool {
@@ -723,6 +747,7 @@ mod tests {
                 origin: TurnOrigin::External,
                 source: "enqueue".to_owned(),
                 text: "first".to_owned(),
+                images: Vec::new(),
             })
             .await;
         assert_eq!(
@@ -761,6 +786,7 @@ mod tests {
                 origin: TurnOrigin::Human,
                 source: "human".to_owned(),
                 text: "second".to_owned(),
+                images: Vec::new(),
             })
             .await;
         assert_eq!(
@@ -782,6 +808,7 @@ mod tests {
                 origin: TurnOrigin::External,
                 source: "enqueue".to_owned(),
                 text: "cancelled-early".to_owned(),
+                images: Vec::new(),
             })
             .await;
         assert_eq!(out3, TurnOutcome::Cancelled);
@@ -815,6 +842,7 @@ mod tests {
                 origin: TurnOrigin::External,
                 source: "enqueue".to_owned(),
                 text: "crash-mid-turn".to_owned(),
+                images: Vec::new(),
             })
             .await;
         let _ = crash_task.await;

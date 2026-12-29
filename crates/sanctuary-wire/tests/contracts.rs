@@ -1361,6 +1361,7 @@ fn acp_v01_wire_enum_session_id_prompt_ack_and_escaped_frame_bounds() -> TestRes
     let hostile_prompt = AcpPromptSubmit {
         req_id: "req-1".into(),
         text: "\"".repeat(24_576),
+        media_ids: Vec::new(),
     };
     assert_eq!(
         encode_acp_prompt_frame(&hostile_prompt).err(),
@@ -1371,6 +1372,7 @@ fn acp_v01_wire_enum_session_id_prompt_ack_and_escaped_frame_bounds() -> TestRes
     let ok_prompt = AcpPromptSubmit {
         req_id: "req-42".into(),
         text: "  keep leading/trailing whitespace  \n".into(),
+        media_ids: Vec::new(),
     };
     let ok_frame = encode_acp_prompt_frame(&ok_prompt)?;
     assert_eq!(ok_frame.kind, "prompt");
@@ -1392,5 +1394,35 @@ fn acp_v01_wire_enum_session_id_prompt_ack_and_escaped_frame_bounds() -> TestRes
         let frame = encode_acp_attach_frame(&ev)?;
         assert!(to_go_json(&frame)?.len() < MAX_FRAME_BYTES);
     }
+
+    // Pre-serialization strict base64 & outer frame bound checks (`HS-ACP-013` Gate-2 P2-3):
+    // Invalid/JSON-escaping strings within `MAX_ACP_MEDIA_CHUNK_B64_BYTES` MUST fail BEFORE serialization!
+    for bad_b64 in [
+        "&".repeat(MAX_ACP_MEDIA_CHUNK_B64_BYTES),
+        "\"".repeat(1024),
+        "abc".to_owned(),
+        "ab=c".to_owned(),
+        "====".to_owned(),
+        "A".repeat(MAX_ACP_MEDIA_CHUNK_B64_BYTES + 4),
+    ] {
+        let bad_chunk = AcpMediaChunk {
+            req_id: "mc-bad".into(),
+            upload_id: "u-bad".into(),
+            seq: 0,
+            data_b64: bad_b64,
+        };
+        assert_eq!(
+            encode_acp_media_chunk_frame(&bad_chunk).err(),
+            Some("invalid_attachment")
+        );
+    }
+    let ok_max_chunk = AcpMediaChunk {
+        req_id: "mc-ok".into(),
+        upload_id: "u-ok".into(),
+        seq: 0,
+        data_b64: "A".repeat(MAX_ACP_MEDIA_CHUNK_B64_BYTES),
+    };
+    let ok_chunk_frame = encode_acp_media_chunk_frame(&ok_max_chunk)?;
+    assert!(to_go_json(&ok_chunk_frame)?.len() < MAX_FRAME_BYTES);
     Ok(())
 }

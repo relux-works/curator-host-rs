@@ -2210,8 +2210,26 @@ for raw in sys.stdin:
         None,
     )?;
     sb.track("corrupt-startup-log");
-    let up_c = sb.up(&["corrupt-startup-log", "--json", "--haligward-bin", &fake])?;
-    assert!(up_c.status.success(), "{}", text(&up_c));
+    // Launch with `--poll-interval 60s` so the background supervision ticker
+    // does not race and refresh `startup.log` before `up --restart`/`--fresh`
+    // exercise their non-refreshing `hook.list` probe (`R3 P1-2`).
+    let start_c = sb.run(&[
+        "start",
+        "--detach",
+        "--execution",
+        "corrupt-startup-log",
+        "--mode",
+        "interactive",
+        "--interactive-backend",
+        "native",
+        "--poll-interval",
+        "60s",
+        "--workspace",
+        work_s,
+        "--cmd",
+        "/bin/sleep 60",
+    ])?;
+    assert!(start_c.status.success(), "{}", text(&start_c));
     let c_pid = sb.status("corrupt-startup-log")?["state"]["runner_pid"]
         .as_i64()
         .ok_or("c_pid")?;

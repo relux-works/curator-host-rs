@@ -14,17 +14,19 @@ use crate::{
     structured::{
         CandidateRegisterFn, CleanupStatus, StructuredBackend, StructuredCandidateCustody,
         StructuredEvent, StructuredEventSink, StructuredSpawnSpec, StructuredTurnGate, SubmitTurn,
-        TurnOutcome, TurnUsagePatch,
+        SubmitTurnImage, TurnOutcome, TurnUsagePatch,
     },
     util::coded,
 };
+use base64::Engine as _;
 use nix::{
     errno::Errno,
     sys::signal::{Signal, killpg},
     unistd::Pid,
 };
 use sanctuary_wire::{
-    AcpAttachEvent, MAX_ACP_MODEL_ID_BYTES, MAX_ACP_TEXT_CHUNK_BYTES, ModelOption,
+    AcpAttachEvent, AcpAttachmentSummary, MAX_ACP_IMAGE_BYTES, MAX_ACP_MODEL_ID_BYTES,
+    MAX_ACP_TEXT_CHUNK_BYTES, MAX_ACP_TURN_IMAGE_BYTES, MAX_ACP_TURN_IMAGES, ModelOption,
     QueuedPromptPreview, SlashCommand, TurnUsage, WireInputState, encode_acp_attach_frame,
     sanitize_terminal_text, truncate_utf8_bytes, validate_acp_model_id, validate_acp_session_id,
 };
@@ -53,6 +55,9 @@ use tokio::{
 /// Hard pre-allocation cap on inbound ACP stdout JSON-RPC lines (excluding
 /// trailing `\n` or `\r\n`, `HS-ACP-003`).
 pub(crate) const ACP_MAX_LINE_BYTES: usize = 1_048_576;
+/// Hard ceiling on total bytes stream-discarded for one oversized `session/update`
+/// notification strictly during `session/load` handshake replay (`16 MiB`, `HS-ACP-013`).
+pub(crate) const ACP_MAX_REPLAY_UPDATE_DISCARD_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum retained bytes per diagnostic stderr line before discarding to `\n`.
 pub(crate) const ACP_STDERR_LINE_MAX: usize = 4096;
 /// Total deadline for `initialize` + `session/load` / `session/new` (`HS-ACP-002`).
@@ -187,6 +192,8 @@ pub(crate) struct AcpCapabilitySnapshot {
     pub available_models: Vec<ModelOption>,
     pub last_turn_usage: TurnUsage,
     pub session_usage: TurnUsage,
+    pub supports_image_attachments: bool,
+    pub agent_supports_images: bool,
     /// Broadcast-only event ordinal captured atomically at snapshot time
     /// (excluding private ACK / notice sequence allocations) for exact lag
     /// omission accounting (`DIR-264` Gate-2 P2).
@@ -194,6 +201,14 @@ pub(crate) struct AcpCapabilitySnapshot {
 }
 
 impl AcpCapabilitySnapshot {
+    pub(crate) fn capabilities_event(&self, seq: u64) -> AcpAttachEvent {
+        build_acp_capabilities_event(
+            seq,
+            self.supports_image_attachments,
+            self.agent_supports_images,
+        )
+    }
+
     /// Emits bounded private snapshot events at the exact `replay_end_seq`
     /// boundary so freshly attached / re-attached clients receive consistent
     /// authoritative capabilities and metering (including empty capabilities
@@ -254,6 +269,34 @@ fn validate_raw_model_id(raw: &str) -> Option<String> {
     validate_acp_model_id(raw).ok().map(|()| raw.to_owned())
 }
 
+fn build_acp_capabilities_event(
+    seq: u64,
+    supports_image_attachments: bool,
+    agent_supports_images: bool,
+) -> AcpAttachEvent {
+    AcpAttachEvent::Capabilities {
+        seq,
+        supports_promote_queued: true,
+        supports_image_attachments,
+        agent_supports_images: supports_image_attachments && agent_supports_images,
+        max_image_bytes: if supports_image_attachments {
+            u32::try_from(MAX_ACP_IMAGE_BYTES).unwrap_or(u32::MAX)
+        } else {
+            0
+        },
+        max_turn_images: if supports_image_attachments {
+            u8::try_from(MAX_ACP_TURN_IMAGES).unwrap_or(u8::MAX)
+        } else {
+            0
+        },
+        max_turn_image_bytes: if supports_image_attachments {
+            u32::try_from(MAX_ACP_TURN_IMAGE_BYTES).unwrap_or(u32::MAX)
+        } else {
+            0
+        },
+    }
+}
+
 struct TranscriptInner {
     next_seq: u64,
     /// Monotonic counter incremented ONLY on broadcast events (`push_locked`),
@@ -265,6 +308,8 @@ struct TranscriptInner {
     available_commands: Vec<SlashCommand>,
     current_model: String,
     available_models: Vec<ModelOption>,
+    supports_image_attachments: bool,
+    agent_supports_images: bool,
     /// Latest streaming usage keyed by exact correlated `turn_id` (`t-{gen}-{rpc_id}`),
     /// preserving per-counter presence so quota-only final updates keep streamed tokens.
     current_turn_usage: Option<(String, TurnUsagePatch)>,
@@ -286,6 +331,8 @@ impl AcpTranscript {
                 available_commands: Vec::new(),
                 current_model: String::new(),
                 available_models: Vec::new(),
+                supports_image_attachments: true,
+                agent_supports_images: false,
                 current_turn_usage: None,
                 last_turn_usage: TurnUsage::default(),
                 session_usage: TurnUsage::default(),
@@ -293,6 +340,20 @@ impl AcpTranscript {
             }),
             tx,
         }
+    }
+
+    pub(crate) fn set_host_image_attachments_enabled(&self, enabled: bool) {
+        let mut inner = lock(&self.inner);
+        inner.supports_image_attachments = enabled;
+    }
+
+    pub(crate) fn current_capabilities_event(&self, seq: u64) -> AcpAttachEvent {
+        let inner = lock(&self.inner);
+        build_acp_capabilities_event(
+            seq,
+            inner.supports_image_attachments,
+            inner.agent_supports_images,
+        )
     }
 
     fn push_locked(
@@ -389,6 +450,8 @@ impl AcpTranscript {
             available_models: inner.available_models.clone(),
             last_turn_usage: inner.last_turn_usage.clone(),
             session_usage: inner.session_usage.clone(),
+            supports_image_attachments: inner.supports_image_attachments,
+            agent_supports_images: inner.agent_supports_images,
             broadcast_ordinal: inner.broadcast_ordinal,
         };
         let last_seq = inner.next_seq;
@@ -404,9 +467,24 @@ impl AcpTranscript {
         (events, last_seq, rx)
     }
 
-    pub(crate) fn push_turn_start(&self, turn_id: &str, source: &str, text: &str) {
+    pub(crate) fn push_turn_start(
+        &self,
+        turn_id: &str,
+        source: &str,
+        text: &str,
+        attachments: Vec<AcpAttachmentSummary>,
+    ) {
         let turn_id = truncate_utf8_bytes(turn_id, 128).to_owned();
         let source = truncate_utf8_bytes(source, 128).to_owned();
+        let bounded_atts: Vec<AcpAttachmentSummary> = attachments
+            .into_iter()
+            .take(MAX_ACP_TURN_IMAGES)
+            .map(|a| AcpAttachmentSummary {
+                name: truncate_utf8_bytes(&a.name, 64).to_owned(),
+                mime_type: truncate_utf8_bytes(&a.mime_type, 32).to_owned(),
+                byte_len: a.byte_len,
+            })
+            .collect();
         for ev in split_for_acp_event_budget(text, |chunk, continuation| {
             AcpAttachEvent::TurnStart {
                 seq: u64::MAX,
@@ -414,6 +492,11 @@ impl AcpTranscript {
                 source: source.clone(),
                 text: chunk.to_owned(),
                 continuation,
+                attachments: if continuation {
+                    Vec::new()
+                } else {
+                    bounded_atts.clone()
+                },
             }
         }) {
             self.push(ev);
@@ -541,14 +624,20 @@ impl AcpTranscript {
     /// `AcpTranscript::inner` lock before draining the new generation's staged
     /// events, retaining reset events in the ring so re-attaching clients never
     /// resurrect prior generation commands/models (`DIR-259`).
-    pub(crate) fn reset_capabilities_for_promoted_generation(&self, generation: u64) {
+    pub(crate) fn reset_capabilities_for_promoted_generation(
+        &self,
+        generation: u64,
+        agent_supports_images: bool,
+    ) {
         let mut inner = lock(&self.inner);
         inner.published_gen = generation;
         let had_cmds = !inner.available_commands.is_empty();
         let had_models = !inner.current_model.is_empty() || !inner.available_models.is_empty();
+        let img_changed = inner.agent_supports_images != agent_supports_images;
         inner.available_commands.clear();
         inner.current_model.clear();
         inner.available_models.clear();
+        inner.agent_supports_images = agent_supports_images;
         inner.current_turn_usage = None;
         if had_cmds {
             Self::push_locked(
@@ -570,6 +659,14 @@ impl AcpTranscript {
                     available_models: Vec::new(),
                 },
             );
+        }
+        if img_changed || generation == 1 {
+            let ev = build_acp_capabilities_event(
+                0,
+                inner.supports_image_attachments,
+                inner.agent_supports_images,
+            );
+            Self::push_locked(&mut inner, &self.tx, ev);
         }
     }
 
@@ -1053,7 +1150,8 @@ impl AcpTranscript {
                 | AcpAttachEvent::SetModelAck { .. }
                 | AcpAttachEvent::Capabilities { .. }
                 | AcpAttachEvent::QueueSnapshot { .. }
-                | AcpAttachEvent::PromoteAck { .. } => {}
+                | AcpAttachEvent::PromoteAck { .. }
+                | AcpAttachEvent::MediaAck { .. } => {}
             }
         }
         if let Some(tid) = active_turn_start_line.as_deref()
@@ -1369,7 +1467,12 @@ impl StagedCandidateSink {
     /// Publishes all staged events into `transcript` atomically after confirmed
     /// generation promotion, recording `generation` and replacing stale
     /// prior-generation capabilities first.
-    pub(crate) fn publish(&self, transcript: Arc<AcpTranscript>, generation: u64) {
+    pub(crate) fn publish(
+        &self,
+        transcript: Arc<AcpTranscript>,
+        generation: u64,
+        agent_supports_images: bool,
+    ) {
         let mut guard = lock(&self.state);
         if let CandidateSinkState::Staging(staged) = std::mem::replace(
             &mut *guard,
@@ -1378,7 +1481,7 @@ impl StagedCandidateSink {
                 generation,
             },
         ) {
-            transcript.reset_capabilities_for_promoted_generation(generation);
+            transcript.reset_capabilities_for_promoted_generation(generation, agent_supports_images);
             for (_, ev) in staged.events {
                 transcript.ingest_structured_event_for_gen(Some(generation), ev);
             }
@@ -1702,6 +1805,7 @@ enum AcpCmd {
         rpc_id: u64,
         turn_id: String,
         prompt: String,
+        images: Vec<SubmitTurnImage>,
         reply_tx: oneshot::Sender<PromptOutcome>,
     },
     SetModel {
@@ -1712,65 +1816,722 @@ enum AcpCmd {
     ForceKill,
 }
 
+const MAX_REPLAY_JSON_DEPTH: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContainerState {
+    ObjKeyOrEnd,
+    ObjKey,
+    ObjColon,
+    ObjVal,
+    ObjCommaOrEnd,
+    ArrValOrEnd,
+    ArrVal,
+    ArrCommaOrEnd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScalarState {
+    None,
+    Str { escape: bool, unicode_rem: u8 },
+    Lit { expected: &'static [u8], pos: usize },
+    NumSign,
+    NumZero,
+    NumInt,
+    NumFracStart,
+    NumFrac,
+    NumExpSign,
+    NumExpStart,
+    NumExp,
+}
+
+/// Bounded O(1)-memory streaming RFC 8259 JSON validator used strictly while
+/// discarding oversized `> 1 MiB` lines during `session/load` (`HS-ACP-013` Gate-2 P1-5).
+///
+/// Validates full structural JSON grammar up to `MAX_REPLAY_JSON_DEPTH` (`64`),
+/// rejects ANY `"id"` object key (or backslash-escaped object key) at **every
+/// depth**, rejects duplicate top-level `"method"` keys, and requires an
+/// unambiguous top-level `"method":"session/update"` with zero trailing garbage.
+struct JsonTopLevelScanner {
+    started_root: bool,
+    closed_root: bool,
+    stack: Vec<ContainerState>,
+    scalar: ScalarState,
+    capturing_key: bool,
+    key_buf: [u8; 16],
+    key_len: usize,
+    key_overflow: bool,
+    current_key_is_top_method: bool,
+    capturing_method_val: bool,
+    val_buf: [u8; 24],
+    val_len: usize,
+    val_overflow: bool,
+    seen_top_method_key: bool,
+    seen_method_session_update: bool,
+    seen_any_id_key: bool,
+    utf8_expected: u8,
+    utf8_first: u8,
+    utf8_need_range: bool,
+    syntax_ok: bool,
+}
+
+impl JsonTopLevelScanner {
+    fn new() -> Self {
+        Self {
+            started_root: false,
+            closed_root: false,
+            stack: Vec::with_capacity(16),
+            scalar: ScalarState::None,
+            capturing_key: false,
+            key_buf: [0; 16],
+            key_len: 0,
+            key_overflow: false,
+            current_key_is_top_method: false,
+            capturing_method_val: false,
+            val_buf: [0; 24],
+            val_len: 0,
+            val_overflow: false,
+            seen_top_method_key: false,
+            seen_method_session_update: false,
+            seen_any_id_key: false,
+            utf8_expected: 0,
+            utf8_first: 0,
+            utf8_need_range: false,
+            syntax_ok: true,
+        }
+    }
+
+    fn finish_value(&mut self) {
+        self.current_key_is_top_method = false;
+        match self.stack.last_mut() {
+            Some(st @ ContainerState::ObjVal) => *st = ContainerState::ObjCommaOrEnd,
+            Some(st @ (ContainerState::ArrValOrEnd | ContainerState::ArrVal)) => {
+                *st = ContainerState::ArrCommaOrEnd;
+            }
+            None => self.closed_root = true,
+            _ => self.syntax_ok = false,
+        }
+    }
+
+    fn feed_byte(&mut self, b: u8) {
+        if !self.syntax_ok {
+            return;
+        }
+        // 1. Continue in-progress string / literal / number scalar
+        match self.scalar {
+            ScalarState::Str { escape, unicode_rem } => {
+                // RFC 8259 §8.1 / RFC 3629 incremental UTF-8 validation (`Gate-2 R2 P1-3`):
+                // enforce exact continuation byte ranges across prefix & chunk boundaries.
+                if self.utf8_expected > 0 {
+                    let valid_cont = if self.utf8_need_range {
+                        self.utf8_need_range = false;
+                        match self.utf8_first {
+                            0xE0 => (0xA0..=0xBF).contains(&b),
+                            0xED => (0x80..=0x9F).contains(&b),
+                            0xF0 => (0x90..=0xBF).contains(&b),
+                            0xF4 => (0x80..=0x8F).contains(&b),
+                            _ => (0x80..=0xBF).contains(&b),
+                        }
+                    } else {
+                        (0x80..=0xBF).contains(&b)
+                    };
+                    if !valid_cont {
+                        self.syntax_ok = false;
+                        return;
+                    }
+                    self.utf8_expected -= 1;
+                    if self.capturing_key {
+                        self.key_overflow = true;
+                    } else if self.capturing_method_val {
+                        self.val_overflow = true;
+                    }
+                    return;
+                }
+                if unicode_rem > 0 {
+                    if !b.is_ascii_hexdigit() {
+                        self.syntax_ok = false;
+                        return;
+                    }
+                    self.scalar = ScalarState::Str {
+                        escape: false,
+                        unicode_rem: unicode_rem - 1,
+                    };
+                    return;
+                }
+                if escape {
+                    if b == b'u' {
+                        self.scalar = ScalarState::Str {
+                            escape: false,
+                            unicode_rem: 4,
+                        };
+                    } else if matches!(b, b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't') {
+                        self.scalar = ScalarState::Str {
+                            escape: false,
+                            unicode_rem: 0,
+                        };
+                    } else {
+                        self.syntax_ok = false;
+                    }
+                    return;
+                }
+                if b >= 0x80 {
+                    match b {
+                        0xC2..=0xDF => {
+                            self.utf8_expected = 1;
+                            self.utf8_first = b;
+                            self.utf8_need_range = true;
+                        }
+                        0xE0..=0xEF => {
+                            self.utf8_expected = 2;
+                            self.utf8_first = b;
+                            self.utf8_need_range = true;
+                        }
+                        0xF0..=0xF4 => {
+                            self.utf8_expected = 3;
+                            self.utf8_first = b;
+                            self.utf8_need_range = true;
+                        }
+                        _ => {
+                            self.syntax_ok = false;
+                            return;
+                        }
+                    }
+                    if self.capturing_key {
+                        self.key_overflow = true;
+                    } else if self.capturing_method_val {
+                        self.val_overflow = true;
+                    }
+                    return;
+                }
+                if b == b'\\' {
+                    if self.capturing_key || self.capturing_method_val {
+                        // Reject backslash-escaped object keys at EVERY depth and
+                        // escaped top-level `"method"` values fail-closed (`P1-5`).
+                        self.syntax_ok = false;
+                        return;
+                    }
+                    self.scalar = ScalarState::Str {
+                        escape: true,
+                        unicode_rem: 0,
+                    };
+                    return;
+                }
+                if b == b'"' {
+                    self.scalar = ScalarState::None;
+                    if self.capturing_key {
+                        self.capturing_key = false;
+                        let key = &self.key_buf[..self.key_len];
+                        if !self.key_overflow && key == b"id" {
+                            self.seen_any_id_key = true;
+                            self.syntax_ok = false;
+                            return;
+                        }
+                        if self.stack.len() == 1 && !self.key_overflow && key == b"method" {
+                            if self.seen_top_method_key {
+                                self.syntax_ok = false;
+                                return;
+                            }
+                            self.seen_top_method_key = true;
+                            self.current_key_is_top_method = true;
+                        } else {
+                            self.current_key_is_top_method = false;
+                        }
+                        if let Some(top) = self.stack.last_mut() {
+                            *top = ContainerState::ObjColon;
+                        } else {
+                            self.syntax_ok = false;
+                        }
+                    } else {
+                        if self.capturing_method_val {
+                            self.capturing_method_val = false;
+                            if !self.val_overflow && &self.val_buf[..self.val_len] == b"session/update" {
+                                self.seen_method_session_update = true;
+                            } else {
+                                self.syntax_ok = false;
+                                return;
+                            }
+                        }
+                        self.finish_value();
+                    }
+                    return;
+                }
+                if b < 0x20 {
+                    self.syntax_ok = false;
+                    return;
+                }
+                if self.capturing_key {
+                    if self.key_len < self.key_buf.len() {
+                        self.key_buf[self.key_len] = b;
+                        self.key_len += 1;
+                    } else {
+                        self.key_overflow = true;
+                    }
+                } else if self.capturing_method_val {
+                    if self.val_len < self.val_buf.len() {
+                        self.val_buf[self.val_len] = b;
+                        self.val_len += 1;
+                    } else {
+                        self.val_overflow = true;
+                    }
+                }
+                return;
+            }
+            ScalarState::Lit { expected, pos } => {
+                if expected.get(pos) == Some(&b) {
+                    if pos + 1 == expected.len() {
+                        self.scalar = ScalarState::None;
+                        self.finish_value();
+                    } else {
+                        self.scalar = ScalarState::Lit {
+                            expected,
+                            pos: pos + 1,
+                        };
+                    }
+                } else {
+                    self.syntax_ok = false;
+                }
+                return;
+            }
+            ScalarState::NumSign => {
+                if b == b'0' {
+                    self.scalar = ScalarState::NumZero;
+                } else if (b'1'..=b'9').contains(&b) {
+                    self.scalar = ScalarState::NumInt;
+                } else {
+                    self.syntax_ok = false;
+                }
+                return;
+            }
+            ScalarState::NumZero => {
+                if b == b'.' {
+                    self.scalar = ScalarState::NumFracStart;
+                    return;
+                } else if b == b'e' || b == b'E' {
+                    self.scalar = ScalarState::NumExpSign;
+                    return;
+                } else if b.is_ascii_digit() {
+                    self.syntax_ok = false;
+                    return;
+                }
+                self.scalar = ScalarState::None;
+                self.finish_value();
+                // Fall through to process delimiter `b`!
+            }
+            ScalarState::NumInt => {
+                if b.is_ascii_digit() {
+                    return;
+                } else if b == b'.' {
+                    self.scalar = ScalarState::NumFracStart;
+                    return;
+                } else if b == b'e' || b == b'E' {
+                    self.scalar = ScalarState::NumExpSign;
+                    return;
+                }
+                self.scalar = ScalarState::None;
+                self.finish_value();
+            }
+            ScalarState::NumFracStart => {
+                if b.is_ascii_digit() {
+                    self.scalar = ScalarState::NumFrac;
+                } else {
+                    self.syntax_ok = false;
+                }
+                return;
+            }
+            ScalarState::NumFrac => {
+                if b.is_ascii_digit() {
+                    return;
+                } else if b == b'e' || b == b'E' {
+                    self.scalar = ScalarState::NumExpSign;
+                    return;
+                }
+                self.scalar = ScalarState::None;
+                self.finish_value();
+            }
+            ScalarState::NumExpSign => {
+                if b == b'+' || b == b'-' {
+                    self.scalar = ScalarState::NumExpStart;
+                } else if b.is_ascii_digit() {
+                    self.scalar = ScalarState::NumExp;
+                } else {
+                    self.syntax_ok = false;
+                }
+                return;
+            }
+            ScalarState::NumExpStart => {
+                if b.is_ascii_digit() {
+                    self.scalar = ScalarState::NumExp;
+                } else {
+                    self.syntax_ok = false;
+                }
+                return;
+            }
+            ScalarState::NumExp => {
+                if b.is_ascii_digit() {
+                    return;
+                }
+                self.scalar = ScalarState::None;
+                self.finish_value();
+            }
+            ScalarState::None => {}
+        }
+
+        if !self.syntax_ok {
+            return;
+        }
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            return;
+        }
+        if self.closed_root {
+            self.syntax_ok = false;
+            return;
+        }
+        if !self.started_root {
+            if b == b'{' {
+                self.started_root = true;
+                self.stack.push(ContainerState::ObjKeyOrEnd);
+            } else {
+                self.syntax_ok = false;
+            }
+            return;
+        }
+
+        let Some(&top) = self.stack.last() else {
+            self.syntax_ok = false;
+            return;
+        };
+        match top {
+            ContainerState::ObjKeyOrEnd => match b {
+                b'}' => {
+                    self.stack.pop();
+                    self.finish_value();
+                }
+                b'"' => {
+                    self.capturing_key = true;
+                    self.key_len = 0;
+                    self.key_overflow = false;
+                    self.scalar = ScalarState::Str {
+                        escape: false,
+                        unicode_rem: 0,
+                    };
+                }
+                _ => self.syntax_ok = false,
+            },
+            ContainerState::ObjKey => match b {
+                b'"' => {
+                    self.capturing_key = true;
+                    self.key_len = 0;
+                    self.key_overflow = false;
+                    self.scalar = ScalarState::Str {
+                        escape: false,
+                        unicode_rem: 0,
+                    };
+                }
+                _ => self.syntax_ok = false,
+            },
+            ContainerState::ObjColon => {
+                if b == b':' {
+                    if let Some(st) = self.stack.last_mut() {
+                        *st = ContainerState::ObjVal;
+                    }
+                } else {
+                    self.syntax_ok = false;
+                }
+            }
+            ContainerState::ObjCommaOrEnd => match b {
+                b',' => {
+                    if let Some(st) = self.stack.last_mut() {
+                        *st = ContainerState::ObjKey;
+                    }
+                }
+                b'}' => {
+                    self.stack.pop();
+                    self.finish_value();
+                }
+                _ => self.syntax_ok = false,
+            },
+            ContainerState::ArrCommaOrEnd => match b {
+                b',' => {
+                    if let Some(st) = self.stack.last_mut() {
+                        *st = ContainerState::ArrVal;
+                    }
+                }
+                b']' => {
+                    self.stack.pop();
+                    self.finish_value();
+                }
+                _ => self.syntax_ok = false,
+            },
+            ContainerState::ArrValOrEnd if b == b']' => {
+                self.stack.pop();
+                self.finish_value();
+            }
+            ContainerState::ObjVal | ContainerState::ArrValOrEnd | ContainerState::ArrVal => {
+                if self.current_key_is_top_method && b != b'"' {
+                    self.syntax_ok = false;
+                    return;
+                }
+                match b {
+                    b'{' => {
+                        if self.stack.len() >= MAX_REPLAY_JSON_DEPTH {
+                            self.syntax_ok = false;
+                            return;
+                        }
+                        self.stack.push(ContainerState::ObjKeyOrEnd);
+                    }
+                    b'[' => {
+                        if self.stack.len() >= MAX_REPLAY_JSON_DEPTH {
+                            self.syntax_ok = false;
+                            return;
+                        }
+                        self.stack.push(ContainerState::ArrValOrEnd);
+                    }
+                    b'"' => {
+                        if self.current_key_is_top_method {
+                            self.capturing_method_val = true;
+                            self.val_len = 0;
+                            self.val_overflow = false;
+                        }
+                        self.scalar = ScalarState::Str {
+                            escape: false,
+                            unicode_rem: 0,
+                        };
+                    }
+                    b't' => {
+                        self.scalar = ScalarState::Lit {
+                            expected: b"true",
+                            pos: 1,
+                        };
+                    }
+                    b'f' => {
+                        self.scalar = ScalarState::Lit {
+                            expected: b"false",
+                            pos: 1,
+                        };
+                    }
+                    b'n' => {
+                        self.scalar = ScalarState::Lit {
+                            expected: b"null",
+                            pos: 1,
+                        };
+                    }
+                    b'-' => self.scalar = ScalarState::NumSign,
+                    b'0' => self.scalar = ScalarState::NumZero,
+                    b'1'..=b'9' => self.scalar = ScalarState::NumInt,
+                    _ => self.syntax_ok = false,
+                }
+            }
+        }
+    }
+
+    fn feed_slice(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.feed_byte(b);
+            if !self.syntax_ok {
+                return;
+            }
+        }
+    }
+
+    fn is_valid_oversized_session_update(&self) -> bool {
+        self.syntax_ok
+            && self.started_root
+            && self.closed_root
+            && self.stack.is_empty()
+            && self.scalar == ScalarState::None
+            && self.utf8_expected == 0
+            && !self.seen_any_id_key
+            && self.seen_method_session_update
+    }
+}
+
+struct OversizedDiscardState {
+    scanner: JsonTopLevelScanner,
+    total_bytes: usize,
+}
+
+#[derive(Debug)]
+enum StdoutLine {
+    Complete(Vec<u8>),
+    DiscardedOversizedUpdate,
+}
+
 /// Cancellation-safe incremental NDJSON stdout reader enforcing
 /// `ACP_MAX_LINE_BYTES` (excluding trailing `\n` or `\r\n`) strictly BEFORE
-/// allocating beyond the cap (`HS-ACP-003`). Tracks a pending `\r` separately
-/// so `self.line.len()` NEVER exceeds `ACP_MAX_LINE_BYTES`.
-struct StdoutLineReader {
-    stdout: ChildStdout,
+/// allocating beyond the cap (`HS-ACP-003`), with a `session/load`-only
+/// O(1)-RAM streaming discard mode for replayed oversized `session/update`
+/// notifications bounded at `ACP_MAX_REPLAY_UPDATE_DISCARD_BYTES` (`HS-ACP-013`).
+struct StdoutLineReader<R = ChildStdout> {
+    stdout: R,
     pending: Vec<u8>,
     pos: usize,
     line: Vec<u8>,
     pending_cr: bool,
+    discarding: Option<OversizedDiscardState>,
     eof: bool,
 }
 
-impl StdoutLineReader {
-    fn new(stdout: ChildStdout) -> Self {
+impl<R: tokio::io::AsyncRead + Unpin> StdoutLineReader<R> {
+    fn new(stdout: R) -> Self {
         Self {
             stdout,
             pending: Vec::new(),
             pos: 0,
             line: Vec::new(),
             pending_cr: false,
+            discarding: None,
             eof: false,
         }
     }
 
-    /// Reads the next complete line without losing framing state if cancelled
-    /// inside `tokio::select!`.
+    fn enter_discard_mode(
+        &mut self,
+        allow_oversized_update: bool,
+        extra_byte: u8,
+    ) -> Result<(), &'static str> {
+        if !allow_oversized_update {
+            self.line.clear();
+            return Err("acp_line_too_large");
+        }
+        let mut scanner = JsonTopLevelScanner::new();
+        scanner.feed_slice(&self.line);
+        let mut total_bytes = self.line.len();
+        self.line.clear();
+        total_bytes = total_bytes.saturating_add(1);
+        scanner.feed_byte(extra_byte);
+        if total_bytes > ACP_MAX_REPLAY_UPDATE_DISCARD_BYTES
+            || !scanner.syntax_ok
+            || scanner.seen_any_id_key
+        {
+            return Err("acp_line_too_large");
+        }
+        self.discarding = Some(OversizedDiscardState {
+            scanner,
+            total_bytes,
+        });
+        Ok(())
+    }
+
+    /// Reads the next complete line with steady-state strict `1 MiB` enforcement.
     async fn next_line(&mut self) -> Result<Option<Vec<u8>>, &'static str> {
+        match self.next_line_with_replay_discard(false).await? {
+            Some(StdoutLine::Complete(line)) => Ok(Some(line)),
+            Some(StdoutLine::DiscardedOversizedUpdate) => Err("acp_line_too_large"),
+            None => Ok(None),
+        }
+    }
+
+    /// Reads the next complete line without losing framing state if cancelled
+    /// inside `tokio::select!`. When `allow_oversized_update == true` (strictly
+    /// during `session/load`), oversized `session/update` notifications without
+    /// any top-level `"id"` are stream-discarded in O(1) memory up to `16 MiB`.
+    async fn next_line_with_replay_discard(
+        &mut self,
+        allow_oversized_update: bool,
+    ) -> Result<Option<StdoutLine>, &'static str> {
+        if self.discarding.is_some() && !allow_oversized_update {
+            self.discarding = None;
+            return Err("acp_line_too_large");
+        }
         loop {
             while self.pos < self.pending.len() {
                 let b = self.pending[self.pos];
                 self.pos += 1;
+                if let Some(disc) = self.discarding.as_mut() {
+                    if b == b'\n' {
+                        self.pending_cr = false;
+                        let finished = self.discarding.take();
+                        if finished
+                            .is_some_and(|d| d.scanner.is_valid_oversized_session_update())
+                        {
+                            return Ok(Some(StdoutLine::DiscardedOversizedUpdate));
+                        }
+                        return Err("acp_line_too_large");
+                    }
+                    if self.pending_cr {
+                        self.pending_cr = false;
+                        disc.total_bytes = disc.total_bytes.saturating_add(1);
+                        disc.scanner.feed_byte(b'\r');
+                        if disc.total_bytes > ACP_MAX_REPLAY_UPDATE_DISCARD_BYTES
+                            || !disc.scanner.syntax_ok
+                            || disc.scanner.seen_any_id_key
+                        {
+                            self.discarding = None;
+                            return Err("acp_line_too_large");
+                        }
+                    }
+                    if b == b'\r' {
+                        self.pending_cr = true;
+                        continue;
+                    }
+                    disc.total_bytes = disc.total_bytes.saturating_add(1);
+                    disc.scanner.feed_byte(b);
+                    if disc.total_bytes > ACP_MAX_REPLAY_UPDATE_DISCARD_BYTES
+                        || !disc.scanner.syntax_ok
+                        || disc.scanner.seen_any_id_key
+                    {
+                        self.discarding = None;
+                        return Err("acp_line_too_large");
+                    }
+                    continue;
+                }
                 if b == b'\n' {
                     self.pending_cr = false;
-                    return Ok(Some(std::mem::take(&mut self.line)));
+                    return Ok(Some(StdoutLine::Complete(std::mem::take(&mut self.line))));
                 }
                 if self.pending_cr {
                     self.pending_cr = false;
                     if self.line.len() >= ACP_MAX_LINE_BYTES {
-                        self.line.clear();
-                        return Err("acp_line_too_large");
+                        self.enter_discard_mode(allow_oversized_update, b'\r')?;
+                    } else {
+                        self.line.push(b'\r');
                     }
-                    self.line.push(b'\r');
                 }
                 if b == b'\r' {
                     self.pending_cr = true;
                     continue;
                 }
+                if let Some(disc) = self.discarding.as_mut() {
+                    disc.total_bytes = disc.total_bytes.saturating_add(1);
+                    disc.scanner.feed_byte(b);
+                    if disc.total_bytes > ACP_MAX_REPLAY_UPDATE_DISCARD_BYTES
+                        || !disc.scanner.syntax_ok
+                        || disc.scanner.seen_any_id_key
+                    {
+                        self.discarding = None;
+                        return Err("acp_line_too_large");
+                    }
+                    continue;
+                }
                 if self.line.len() >= ACP_MAX_LINE_BYTES {
-                    self.line.clear();
-                    return Err("acp_line_too_large");
+                    self.enter_discard_mode(allow_oversized_update, b)?;
+                    continue;
                 }
                 self.line.push(b);
             }
             if self.eof {
+                if let Some(mut disc) = self.discarding.take() {
+                    if self.pending_cr {
+                        self.pending_cr = false;
+                        disc.total_bytes = disc.total_bytes.saturating_add(1);
+                        disc.scanner.feed_byte(b'\r');
+                    }
+                    if disc.total_bytes <= ACP_MAX_REPLAY_UPDATE_DISCARD_BYTES
+                        && disc.scanner.is_valid_oversized_session_update()
+                    {
+                        return Ok(Some(StdoutLine::DiscardedOversizedUpdate));
+                    }
+                    return Err("acp_line_too_large");
+                }
                 if self.pending_cr {
                     self.pending_cr = false;
                     if self.line.len() >= ACP_MAX_LINE_BYTES {
-                        self.line.clear();
+                        self.enter_discard_mode(allow_oversized_update, b'\r')?;
+                        if let Some(disc) = self.discarding.take()
+                            && disc.scanner.is_valid_oversized_session_update()
+                        {
+                            return Ok(Some(StdoutLine::DiscardedOversizedUpdate));
+                        }
                         return Err("acp_line_too_large");
                     }
                     self.line.push(b'\r');
@@ -1778,7 +2539,7 @@ impl StdoutLineReader {
                 if self.line.is_empty() {
                     return Ok(None);
                 }
-                return Ok(Some(std::mem::take(&mut self.line)));
+                return Ok(Some(StdoutLine::Complete(std::mem::take(&mut self.line))));
             }
             self.pending.clear();
             self.pos = 0;
@@ -2055,11 +2816,85 @@ fn handle_client_bound_request(
     Ok(())
 }
 
+/// Strictly parses `agentCapabilities.promptCapabilities.image` (and optional
+/// `prompt_capabilities.image`) accepting ONLY `Bool(true)` or strictly empty
+/// `Object({})` as `true` (`HS-ACP-013`). Rejects non-empty objects, wrong types,
+/// or contradictory camelCase vs snake_case values fail-closed to `false`.
+fn parse_prompt_image_capability(
+    init_result: &Value,
+    execution: &str,
+    on_log: &Arc<dyn Fn(&str) + Send + Sync>,
+) -> bool {
+    let Some(caps) = init_result.get("agentCapabilities") else {
+        return false;
+    };
+    let Some(caps_obj) = caps.as_object() else {
+        on_log(&format!(
+            "acp event=malformed_image_capability execution={execution} reason=agentCapabilities_not_object"
+        ));
+        return false;
+    };
+    let mut parsed_camel: Option<bool> = None;
+    if let Some(pc) = caps_obj.get("promptCapabilities") {
+        let Some(pc_obj) = pc.as_object() else {
+            on_log(&format!(
+                "acp event=malformed_image_capability execution={execution} reason=promptCapabilities_not_object"
+            ));
+            return false;
+        };
+        if let Some(img) = pc_obj.get("image") {
+            match img {
+                Value::Bool(b) => parsed_camel = Some(*b),
+                Value::Object(map) if map.is_empty() => parsed_camel = Some(true),
+                _ => {
+                    on_log(&format!(
+                        "acp event=malformed_image_capability execution={execution} reason=invalid_camel_image"
+                    ));
+                    return false;
+                }
+            }
+        }
+    }
+    let mut parsed_snake: Option<bool> = None;
+    if let Some(pc) = caps_obj.get("prompt_capabilities") {
+        let Some(pc_obj) = pc.as_object() else {
+            on_log(&format!(
+                "acp event=malformed_image_capability execution={execution} reason=prompt_capabilities_not_object"
+            ));
+            return false;
+        };
+        if let Some(img) = pc_obj.get("image") {
+            match img {
+                Value::Bool(b) => parsed_snake = Some(*b),
+                Value::Object(map) if map.is_empty() => parsed_snake = Some(true),
+                _ => {
+                    on_log(&format!(
+                        "acp event=malformed_image_capability execution={execution} reason=invalid_snake_image"
+                    ));
+                    return false;
+                }
+            }
+        }
+    }
+    match (parsed_camel, parsed_snake) {
+        (Some(a), Some(b)) if a != b => {
+            on_log(&format!(
+                "acp event=malformed_image_capability execution={execution} reason=contradictory_camel_snake"
+            ));
+            false
+        }
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        (None, None) => false,
+    }
+}
+
 /// Live ACP stdio session handle implementing [`StructuredBackend`].
 pub(crate) struct AcpSession {
     acp_gen: u64,
     pid: i64,
     session_id: String,
+    supports_images: bool,
     next_rpc_id: Arc<AtomicU64>,
     cmd_tx: mpsc::Sender<AcpCmd>,
     turn_gate: Arc<Mutex<StructuredTurnGate>>,
@@ -2098,6 +2933,10 @@ impl AcpSession {
 
     pub(crate) fn session_id(&self) -> &str {
         &self.session_id
+    }
+
+    pub(crate) fn supports_images(&self) -> bool {
+        self.supports_images
     }
 
     pub(crate) fn is_alive(&self) -> bool {
@@ -2213,7 +3052,7 @@ impl AcpSession {
         )
         .await;
 
-        let (session_id, next_rpc_id_start, model_config_id) = match handshake_res {
+        let (session_id, next_rpc_id_start, model_config_id, supports_images) = match handshake_res {
             Ok(ok) => ok,
             Err(err) => {
                 drop(stdin_tx);
@@ -2292,6 +3131,7 @@ impl AcpSession {
             acp_gen,
             pid,
             session_id,
+            supports_images,
             next_rpc_id,
             cmd_tx,
             turn_gate,
@@ -2313,7 +3153,7 @@ impl AcpSession {
         deadline: tokio::time::Instant,
         host_shutdown: &mut watch::Receiver<bool>,
         candidate_abort_rx: &mut watch::Receiver<bool>,
-    ) -> Result<(String, u64, Option<String>), TransportError> {
+    ) -> Result<(String, u64, Option<String>, bool), TransportError> {
         let mut rpc_id: u64 = 1;
         let init_req = json!({
             "jsonrpc": "2.0",
@@ -2334,6 +3174,7 @@ impl AcpSession {
             rpc_id,
             &spec.execution,
             None,
+            false,
             &mut staged_config_ids,
             stdin_tx,
             stdin_fault_rx,
@@ -2362,6 +3203,8 @@ impl AcpSession {
                 "initialize returned missing or unsupported protocolVersion (expected 1)",
             ));
         }
+        let supports_images =
+            parse_prompt_image_capability(&init_result, &spec.execution, &spec.on_log);
         let caps = init_result.get("agentCapabilities");
         let load_supported = caps
             .and_then(|c| c.get("loadSession").or_else(|| c.get("load_session")))
@@ -2401,6 +3244,7 @@ impl AcpSession {
                 rpc_id,
                 &spec.execution,
                 Some(prev_sid),
+                true,
                 &mut staged_config_ids,
                 stdin_tx,
                 stdin_fault_rx,
@@ -2448,7 +3292,7 @@ impl AcpSession {
                             spec.sink.emit_for_session(Some(loaded), ev);
                         }
                     }
-                    return Ok((loaded.to_owned(), rpc_id + 1, model_config_id));
+                    return Ok((loaded.to_owned(), rpc_id + 1, model_config_id, supports_images));
                 }
                 RpcReply::Error { code, message } => {
                     // Discard any capability updates staged during failed `session/load`
@@ -2490,6 +3334,7 @@ impl AcpSession {
             rpc_id,
             &spec.execution,
             None,
+            false,
             &mut staged_config_ids,
             stdin_tx,
             stdin_fault_rx,
@@ -2539,7 +3384,7 @@ impl AcpSession {
                 spec.sink.emit_for_session(Some(sid), ev);
             }
         }
-        Ok((sid.to_owned(), rpc_id + 1, model_config_id))
+        Ok((sid.to_owned(), rpc_id + 1, model_config_id, supports_images))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2547,6 +3392,7 @@ impl AcpSession {
         expected_id: u64,
         execution: &str,
         expected_session_id: Option<&str>,
+        allow_oversized_replay_update: bool,
         staged_config_ids: &mut Vec<(String, String)>,
         stdin_tx: &mpsc::Sender<String>,
         stdin_fault_rx: &mut watch::Receiver<Option<&'static str>>,
@@ -2580,9 +3426,16 @@ impl AcpSession {
                         return Err(coded(code));
                     }
                 }
-                line_res = reader.next_line() => {
-                    let Some(raw) = line_res.map_err(coded)? else {
-                        return Err(coded("acp_unavailable"));
+                line_res = reader.next_line_with_replay_discard(allow_oversized_replay_update) => {
+                    let raw = match line_res.map_err(coded)? {
+                        None => return Err(coded("acp_unavailable")),
+                        Some(StdoutLine::DiscardedOversizedUpdate) => {
+                            on_log(&format!(
+                                "acp event=session_load_oversized_update_skipped execution={execution}"
+                            ));
+                            continue;
+                        }
+                        Some(StdoutLine::Complete(raw)) => raw,
                     };
                     if raw.iter().all(u8::is_ascii_whitespace) {
                         continue;
@@ -2653,6 +3506,7 @@ impl AcpSession {
         rpc_id: u64,
         turn_id: String,
         prompt: String,
+        images: Vec<SubmitTurnImage>,
     ) -> PromptOutcome {
         let (reply_tx, reply_rx) = oneshot::channel();
         if self
@@ -2661,6 +3515,7 @@ impl AcpSession {
                 rpc_id,
                 turn_id,
                 prompt,
+                images,
                 reply_tx,
             })
             .await
@@ -2816,6 +3671,10 @@ impl StructuredBackend for AcpSession {
         self.session_id()
     }
 
+    fn supports_images(&self) -> bool {
+        self.supports_images()
+    }
+
     fn is_alive(&self) -> bool {
         self.is_alive()
     }
@@ -2840,7 +3699,10 @@ impl StructuredBackend for AcpSession {
         &self,
         req: SubmitTurn,
     ) -> Pin<Box<dyn Future<Output = TurnOutcome> + Send + '_>> {
-        Box::pin(async move { self.run_prompt(req.rpc_id, req.turn_id, req.text).await })
+        Box::pin(async move {
+            self.run_prompt(req.rpc_id, req.turn_id, req.text, req.images)
+                .await
+        })
     }
 
     fn cancel_turn(&self, expected_gen: u64, target_rpc_id: u64) -> bool {
@@ -3094,7 +3956,7 @@ async fn run_acp_io_actor(
                             *frozen_rx.borrow(),
                         ));
                     }
-                    Some(AcpCmd::Prompt { rpc_id, turn_id, prompt, reply_tx }) => {
+                    Some(AcpCmd::Prompt { rpc_id, turn_id, prompt, images, reply_tx }) => {
                         if active.is_some() || pending_set_model.is_some() {
                             let _ = reply_tx.send(PromptOutcome::Indeterminate {
                                 code: "acp_protocol_error",
@@ -3107,13 +3969,27 @@ async fn run_acp_io_actor(
                         // EVERY terminal outcome comes strictly from a correlated
                         // child response (never synthesized `Cancelled`, `HS-ACP-005`, `HS-ACP-007`).
                         let cancelled_early = lock(&turn_gate).take_cancel(rpc_id);
+                        let mut blocks = Vec::with_capacity(
+                            images.len() + usize::from(!prompt.is_empty() || images.is_empty()),
+                        );
+                        if !prompt.is_empty() || images.is_empty() {
+                            blocks.push(json!({"type": "text", "text": prompt}));
+                        }
+                        for img in images {
+                            let b64 = base64::engine::general_purpose::STANDARD.encode(&img.data);
+                            blocks.push(json!({
+                                "type": "image",
+                                "mimeType": img.mime_type,
+                                "data": b64
+                            }));
+                        }
                         let req = json!({
                             "jsonrpc": "2.0",
                             "id": rpc_id,
                             "method": "session/prompt",
                             "params": {
                                 "sessionId": session_id,
-                                "prompt": [{"type": "text", "text": prompt}]
+                                "prompt": blocks
                             }
                         });
                         if let Err(code) = try_send_json(&stdin_tx, &req) {
@@ -4561,6 +5437,7 @@ mod tests {
             source: "enqueue".into(),
             text: "prefix \x1b]52;c;".into(),
             continuation: false,
+            attachments: Vec::new(),
         });
         tr2.push(AcpAttachEvent::TurnStart {
             seq: 0,
@@ -4568,6 +5445,7 @@ mod tests {
             source: "enqueue".into(),
             text: "ZXZpbA==\x07 suffix".into(),
             continuation: true,
+            attachments: Vec::new(),
         });
         let plain = String::from_utf8_lossy(&tr2.render_plain_tail()).into_owned();
         assert!(plain.contains("prefix"));
@@ -4579,7 +5457,7 @@ mod tests {
     #[test]
     fn transcript_ring_snapshot_and_subscribe_are_ordered_and_sanitized_in_observe() {
         let tr = AcpTranscript::new();
-        tr.push_turn_start("t1", "enqueue", "hello \x1b[31mworld\x1b[0m");
+        tr.push_turn_start("t1", "enqueue", "hello \x1b[31mworld\x1b[0m", Vec::new());
         tr.push_assistant_chunk("t1", "reply \x1b]52;c;abc\x07ok");
         tr.push_tool_call("t1", "c1", "read", "read\x1b[2Jfile", "completed", "");
         tr.push_turn_end("t1", "end_turn", "");
@@ -4730,6 +5608,7 @@ while True:
                 origin: crate::structured::TurnOrigin::External,
                 source: "enqueue".to_owned(),
                 text: "FAST".to_owned(),
+                images: Vec::new(),
             })
             .await;
         assert_eq!(
@@ -4763,6 +5642,7 @@ while True:
                 origin: crate::structured::TurnOrigin::Human,
                 source: "human".to_owned(),
                 text: "SLOW_WAIT".to_owned(),
+                images: Vec::new(),
             })
             .await;
         assert!(!delayed_cancel.await?, "delayed gen-1 cancel must return false");
@@ -4791,6 +5671,7 @@ while True:
                 origin: crate::structured::TurnOrigin::External,
                 source: "enqueue".to_owned(),
                 text: "SLOW_WAIT".to_owned(),
+                images: Vec::new(),
             })
             .await;
         assert!(good_cancel.await?, "matching gen-2 cancel must be accepted");
@@ -4810,6 +5691,7 @@ while True:
                 origin: crate::structured::TurnOrigin::External,
                 source: "enqueue".to_owned(),
                 text: "SLOW_WAIT".to_owned(),
+                images: Vec::new(),
             })
             .await;
         assert_eq!(out4, TurnOutcome::Cancelled);
@@ -4979,11 +5861,11 @@ while True:
         );
         staged.retain_session_staged("fresh-sid");
         assert_eq!(live_tr.current_model(), "stale-old-model");
-        staged.publish(Arc::clone(&live_tr), 1);
+        staged.publish(Arc::clone(&live_tr), 1, false);
         assert_eq!(live_tr.current_model(), "fresh-new-model");
         // Empty-capability replacement resets both ring & private snapshots cleanly!
         let empty_staged = StagedCandidateSink::new();
-        empty_staged.publish(Arc::clone(&live_tr), 2);
+        empty_staged.publish(Arc::clone(&live_tr), 2, false);
         // Generation-1 late invalidation MUST NOT wipe generation-2 published model!
         live_tr.push_model_info("gen2-model".to_owned(), vec![], true);
         assert!(
@@ -4992,7 +5874,7 @@ while True:
         );
         assert_eq!(live_tr.current_model(), "gen2-model");
         let empty_staged2 = StagedCandidateSink::new();
-        empty_staged2.publish(Arc::clone(&live_tr), 3);
+        empty_staged2.publish(Arc::clone(&live_tr), 3, false);
         let (rep_evs, rep_caps, rep_seq, _) = live_tr.snapshot_and_subscribe_with_caps();
         assert!(rep_caps.current_model.is_empty());
         assert!(rep_caps.available_commands.is_empty());
@@ -5063,7 +5945,7 @@ for raw in sys.stdin:
         })
         .await?;
         let leak_live = Arc::new(AcpTranscript::new());
-        leak_staged.publish(Arc::clone(&leak_live), 1);
+        leak_staged.publish(Arc::clone(&leak_live), 1, leak_drv.supports_images());
         let (_, leak_caps, _, _) = leak_live.snapshot_and_subscribe_with_caps();
         assert!(
             leak_caps.available_commands.is_empty(),
@@ -5182,7 +6064,7 @@ for raw in sys.stdin:
         })
         .await?;
         let live_sub = Arc::new(AcpTranscript::new());
-        staged_sub.publish(Arc::clone(&live_sub), 1);
+        staged_sub.publish(Arc::clone(&live_sub), 1, drv.supports_images());
         let (_, caps1, _, _) = live_sub.snapshot_and_subscribe_with_caps();
         assert_eq!(caps1.current_model, "model-a");
         assert_eq!(
@@ -5265,6 +6147,7 @@ for raw in sys.stdin:
                 origin: crate::structured::TurnOrigin::Human,
                 source: "human".to_owned(),
                 text: "hi".to_owned(),
+                images: Vec::new(),
             })
             .await;
         match out {
@@ -5289,6 +6172,7 @@ for raw in sys.stdin:
                 origin: crate::structured::TurnOrigin::Human,
                 source: "human".to_owned(),
                 text: "zero-refusal".to_owned(),
+                images: Vec::new(),
             })
             .await;
         match out_zero {
@@ -5313,6 +6197,7 @@ for raw in sys.stdin:
                 origin: crate::structured::TurnOrigin::Human,
                 source: "human".to_owned(),
                 text: "quota-only".to_owned(),
+                images: Vec::new(),
             })
             .await;
         match out_quota {
@@ -5573,7 +6458,7 @@ for raw in sys.stdin:
                 available_models: Vec::new(),
             },
         );
-        staged.publish(Arc::clone(&tr), 2);
+        staged.publish(Arc::clone(&tr), 2, false);
         assert_eq!(
             tr.current_model(),
             "",
@@ -5597,7 +6482,7 @@ for raw in sys.stdin:
             },
         );
         staged_x.retain_session_staged("fresh-sid");
-        staged_x.publish(Arc::clone(&tr), 3);
+        staged_x.publish(Arc::clone(&tr), 3, false);
         assert_eq!(
             tr.current_model(),
             "fresh-model-keep",
@@ -5624,7 +6509,7 @@ for raw in sys.stdin:
             );
         }
         staged_ovf.retain_session_staged("selected-sid");
-        staged_ovf.publish(Arc::clone(&tr), 4);
+        staged_ovf.publish(Arc::clone(&tr), 4, false);
         assert_eq!(
             tr.current_model(),
             "",
@@ -5726,5 +6611,176 @@ for raw in sys.stdin:
         }
         assert_eq!(versions, vec![3, 4]);
         Ok(())
+    }
+
+    #[test]
+    fn hs_acp_013_image_capability_parser_and_replay_scanner() {
+        let log: Arc<dyn Fn(&str) + Send + Sync> = Arc::new(|_| {});
+        assert!(parse_prompt_image_capability(
+            &json!({"agentCapabilities": {"promptCapabilities": {"image": true}}}),
+            "s",
+            &log
+        ));
+        assert!(parse_prompt_image_capability(
+            &json!({"agentCapabilities": {"promptCapabilities": {"image": {}}}}),
+            "s",
+            &log
+        ));
+        assert!(parse_prompt_image_capability(
+            &json!({"agentCapabilities": {"prompt_capabilities": {"image": true}}}),
+            "s",
+            &log
+        ));
+        // Non-empty object, wrong types, and contradictory camel/snake MUST fail closed to false
+        for bad in [
+            json!({"agentCapabilities": {"promptCapabilities": {"image": false}}}),
+            json!({"agentCapabilities": {"promptCapabilities": {"image": {"maxSize": 100}}}}),
+            json!({"agentCapabilities": {"promptCapabilities": {"image": "true"}}}),
+            json!({"agentCapabilities": {"promptCapabilities": {"image": 1}}}),
+            json!({"agentCapabilities": {"promptCapabilities": {"image": true}, "prompt_capabilities": {"image": false}}}),
+            json!({"agentCapabilities": {}}),
+        ] {
+            assert!(
+                !parse_prompt_image_capability(&bad, "s", &log),
+                "expected false for {bad}"
+            );
+        }
+
+        // JsonTopLevelScanner (P1-5): strict RFC 8259 streaming validator accepting
+        // both field orders for valid `session/update` notifications (including string
+        // values containing literal `\"id\":1`), while rejecting ANY `"id"` object key
+        // at EVERY depth, escaped keys, duplicate `"method"`, malformed nested JSON,
+        // non-session/update, and trailing bytes!
+        for valid in [
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","data":"\"id\":1","arr":[1,-2.5e+3,true,false,null]}}"#,
+            r#"{"jsonrpc":"2.0","params":{"nested":{"toolCallId":"tc-1"}},"method":"session/update"}"#,
+        ] {
+            let mut sc = JsonTopLevelScanner::new();
+            sc.feed_slice(valid.as_bytes());
+            assert!(sc.is_valid_oversized_session_update(), "expected valid: {valid}");
+        }
+        for invalid in [
+            r#"{"jsonrpc":"2.0","id":2,"method":"session/update","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{},"id":2}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"id":99}}"#,
+            r#"{"jsonrpc":"2.0","params":{"nested":{"id":1}},"method":"session/update"}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"\u0069d":2}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","\u0069d":2}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","method":"session/update"}"#,
+            r#"{"jsonrpc":"2.0","method":"other/update","params":{}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":[1,]}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{123:1}}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{}trailing}"#,
+            r#"{"jsonrpc":"2.0","method":"session/update","params":{"unclosed":1}"#,
+        ] {
+            let mut sc = JsonTopLevelScanner::new();
+            sc.feed_slice(invalid.as_bytes());
+            assert!(
+                !sc.is_valid_oversized_session_update(),
+                "expected invalid: {invalid}"
+            );
+        }
+
+        // Downgrade boundary proof (`P1-8`): a raw image 1 byte below 768 KiB (`786_431 B`)
+        // encodes to `1_048_576 B` base64 BEFORE JSON envelope bytes, so its total replay
+        // line strictly exceeds `ACP_MAX_LINE_BYTES` (`1_048_576 B`). A pre-CHG-014 reader
+        // (`allow_oversized_replay = false`) rejects it with `acp_line_too_large`, while
+        // CHG-014 `session/load` (`allow_oversized_replay = true`) discards it cleanly!
+        let raw_768k_minus_1 = vec![0x41u8; 768 * 1024 - 1];
+        let b64_exact_1m = sanctuary_wire::base64_encode(&raw_768k_minus_1);
+        assert_eq!(b64_exact_1m.len(), ACP_MAX_LINE_BYTES);
+        let replay_line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"method\":\"session/update\",\"params\":{{\"sessionId\":\"s1\",\"update\":{{\"sessionUpdate\":\"user_message_chunk\",\"content\":{{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"{b64_exact_1m}\"}}}}}}}}\n"
+        );
+        assert!(replay_line.len() - 1 > ACP_MAX_LINE_BYTES);
+        let rt = tokio::runtime::Builder::new_current_thread().build();
+        assert!(rt.is_ok());
+        if let Ok(rt) = rt {
+            rt.block_on(async {
+                let mut pre_reader = StdoutLineReader::new(std::io::Cursor::new(replay_line.as_bytes()));
+                let pre_res = pre_reader.next_line_with_replay_discard(false).await;
+                assert_eq!(
+                    pre_res.err(),
+                    Some("acp_line_too_large"),
+                    "pre-CHG-014 reader (allow_oversized_update=false) MUST fail acp_line_too_large on 768KiB-1 raw image"
+                );
+                let mut cur_reader = StdoutLineReader::new(std::io::Cursor::new(replay_line.as_bytes()));
+                let cur_res = cur_reader.next_line_with_replay_discard(true).await;
+                assert!(
+                    matches!(cur_res, Ok(Some(StdoutLine::DiscardedOversizedUpdate))),
+                    "CHG-014 session/load reader MUST discard valid oversized session/update: {cur_res:?}"
+                );
+
+                // Gate-2 R2 P1-3: incremental RFC 8259 / RFC 3629 UTF-8 validation across
+                // buffered prefix AND split chunk reads!
+                // 1) Invalid UTF-8 sequences inside oversized string MUST fail `acp_line_too_large`.
+                let invalid_utf8_seqs: [&[u8]; 7] = [
+                    b"\xff",               // invalid lead
+                    b"\x80",               // lone continuation
+                    b"\xc0\xaf",           // overlong 2-byte
+                    b"\xe0\x80\xaf",       // overlong 3-byte
+                    b"\xed\xa0\x80",       // UTF-16 surrogate U+D800
+                    b"\xf4\x90\x80\x80",   // > U+10FFFF
+                    b"\xe2\x82",           // truncated 3-byte before closing quote
+                ];
+                for bad_seq in invalid_utf8_seqs {
+                    let mut raw_bad = Vec::with_capacity(ACP_MAX_LINE_BYTES + 128);
+                    raw_bad.extend_from_slice(
+                        br#"{"jsonrpc":"2.0","method":"session/update","params":{"pad":""#,
+                    );
+                    raw_bad.resize(ACP_MAX_LINE_BYTES + 16, b'A');
+                    raw_bad.extend_from_slice(bad_seq);
+                    raw_bad.extend_from_slice(b"\"}}\n");
+                    let mut bad_reader = StdoutLineReader::new(std::io::Cursor::new(raw_bad));
+                    assert_eq!(
+                        bad_reader.next_line_with_replay_discard(true).await.err(),
+                        Some("acp_line_too_large"),
+                        "invalid UTF-8 {bad_seq:02x?} inside oversized replay MUST fail acp_line_too_large"
+                    );
+                }
+
+                // 2) Valid multibyte UTF-8 (2-byte `é`, 3-byte `€`, 4-byte `🚀`) split
+                //    RIGHT ACROSS the `ACP_MAX_LINE_BYTES` prefix boundary AND across small
+                //    7-byte `AsyncRead` chunks MUST pass cleanly!
+                struct TinyChunkReader {
+                    data: Vec<u8>,
+                    pos: usize,
+                }
+                impl tokio::io::AsyncRead for TinyChunkReader {
+                    fn poll_read(
+                        mut self: std::pin::Pin<&mut Self>,
+                        _cx: &mut std::task::Context<'_>,
+                        buf: &mut tokio::io::ReadBuf<'_>,
+                    ) -> std::task::Poll<std::io::Result<()>> {
+                        let rem = self.data.len().saturating_sub(self.pos);
+                        let take = rem.min(buf.remaining()).min(7);
+                        if take > 0 {
+                            let end = self.pos + take;
+                            buf.put_slice(&self.data[self.pos..end]);
+                            self.pos = end;
+                        }
+                        std::task::Poll::Ready(Ok(()))
+                    }
+                }
+                for multibyte in ["é", "€", "🚀"] {
+                    let prefix = br#"{"jsonrpc":"2.0","method":"session/update","params":{"pad":""#;
+                    let mut raw_ok = Vec::with_capacity(ACP_MAX_LINE_BYTES + 64);
+                    raw_ok.extend_from_slice(prefix);
+                    // Place lead byte at `ACP_MAX_LINE_BYTES - 1` so continuation bytes cross the 1 MiB seam!
+                    raw_ok.resize(ACP_MAX_LINE_BYTES - 1, b'A');
+                    raw_ok.extend_from_slice(multibyte.as_bytes());
+                    raw_ok.extend_from_slice("é€🚀\"}}\n".as_bytes());
+                    let mut ok_reader = StdoutLineReader::new(TinyChunkReader {
+                        data: raw_ok,
+                        pos: 0,
+                    });
+                    let ok_res = ok_reader.next_line_with_replay_discard(true).await;
+                    assert!(
+                        matches!(ok_res, Ok(Some(StdoutLine::DiscardedOversizedUpdate))),
+                        "valid split UTF-8 ({multibyte}) across 1 MiB seam MUST succeed: {ok_res:?}"
+                    );
+                }
+            });
+        }
     }
 }

@@ -933,17 +933,43 @@ impl SessionStore {
     }
 
     /// Explicit fresh start under the original exclusive lock. Never discard
-    /// an interrupted update, unresolved custody interlock, or substituted leaf.
+    /// an interrupted update, unresolved custody interlock, substituted leaf,
+    /// or tampered `acp-media` spool. Removes `state.json` durably BEFORE
+    /// cleaning validated `acp-media` blobs (`HS-ACP-013`).
     pub fn reset(&self) -> Result<(), StoreError> {
         self.lock.verify()?;
         self.check_not_custody_poisoned()?;
         let dir = &self.lock.dir;
         self.check_pending()?;
+        let spool = crate::media::MediaSpool::open_existing_from_parent(&dir.0)?;
+        if let Some(ref sp) = spool {
+            sp.preflight_validate_entries()?;
+        }
         if dir.check_destination("state.json", None)? {
             dir.unlink("state.json")?;
         }
         self.lock.mark_uninitialized()?;
-        dir.sync()
+        dir.sync()?;
+        if let Some(ref sp) = spool {
+            sp.unlink_all_for_reset()?;
+        }
+        Ok(())
+    }
+
+    /// Opens or creates the descriptor-anchored `0700` `<state_dir>/acp-media/`
+    /// spool strictly under this exclusively locked [`SessionStore`] (`HS-ACP-013`).
+    pub fn open_or_create_media_spool(&self) -> Result<crate::MediaSpool, StoreError> {
+        self.lock.verify()?;
+        self.check_not_custody_poisoned()?;
+        crate::media::MediaSpool::open_or_create_from_parent(&self.lock.dir.0)
+    }
+
+    /// Opens `<state_dir>/acp-media/` if it already exists (`Ok(None)` on `ENOENT`)
+    /// strictly under this exclusively locked [`SessionStore`] (`HS-ACP-013`).
+    pub fn open_existing_media_spool(&self) -> Result<Option<crate::MediaSpool>, StoreError> {
+        self.lock.verify()?;
+        self.check_not_custody_poisoned()?;
+        crate::media::MediaSpool::open_existing_from_parent(&self.lock.dir.0)
     }
 
     fn check_pending(&self) -> Result<(), StoreError> {
@@ -994,6 +1020,20 @@ impl SessionStore {
                 .saturating_add(r#"{"id":"","source":"","prompt":"","created_at":""}"#.len());
             for text in [&item.id, &item.source, &item.prompt, &item.created_at] {
                 queued_bytes = queued_bytes.saturating_add(text.len());
+            }
+            if !item.attachments.is_empty() {
+                queued_bytes = queued_bytes.saturating_add(r#","attachments":[]"#.len());
+                for att in &item.attachments {
+                    queued_bytes = queued_bytes
+                        .saturating_add(
+                            r#"{"media_id":"","mime_type":"","byte_len":0,"sha256":"","name":""}"#
+                                .len(),
+                        )
+                        .saturating_add(att.media_id.len())
+                        .saturating_add(att.mime_type.len())
+                        .saturating_add(att.sha256.len())
+                        .saturating_add(att.name.len());
+                }
             }
             if queued_bytes > MAX_FRAME_BYTES {
                 return Err(StoreError::StateCapacityExceeded);
@@ -1107,16 +1147,36 @@ pub(crate) fn atomic_write_unchecked(
 
 /// Journal integrity only: never mutate or renumber records during validation.
 pub fn validate_state(state: &State) -> Result<(), StoreError> {
+    let has_acp_media = sanctuary_wire::state_has_acp_media(state);
     let version_valid = match state.version {
-        1 => state.notice_mode.is_empty() && state.admission.is_none(),
-        2 => state.notice_mode.is_empty() && state.admission.is_some(),
+        1 => !has_acp_media && state.notice_mode.is_empty() && state.admission.is_none(),
+        2 => !has_acp_media && state.notice_mode.is_empty() && state.admission.is_some(),
         3 | 4 => {
-            state.notice_mode == "work-reference"
+            !has_acp_media
+                && state.notice_mode == "work-reference"
                 && state.admission.is_none()
                 && state.protocol.is_some()
         }
+        5 => {
+            has_acp_media
+                && state.mode == Some(sanctuary_wire::WireMode::Interactive)
+                && state.interactive_backend == Some(sanctuary_wire::WireInteractiveBackend::Acp)
+                && state.notice_mode.is_empty()
+                && state.admission.is_none()
+                && state.protocol.is_none()
+                && state.notification.is_none()
+        }
         _ => false,
     };
+    if !state.acp_media_quarantined_reason.is_empty()
+        && (sanctuary_wire::validate_acp_media_quarantine_reason(
+            &state.acp_media_quarantined_reason,
+        )
+        .is_err()
+            || state.fence != Some(sanctuary_wire::WireFence::Unknown))
+    {
+        return Err(StoreError::StateCorrupt);
+    }
     if !version_valid
         || sanctuary_wire::ExecutionId::parse(&state.execution).is_err()
         || state.epoch == 0
@@ -1242,6 +1302,9 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
         previous = record.sequence;
     }
     let mut pending_ids = HashSet::new();
+    let mut media_ids = HashSet::new();
+    let mut seat_media_files: usize = 0;
+    let mut seat_media_bytes: usize = 0;
     for item in state.pending_interactive.iter() {
         if item.id.is_empty()
             || !pending_ids.insert(&item.id)
@@ -1258,6 +1321,42 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
             }
         } else if sanctuary_wire::CoalesceKey::parse(&item.coalesce_key).is_err() {
             return Err(StoreError::StateCorrupt);
+        }
+        if !item.attachments.is_empty() {
+            if state.mode != Some(sanctuary_wire::WireMode::Interactive)
+                || state.interactive_backend != Some(sanctuary_wire::WireInteractiveBackend::Acp)
+                || item.source != "human"
+                || item.rev == 0
+                || !item.coalesce_key.is_empty()
+                || item.coalesced_count != 0
+                || item.internal_origin.is_some()
+                || item.attachments.len() > sanctuary_wire::MAX_ACP_TURN_IMAGES
+            {
+                return Err(StoreError::StateCorrupt);
+            }
+            let mut turn_bytes: usize = 0;
+            for att in &item.attachments {
+                let len = usize::try_from(att.byte_len).map_err(|_| StoreError::StateCorrupt)?;
+                if sanctuary_wire::validate_acp_media_id(&att.media_id).is_err()
+                    || !media_ids.insert(att.media_id.as_str())
+                    || sanctuary_wire::validate_acp_image_mime(&att.mime_type).is_err()
+                    || len == 0
+                    || len > sanctuary_wire::MAX_ACP_IMAGE_BYTES
+                    || sanctuary_wire::validate_sha256_hex(&att.sha256).is_err()
+                    || sanctuary_wire::validate_acp_attachment_name(&att.name).is_err()
+                {
+                    return Err(StoreError::StateCorrupt);
+                }
+                turn_bytes = turn_bytes.saturating_add(len);
+                seat_media_files = seat_media_files.saturating_add(1);
+                seat_media_bytes = seat_media_bytes.saturating_add(len);
+            }
+            if turn_bytes > sanctuary_wire::MAX_ACP_TURN_IMAGE_BYTES
+                || seat_media_files > sanctuary_wire::MAX_ACP_SEAT_SPOOL_FILES
+                || seat_media_bytes > sanctuary_wire::MAX_ACP_SEAT_SPOOL_BYTES
+            {
+                return Err(StoreError::StateCorrupt);
+            }
         }
     }
     if let Some(goal) = state.goal.as_ref() {

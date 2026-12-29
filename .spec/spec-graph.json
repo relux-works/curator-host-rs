@@ -1,5 +1,5 @@
 {
-  "board_seq": 1076,
+  "board_seq": 1109,
   "edges": [
     {
       "kind": "supports",
@@ -301,8 +301,8 @@
       "entity_id": "ent_rsqnqy7nlvbpmxykcbqpevv444",
       "file": "specs/SPEC-013.md",
       "key": "SPEC-013",
-      "rev_id": "rev_44ooavnz7vgesdged6pinmqsnm",
-      "rev_no": 11,
+      "rev_id": "rev_pjc3rs6yycax44tu5ryzzhrepi",
+      "rev_no": 19,
       "state": "accepted",
       "support_state": "supported",
       "title": "SPEC-013: Zero-Cognition ACP Interactive Backend (interactive_backend = \"acp\") and Host-Owned Split-Input Attach TUI",
@@ -421,11 +421,11 @@
       "entity_id": "ent_d4josueh2hmdyeb3c5wgaxjmry",
       "file": "specs/CONF-009.md",
       "key": "CONF-009",
-      "rev_id": "rev_aliwx4zxnlapdggwi7i2dpwvbq",
-      "rev_no": 9,
+      "rev_id": "rev_2z5trfll7762xm4bhzdqbm4jsu",
+      "rev_no": 16,
       "state": "accepted",
       "support_state": "supported",
-      "title": "CONF-009: Zero-Cognition ACP Interactive Backend & Split-Input Attach TUI Conformance Suite (SPEC-013)",
+      "title": "CONF-009: ACP Interactive Backend & Split-Input Attach TUI Conformance Suite",
       "type": "conformance"
     }
   ],
