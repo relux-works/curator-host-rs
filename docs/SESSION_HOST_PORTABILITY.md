@@ -6,11 +6,9 @@ code couples to, how every brand-specific default is overridden, and how to run
 the host next to any orchestrator (for example `herdr-core`) with no
 `haligward` binary or configuration installed.
 
-Every claim below was checked against the canonical Rust CLI/crates (`crates/*`).
-Go compatibility packages (`internal/sessionhost`, `internal/unstuck`) preserve
-wire parity (`runner_started_at`), `~/.curator/session-host` home resolution,
-and PID-wraparound identity checks. Where a behaviour is a known limitation, it
-is listed under [Known limitations](#known-limitations) rather than hidden.
+Every claim below was checked against the authoritative Rust CLI/crates (`crates/*`;
+legacy Go sources were retired per `PRINC-002`). Where a behaviour is a known
+limitation, it is listed under [Known limitations](#known-limitations) rather than hidden.
 
 ## 1. Zero-Coupling Audit Summary
 
@@ -48,10 +46,11 @@ only by:
 A plain `start --execution X --mode headless|interactive` never resolves a
 provider.
 
-`up` never calls the runtime provider: it launches every declarative seat with
-the canonical `haligward run` (see section 3.6), so it needs a `haligward`
-executable instead. `--runtime-provider` is still accepted by `up` as a
-compatibility no-op.
+`up` never calls the runtime provider: it launches interactive declarative seats
+with the canonical `curator run` (compat fallback `haligward run`; see section
+3.6) and headless declarative seats from a persisted `sessions/<seat>/plan.json`,
+so interactive seats need a `curator` (or legacy `haligward`) executable instead.
+`--runtime-provider` is still accepted by `up` as a compatibility no-op.
 
 ### 1.3 Brand-default seams and their overrides
 
@@ -68,7 +67,7 @@ are listed highest precedence first, as implemented.
 | Detach marker (`DETACHED_ENV_VARS`) | `CURATOR_HOST_DETACHED` | `HALIGWARD_SANCTUARY_DETACHED`, `ARCHON_SANCTUARY_DETACHED`, and `CURATOR_SANCTUARY_DETACHED` are scrubbed across every spawn boundary alongside it. |
 | Unstuck config | `<effective_home>/unstuck.toml` | `--unstuck-config`; env `CURATOR_HOST_UNSTUCK_CONFIG` / `CURATOR_UNSTUCK_CONFIG` / `HALIGWARD_UNSTUCK_CONFIG` / `ARCHON_UNSTUCK_CONFIG`; otherwise existing `unstuck.{json,toml}` under the effective session home or brand fallbacks. |
 | Host re-exec binary for `up` | the current executable | env `HALIGWARD_SANCTUARY_BIN` (optional). |
-| Launcher executable for `up` | `curator` (then `haligward`) on `PATH` or `$HOME/.local/bin` | `--curator-bin` / `--haligward-bin` > `CURATOR_BIN` > `HALIGWARD_BIN`. Invalid or non-executable overrides fail closed before stopping or resetting a live seat (`invalid_haligward_bin`). |
+| Launcher executable for `up` (interactive seats) | `curator` on `PATH` > `$HOME/.local/bin/curator` > `haligward` on `PATH` > `$HOME/.local/bin/haligward` > bare `curator` | `--curator-bin` / `--haligward-bin` > `CURATOR_BIN` > `HALIGWARD_BIN`. Invalid or non-executable overrides fail closed before stopping or resetting a live seat (`invalid_haligward_bin`). |
 
 Outbound environment given to native interactive children injects all three
 `HALIGWARD_SESSION_EXECUTION`, `ARCHON_SESSION_EXECUTION`, and
@@ -154,7 +153,7 @@ state; the orchestrator owns nothing inside the home directory.
 | Command | Purpose | Exit codes |
 |---|---|---|
 | `start` / `serve` | Start a host (`--detach` for a daemon). | `0` ok; `1` runtime failure; `2` bad arguments |
-| `up` | Start declarative seats from `sessions/*/launch.json` with `haligward run` (section 3.6). | `0` all ok; `1` any seat failed; `2` bad arguments |
+| `up` | Start declarative seats from `sessions/*/launch.json` (interactive via `curator run` [compat `haligward`]; headless via `sessions/<seat>/plan.json`; section 3.6). | `0` all ok; `1` any seat failed; `2` bad arguments |
 | `status`, `observe` | Read session state. | `0`/`1`/`2` |
 | `list [--active] [--timeout]` | List sessions in a home. | `0`/`1`/`2` |
 | `doctor [--strict] [--check-clis] [--json]` | Diagnose a home. | `0` clean; `1` errors (or warnings with `--strict`); `2` bad arguments |
@@ -164,16 +163,18 @@ state; the orchestrator owns nothing inside the home directory.
 
 Argument validation has no side effects; unknown flags exit `2`.
 
-### 3.2 Closed 26-op UDS contract (`SPEC-009` / `SPEC-011`)
+### 3.2 Closed 33-op UDS contract (`SPEC-009` / `SPEC-011`)
 
-`host.sock` speaks single-line NDJSON. The request `op` is one of exactly 26
+`host.sock` speaks single-line NDJSON. The request `op` is one of exactly 33
 values:
 
 `status`, `observe`, `enqueue`, `hold`, `release`, `stop`, `goal.set`,
-`goal.clear`, `goal.status`, `goal.advance`, `switch_mode`, `wait`, `attach`,
-`hook.add`, `hook.list`, `hook.remove`, `hook.clear`, `reminder.add`,
-`reminder.list`, `reminder.remove`, `reminder.clear`, `model.set`,
-`model.revert`, `model.status`, `freeze`, `unfreeze`.
+`goal.clear`, `goal.status`, `goal.advance`, `goal.pause`, `goal.resume`,
+`switch_mode`, `wait`, `drain`, `attach`, `hook.add`, `hook.list`,
+`hook.remove`, `hook.clear`, `reminder.add`, `reminder.list`,
+`reminder.remove`, `reminder.clear`, `model.set`, `model.revert`,
+`model.status`, `freeze`, `unfreeze`, `consumer.acquire`,
+`consumer.reconcile`, `consumer.complete`, `consumer.release`.
 
 - Frame limit: 65 536 bytes per frame including the trailing newline
   (`MAX_FRAME_BYTES`). Notice payloads are capped at 32 768 bytes.
@@ -198,13 +199,18 @@ values:
 - **Tier 1 (`wait`)**: out-of-band, two-phase. The host sends a delivery with a
   `delivery_id`; the waiter replies with an ack; only then is the record marked
   `applied`. No ack means the item stays queued.
-- **Tier 2**: for interactive sessions without a waiting client, the prompt is
-  pasted into the session's terminal. Delivery is best effort and gated on the
-  observed input state.
+- **Tier 2 (backend-specific):** for interactive sessions without a waiting
+  client:
+  - `native` PTY delivers prompts via the Empty-Input Draft Guard and atomic
+    bracketed paste (best effort, gated on observed input state);
+  - `tmux` holds automatic Tier 2 paste fail-closed (`tmux_unmediated_ownership`,
+    `SPEC-011` `HS-RSHELL-011`), retaining queued notices for Tier 1 `wait`/`drain`;
+  - `acp` delivers structured turns directly through the ACP multiplexer without
+    PTY paste (`SPEC-013`).
 
 ### 3.5 `OSC 7501` Program Status Protocol (`SPEC-012`)
 
-`haligward-sanctuary` implements bidirectional `OSC 7501` support:
+`curator-host` implements bidirectional `OSC 7501` support:
 
 - **Inbound (native PTY child -> host):** Child `OSC 7501` reports are parsed by
   a bounded streaming parser (hard `4096`-byte sequence cap; DCS/APC/PM/SOS
@@ -230,9 +236,9 @@ values:
 Both files are read only from a real (non-symlink) `sessions/<seat>`
 directory. Each is opened with `O_NOFOLLOW | O_NONBLOCK` and must be a
 regular file of at most 262 144 bytes before any byte is read, so a symlink
-cannot redirect the read and a FIFO cannot block `up`. Decoding is strict in
-both implementations: unknown fields, duplicate keys, keys that differ only in
-case, `null` for a string field and non-string list items are refused.
+cannot redirect the read and a FIFO cannot block `up`. Decoding is strict:
+unknown fields, duplicate keys, keys that differ only in case, `null` for a
+string field and non-string list items are refused.
 
 An absent `runtime.json` is treated as no snapshot. A present one must decode
 and pass all of these checks, otherwise the seat fails with
@@ -241,16 +247,16 @@ and pass all of these checks, otherwise the seat fails with
 - `version` is exactly `seat-runtime/v1`;
 - `seat` equals the seat;
 - no string field has a control character;
-- `last_conversation_id` does not start with `-`, even after leading
-  whitespace.
+- `last_conversation_id` and `quarantined_conversation_id` do not start with
+  `-`, even after leading whitespace.
 
 `launch.json` fields: `version` (exactly `launch-spec/v1`, compared before any
-trimming), `seat` (must equal
-the directory name), `environment`, `harness`, `model`, `effort`,
-`permissions`, `cwd`, `workspaces`, `resume`, `supervisor`, `backend`, `tags`,
-and two optional fields that are omitted when empty: `mode` (`interactive`,
-the default, or `headless`) and `extra_args`. Validation is identical in the
-Rust and Go implementations and fails closed with `invalid_seat_launch_spec`:
+trimming), `seat` (must equal the directory name), `environment`, `harness`,
+`model`, `effort`, `permissions`, `cwd`, `workspaces`, `resume`, `supervisor`,
+`backend`, `tags`, and optional additive fields omitted when empty (`mode`:
+`interactive` [default] or `headless`, `interactive_delivery`: `auto` or
+`wait_only`, `extra_args`, `attachments`, `ui`). Validation fails closed with
+`invalid_seat_launch_spec`:
 
 | Field | Rule |
 |---|---|
@@ -259,41 +265,63 @@ Rust and Go implementations and fails closed with `invalid_seat_launch_spec`:
 | `model`, `effort`, `resume` | no leading `-` |
 | `permissions` | `native` or `yolo` (case-insensitive) |
 | `mode` | `interactive` or `headless` (case-insensitive) |
-| `backend` | `native` or `tmux` (case-insensitive); must be empty for headless seats |
+| `backend` | `native`, `tmux`, or `acp` (case-insensitive); must be empty for headless seats |
 | `cwd`, `workspaces` | absolute paths |
 | every string and list entry | no ASCII control character (`< 0x20`, `0x7f`) |
 
 `extra_args` may start with `-`; they are forwarded verbatim after `--`.
 
-Every seat runs the canonical command (never a provider `up --once`):
+Interactive seats launch via the resolved profile runner (never a provider
+`up --once`):
 
 ```text
-haligward run <harness> [--profile <environment>] [--model <model>]
+curator run <harness> [--profile <environment>] [--model <model>]
   [--reasoning <effort>] [--workspace <cwd>] --seat <seat>
-  [--permissions <permissions>] [--continue | --resume <id>] --no-save
+  [--permissions <permissions>] [--continue | --resume <id|new>] --no-save
   [-- <extra_args>...]
 ```
 
-`resume`: empty or `new` adds nothing; `last` or `continue` resumes the
-`last_conversation_id` of a valid `runtime.json` (same seat, current version,
-safe ID) and otherwise passes `--continue`; any other value is passed as
-`--resume <value>`.
+(with `haligward` accepted as a compatibility fallback when `curator` is not
+configured or installed).
+
+`resume` resolution (`sanctuary_wire::resume_args`):
+- `""` omits resume flags unless `runtime.json` is quarantined, in which case
+  it emits `--resume new`;
+- `"new"` (case-insensitive) always emits `--resume new` (preventing saved
+  `launch.json` resume defaults from re-attaching an old conversation);
+- `"last"` or `"continue"` emits `--resume <last_conversation_id>` when a valid
+  `runtime.json` supplies a non-quarantined `last_conversation_id` (including a
+  distinct replacement conversation such as `conv-2` when `conv-1` is
+  quarantined), `--resume new` when `runtime.json` is quarantined and
+  `last_conversation_id` is empty or matches `quarantined_conversation_id`, and
+  `--continue` otherwise;
+- any other explicit `<id>` emits `--resume new` when `runtime.json` has
+  `last_conversation_id == quarantined_conversation_id` (non-empty) OR
+  `quarantined_conversation_id == <id>`, and emits `--resume <id>` otherwise
+  (so an explicit distinct replacement conversation such as `conv-2` remains
+  resumable when `conv-1` is quarantined and `last_conversation_id` is not
+  `conv-1`).
 
 Launch per mode. Every mode runs `start --detach --home <home> --execution
 <seat>` and ends its seat flags with `[--workspace <cwd>] --supervisor <sup>
 --auto-supervisor-hook=<bool> --resume-stopped=true`:
 
-- interactive + `native`: `start ... --mode interactive --interactive-backend
-  native ... --cmd '<haligward> run ...'`. The command line is POSIX
-  single-quoted (a word stays bare only if every byte is in
+- interactive + `native` (default backend): `start ... --mode interactive
+  --interactive-backend native ... --cmd '<launcher> run ...'`. The command
+  line is POSIX single-quoted (a word stays bare only if every byte is in
   `[A-Za-z0-9._/@:+=,-]`), so no `launch.json` value is ever evaluated by a
   shell.
-- interactive + `tmux`: `tmux new-session -d -s <seat> [-c <cwd>] '<haligward>
-  run ...'`. The harness is passed as ONE POSIX-quoted shell command string, so
-  an argument such as a trailing `;` is never read by tmux as a command
-  separator. Then `start ... --mode interactive --interactive-backend tmux
-  --adapter json-fixture --input-state idle --tmux-session <seat>`, which
-  supervises a nop runner (no plan on stdin).
+- interactive + `acp`: `start ... --mode interactive --interactive-backend acp
+  ... --cmd '<launcher> run ...'` (forwarding ACP structured multiplexer launch
+  and fresh-session handling when `--resume new` or `--fresh` applies).
+- interactive + `tmux`: `tmux new-session -d -s <seat> '[cd <quoted-cwd> &&
+  ]<launcher> run ...'`. Both any working directory (`cd <quoted-cwd> &&`) and
+  the harness argv are passed inside ONE POSIX-quoted shell command string
+  (never via tmux `-c`, which tmux format-expands), so an argument such as a
+  trailing `;` is never read by tmux as a command separator. Then `start ...
+  --mode interactive --interactive-backend tmux --adapter json-fixture
+  --input-state idle --tmux-session <seat>`, which supervises a nop runner (no
+  plan on stdin).
   - Ownership: a new session is tagged with the tmux user option
     `@sanctuary_home` set to the canonical (symlink-resolved) home; a session
     that cannot be tagged is removed.
@@ -302,19 +330,14 @@ Launch per mode. Every mode runs `start --detach --home <home> --execution
   - With `--restart`, only an owned session is killed and recreated.
   - If the host start fails, a session created by this `up` call is killed.
   - Every tmux call is bounded to 5 s.
-- `headless`: `start ... --mode headless --adapter json-fixture --input-state
-  idle ...` with a runner plan on stdin:
-  - `binary`: the absolute `haligward` path;
-  - `args`: the run argv, at most 32 arguments;
-  - `cwd`: `cwd`, or the caller's directory;
-  - `env`: only the allowlisted variables `up` itself has (`PATH`, `HOME`,
-    `USER`, `LOGNAME`, `TMPDIR`, `LANG`, `LC_ALL`, `HALIGWARD_HOME`,
-    `HALIGWARD_SANCTUARY_HOME`, `HALIGWARD_CONFIG_DIR`, `HALIGWARD_STATE_DIR`,
-    `ARCHON_SANCTUARY_HOME`, `CURATOR_SESSION_HOST_HOME`).
-
-  A plan whose JSON exceeds 65 536 bytes is refused while planning. On `stop`,
-  the runner signals the harness's whole process group, so a wrapper's
-  children stop too.
+- `headless`: headless seats do **not** launch via `curator run` / `haligward
+  run`; instead, `up` requires a persisted `sessions/<seat>/plan.json`
+  (`RunnerPlan` JSON, failing closed with `headless_plan_not_found` if absent
+  and `invalid_seat_launch_spec` if malformed) and runs `start ... --mode
+  headless --adapter json-fixture --input-state idle ...` passing that plan on
+  stdin (filling an empty `plan.cwd` from `spec.cwd` or the caller's directory
+  and populating execution env markers). On `stop`, the runner signals the
+  harness's whole process group, so a wrapper's children stop too.
 
 `up` never passes `--fresh`. With `--resume-stopped`, which `up` always
 passes, a host starting over persisted state clears an ordinary stop latch
@@ -325,8 +348,7 @@ before it claims the new runner:
 - goals, reminders, WakeHooks, records and the sequence are kept, and the
   epoch advances;
 - it never overrides a security stop or an unknown fence (also one saved
-  before a freeze);
-- the Go host also keeps admission, notification and debug-attach bindings.
+  before a freeze).
 
 Without the flag (the default) a stopped execution stays stopped.
 
@@ -335,8 +357,12 @@ Without the flag (the default) a stopped execution stays stopped.
 positively free (a non-blocking shared `flock` succeeds). Otherwise it fails
 with `restart_stop_failed`.
 
-The selected `haligward` comes from `--haligward-bin` (checked before the
-environment is read), `HALIGWARD_BIN`, `PATH` or `~/.local/bin/haligward`.
+The selected profile runner comes from `--curator-bin` / `--haligward-bin`
+(checked before the environment is read), then `CURATOR_BIN`, then
+`HALIGWARD_BIN`, then ordered discovery checking `curator` on `PATH`,
+`$HOME/.local/bin/curator`, `haligward` on `PATH`, `$HOME/.local/bin/haligward`,
+and finally bare `"curator"` (note that local `$HOME/.local/bin/curator` takes
+precedence over `haligward` on `PATH`; see `crates/sanctuary-transport/src/ops.rs`).
 A value from any source fails with `invalid_haligward_bin` when it:
 
 - contains a control character (checked on the raw value, before trimming);
@@ -417,10 +443,12 @@ Here `/usr/local/bin/curator-host` is the installed canonical binary (see below)
 Pass `--home` (or export `CURATOR_HOST_HOME`) in the orchestrator's
 environment so every invocation resolves the same home.
 
-`up` is only needed when seats are declared in `sessions/*/launch.json`. It
-launches `curator run` (compat `haligward`); pass the executable explicitly when
-it is not on `PATH`, for example `up --curator-bin /path/to/curator --all`. Omit `up`
-entirely for plain `start`/`stop` management.
+`up` is only needed when seats are declared in `sessions/*/launch.json`.
+Interactive seats launch `curator run` (compat `haligward`; pass the executable
+explicitly when it is not on `PATH`, e.g. `up --curator-bin /path/to/curator
+--all`), while headless seats launch directly from a persisted
+`sessions/<seat>/plan.json` without invoking `curator run`. Omit `up` entirely
+for plain `start`/`stop` management.
 
 Isolation checklist for a neutral deployment:
 
@@ -436,8 +464,8 @@ Isolation checklist for a neutral deployment:
 ## Known limitations
 
 1. **Legacy compatibility labels.** Compatibility aliases (`HALIGWARD_*`,
-   `ARCHON_*`, `CURATOR_SESSION_*`) and frozen legacy Go packages remain for
-   zero-downtime mixed-fleet cutover.
+   `ARCHON_*`, `CURATOR_SESSION_*`) remain for zero-downtime mixed-fleet
+   cutover (legacy Go sources have been retired per `PRINC-002`).
 2. **Mixed prefixes in test fixtures and TLS certificates.** The generated
    self-signed certificate common name is `haligward-sanctuary-ed25519`. This
    is a label only and has no runtime effect.

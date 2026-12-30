@@ -74,7 +74,7 @@ impl Fixture {
     }
     pub fn host_args(&self, binary: &Path, execution: &str, extra: &[&str]) -> Result<Vec<String>> {
         let (state, socket) = self.paths(execution);
-        // Go `start` requires an existing 0700 session directory when explicit
+        // Ensure an existing 0700 session directory when explicit
         // --socket/--runner/--state flags are all supplied.
         let sessions = self.home.join("sessions");
         if !sessions.exists() {
@@ -452,19 +452,19 @@ fn contains_id(value: &Value, field: &str, id: &str) -> bool {
         .is_some_and(|a| a.iter().any(|v| v["id"] == id))
 }
 
-pub fn run_vector(id: &str, rust: Option<&Path>, go: Option<&Path>) -> Result<()> {
+pub fn run_vector(id: &str, rust: Option<&Path>, go: Option<&Path>) -> Result<String> {
     let rust = rust.context("--rust-bin required")?;
     match id {
-        "SHELL-V03" => vectors::strict_uds(rust),
-        "SHELL-V04" => vectors::wait_ack(rust),
-        "SHELL-V05" => tls::mtls(rust),
-        "SHELL-V06" => vectors::detach(rust),
-        "SHELL-V07" => vectors::reclaim(rust),
-        "SHELL-V08" => vectors::soak(rust),
-        "SHELL-V09" => vectors::scars(rust),
-        "SHELL-V10" => vectors::interop(rust, go.context("--go-bin required")?),
-        "SHELL-V11" => vectors::keyed_coalesce(rust),
-        "SHELL-V12" => vectors::goal_pause_resume(rust),
+        "SHELL-V03" => vectors::strict_uds(rust).map(|()| String::new()),
+        "SHELL-V04" => vectors::wait_ack(rust).map(|()| String::new()),
+        "SHELL-V05" => tls::mtls(rust).map(|()| String::new()),
+        "SHELL-V06" => vectors::detach(rust).map(|()| String::new()),
+        "SHELL-V07" => vectors::reclaim(rust).map(|()| String::new()),
+        "SHELL-V08" => vectors::soak(rust).map(|()| String::new()),
+        "SHELL-V09" => vectors::scars(rust).map(|()| String::new()),
+        "SHELL-V10" => vectors::interop(rust, go).map(str::to_owned),
+        "SHELL-V11" => vectors::keyed_coalesce(rust).map(|()| String::new()),
+        "SHELL-V12" => vectors::goal_pause_resume(rust).map(|()| String::new()),
         _ => bail!("unknown live vector {id}"),
     }
 }

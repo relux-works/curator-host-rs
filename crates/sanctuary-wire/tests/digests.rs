@@ -1,7 +1,8 @@
 use sanctuary_wire::{Notice, Selection, digest_notice_mode};
 
-/// Captured from the actual sessionhost.digestNoticeMode via the isolated Go
-/// overlay oracle in sanctuary-store/tests/go_reference.rs (Go 1.25.5).
+/// Captured from legacy Go 1.25.5 `sessionhost.digestNoticeMode` at immutable
+/// commit `eecf221ebb7eca7847887c1a4e0c92197eb895d1`
+/// (see `testdata/legacy-go-oracle/wire_oracle.json` & `legacy_go_oracle.rs`).
 #[test]
 fn go_computed_sha256_vectors() {
     let selection = Selection {

@@ -1190,7 +1190,8 @@ struct IdentityVectors {
     vectors: Vec<IdentityVector>,
 }
 
-/// Shared with the Go suite (`internal/sessionhost`).
+/// Shared RFC 8410 Ed25519 identity parsing vectors (originally shared with the
+/// retired Go suite at immutable commit `eecf221ebb7eca7847887c1a4e0c92197eb895d1`).
 const IDENTITY_VECTORS: &str = include_str!("../../../../testdata/tls/ed25519_identity_vectors.json");
 
 // Claim (regression): every shared identity vector — valid RFC 8410 PKCS#8

@@ -1,4 +1,4 @@
-//! Black-box `haligward-sanctuary` remote TLS pinning: `tls-fingerprint`,
+//! Black-box `curator-host` remote TLS pinning: `tls-fingerprint`,
 //! and `status --remote` with `--server-key` / `known_hosts`, run against a
 //! real detached remote host in private `/tmp` homes.
 

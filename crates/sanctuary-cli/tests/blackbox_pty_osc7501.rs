@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Black-box E2E tests that drive the real `haligward-sanctuary` binary over
+//! Black-box E2E tests that drive the real `curator-host` binary over
 //! real PTYs: bidirectional OSC 7501, SIGWINCH propagation, bounded
 //! scrollback, the detach chord, and Tier-1 `wait` vs Tier-2 paste delivery.
 

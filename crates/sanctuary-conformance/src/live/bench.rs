@@ -65,28 +65,124 @@ fn measure(binary: &Path) -> Result<Metrics> {
         rss,
     })
 }
+fn format_benchmark_lines(rust: &Metrics, go: Option<&Metrics>) -> Vec<String> {
+    if let Some(go) = go {
+        vec![
+            "BENCHMARK [backend=live] mode=go_vs_rust".to_owned(),
+            "BENCHMARK [backend=live] | Metric | Go | Rust |".to_owned(),
+            "BENCHMARK [backend=live] |---|---:|---:|".to_owned(),
+            format!(
+                "BENCHMARK [backend=live] | Binary size (bytes) | {} | {} |",
+                go.bytes, rust.bytes
+            ),
+            format!(
+                "BENCHMARK [backend=live] | Cold start guide median (ms, 10 runs) | {:.3} | {:.3} |",
+                go.guide, rust.guide
+            ),
+            format!(
+                "BENCHMARK [backend=live] | Cold start features list median (ms, 10 runs) | {:.3} | {:.3} |",
+                go.features, rust.features
+            ),
+            format!(
+                "BENCHMARK [backend=live] | UDS status p50 (ms, 100 calls) | {:.3} | {:.3} |",
+                go.p50, rust.p50
+            ),
+            format!(
+                "BENCHMARK [backend=live] | UDS status p99 (ms, 100 calls) | {:.3} | {:.3} |",
+                go.p99, rust.p99
+            ),
+            format!(
+                "BENCHMARK [backend=live] | Daemon RSS (KiB) | {} | {} |",
+                go.rss, rust.rss
+            ),
+        ]
+    } else {
+        vec![
+            "BENCHMARK [backend=live] mode=rust_only".to_owned(),
+            "BENCHMARK [backend=live] | Metric | Rust |".to_owned(),
+            "BENCHMARK [backend=live] |---|---:|".to_owned(),
+            format!(
+                "BENCHMARK [backend=live] | Binary size (bytes) | {} |",
+                rust.bytes
+            ),
+            format!(
+                "BENCHMARK [backend=live] | Cold start guide median (ms, 10 runs) | {:.3} |",
+                rust.guide
+            ),
+            format!(
+                "BENCHMARK [backend=live] | Cold start features list median (ms, 10 runs) | {:.3} |",
+                rust.features
+            ),
+            format!(
+                "BENCHMARK [backend=live] | UDS status p50 (ms, 100 calls) | {:.3} |",
+                rust.p50
+            ),
+            format!(
+                "BENCHMARK [backend=live] | UDS status p99 (ms, 100 calls) | {:.3} |",
+                rust.p99
+            ),
+            format!(
+                "BENCHMARK [backend=live] | Daemon RSS (KiB) | {} |",
+                rust.rss
+            ),
+        ]
+    }
+}
+
 pub fn benchmark(go: Option<&Path>, rust: Option<&Path>) -> Result<()> {
     crate::harness::require_live(true, go, rust)?;
-    let go = measure(go.context("--go-bin required")?)?;
+    crate::harness::distinct_binaries(go, rust)?;
     let rust = measure(rust.context("--rust-bin required")?)?;
-    println!("\n| Metric | Go | Rust |\n|---|---:|---:|");
-    println!("| Binary size (bytes) | {} | {} |", go.bytes, rust.bytes);
-    println!(
-        "| Cold start guide median (ms, 10 runs) | {:.3} | {:.3} |",
-        go.guide, rust.guide
-    );
-    println!(
-        "| Cold start features list median (ms, 10 runs) | {:.3} | {:.3} |",
-        go.features, rust.features
-    );
-    println!(
-        "| UDS status p50 (ms, 100 calls) | {:.3} | {:.3} |",
-        go.p50, rust.p50
-    );
-    println!(
-        "| UDS status p99 (ms, 100 calls) | {:.3} | {:.3} |",
-        go.p99, rust.p99
-    );
-    println!("| Daemon RSS (KiB) | {} | {} |", go.rss, rust.rss);
+    let go = go.map(measure).transpose()?;
+    for line in format_benchmark_lines(&rust, go.as_ref()) {
+        println!("{line}");
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn benchmark_lines_tag_every_line_in_both_modes() {
+        let rust = Metrics {
+            bytes: 1_000,
+            guide: 12.345,
+            features: 9.876,
+            p50: 0.420,
+            p99: 1.234,
+            rss: 8192,
+        };
+        let go = Metrics {
+            bytes: 2_000,
+            guide: 20.000,
+            features: 15.000,
+            p50: 0.800,
+            p99: 2.500,
+            rss: 16384,
+        };
+        for (mode, lines) in [
+            ("mode=rust_only", format_benchmark_lines(&rust, None)),
+            ("mode=go_vs_rust", format_benchmark_lines(&rust, Some(&go))),
+        ] {
+            assert_eq!(lines.len(), 9, "expected exact 9 benchmark lines for {mode}");
+            assert!(
+                lines[0].contains(mode),
+                "heading missing {mode}: {}",
+                lines[0]
+            );
+            for line in &lines {
+                assert!(!line.is_empty(), "blank untagged line emitted for {mode}");
+                assert!(
+                    line.starts_with("BENCHMARK [backend=live] "),
+                    "benchmark line missing [backend=live] prefix: {line}"
+                );
+                assert!(
+                    !line.contains("[backend=mock]"),
+                    "benchmark line unexpectedly tagged mock: {line}"
+                );
+            }
+        }
+    }
 }

@@ -328,11 +328,58 @@ fn continuity(before: &Value, after: &Value) -> Result<()> {
             b[key]
         );
     }
+    let a_paused = a["goal"]
+        .get("paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let b_paused = b["goal"]
+        .get("paused")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     ensure!(
         a["goal"]["spec"] == b["goal"]["spec"]
-            && a["goal"]["current_index"] == b["goal"]["current_index"],
-        "GoalChain continuity lost"
+            && a["goal"]["current_index"] == b["goal"]["current_index"]
+            && a["goal"]["state"] == b["goal"]["state"]
+            && a_paused == b_paused,
+        "GoalChain continuity lost: before={} after={}",
+        a["goal"],
+        b["goal"]
     );
+    if a["goal"]["state"] == "active" {
+        ensure!(
+            b["goal"]["state"] == "active",
+            "GoalChain lost active state across reopen: {}",
+            b["goal"]
+        );
+        if !a_paused {
+            let b_paused_at = b["goal"]
+                .get("paused_at")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            ensure!(
+                !b_paused && b_paused_at.is_empty(),
+                "GoalChain unexpectedly transitioned active -> paused across reopen: {}",
+                b["goal"]
+            );
+        }
+        let idx = a["goal"]["current_index"]
+            .as_u64()
+            .context("goal current_index missing")? as usize;
+        let a_steps = a["goal"]["steps"]
+            .as_array()
+            .context("before goal steps missing")?;
+        let b_steps = b["goal"]["steps"]
+            .as_array()
+            .context("after goal steps missing")?;
+        ensure!(
+            a_steps.len() == b_steps.len()
+                && a_steps.get(idx).and_then(|s| s.get("state"))
+                    == b_steps.get(idx).and_then(|s| s.get("state")),
+            "GoalChain step continuity lost: before={} after={}",
+            a["goal"]["steps"],
+            b["goal"]["steps"]
+        );
+    }
     Ok(())
 }
 pub(super) fn soak(binary: &Path) -> Result<()> {
@@ -545,209 +592,403 @@ pub(super) fn scars(binary: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn interop(rust: &Path, go: &Path) -> Result<()> {
-    crate::harness::distinct_binaries(Some(go), Some(rust))?;
-    for (server, client, label) in [(go, rust, "go-rust"), (rust, go, "rust-go")] {
-        let fixture = Fixture::new()?;
-        let mut daemon = Daemon::start(&fixture, server, label, &[])?;
-        let status = fixture.cli(client, label, &["status"])?;
-        ensure!(status["state"]["execution"] == label, "cross-engine status");
-        fixture.cli(
-            client,
-            label,
-            &["enqueue", "--id=interop", "--prompt=<>& interop"],
-        )?;
-        applied(&daemon, 1)?;
-        let state: Response = serde_json::from_value(daemon.status()?)?;
-        let record = state
-            .state
-            .records
-            .first()
-            .context("enqueue missing record")?;
-        ensure!(
-            record.digest
-                == sanctuary_wire::digest_notice_mode(
-                    &state.state.notice_mode,
-                    &record.notice,
-                    &state.state.selection
-                ),
-            "live Go/Rust digest mismatch"
-        );
-        fixture.cli(
-            client,
-            label,
-            &[
-                "goal",
-                "set",
-                "--objective=interop goal",
-                "--step=one",
-                "--step=two",
-                "--grace-ms=600000",
-            ],
-        )?;
-        fn goal_obj(resp: &Value, client_is_rust: bool) -> &Value {
-            if client_is_rust {
-                &resp["goal"]
-            } else {
-                &resp["state"]["goal"]
-            }
-        }
-        let client_is_rust = client == rust;
-        let goal = fixture.cli(client, label, &["goal", "status"])?;
-        ensure!(
-            goal_obj(&goal, client_is_rust)["state"] == "active",
-            "cross-engine goal status"
-        );
+const LEGACY_GO_HANDOFF_STATE: &str =
+    include_str!("../../../../testdata/legacy-go-oracle/handoff_state.json");
+
+fn verify_handoff_list_and_doctor(
+    fixture: &Fixture,
+    inspector: &Path,
+    before: &Value,
+    label: &str,
+) -> Result<()> {
+    let listed = fixture
+        .execute(
+            inspector,
+            &["list".into(), "--home".into(), path(&fixture.home)],
+            SHORT,
+        )?
+        .json()?;
+    let summary = listed
+        .as_array()
+        .and_then(|a| a.iter().find(|s| s["execution"] == "handoff"))
+        .with_context(|| format!("{label} list omitted handoff session: {listed}"))?;
+    ensure!(
+        summary["epoch"] == before["state"]["epoch"]
+            && summary["fence"] == "open"
+            && summary["input_state"] == "idle"
+            && summary["goal_status"] == "active",
+        "{label} list disagreed with state.json: {summary}"
+    );
+    let doc = fixture.execute(
+        inspector,
+        &[
+            "doctor".into(),
+            "--home".into(),
+            path(&fixture.home),
+            "--execution=handoff".into(),
+            "--check-clis=false".into(),
+            "--json".into(),
+        ],
+        SHORT,
+    )?;
+    ensure!(
+        doc.status.success(),
+        "{label} doctor exited non-zero ({}): stdout={} stderr={}",
+        doc.status,
+        String::from_utf8_lossy(&doc.stdout),
+        String::from_utf8_lossy(&doc.stderr)
+    );
+    let report: Value = serde_json::from_slice(&doc.stdout)
+        .with_context(|| format!("{label} doctor stdout is not JSON"))?;
+    let typed: sanctuary_wire::DoctorReport = serde_json::from_value(report.clone())
+        .with_context(|| format!("{label} doctor JSON failed DoctorReport schema decode"))?;
+    let sessions = report["sessions"]
+        .as_array()
+        .with_context(|| format!("{label} doctor report missing sessions array: {report}"))?;
+    ensure!(
+        sessions.iter().any(|s| s["execution"] == "handoff"),
+        "{label} doctor report missing handoff session entry: {report}"
+    );
+    let findings = report["findings"]
+        .as_array()
+        .with_context(|| format!("{label} doctor report missing findings array: {report}"))?;
+    let corrupt = findings.iter().any(|f| {
+        matches!(
+            f["code"].as_str(),
+            Some("corrupt_state_json" | "unreadable_state_json")
+        )
+    });
+    ensure!(
+        !corrupt && typed.error_count == 0 && typed.healthy,
+        "{label} doctor reported corruption or unhealthy state on state.json: {report}"
+    );
+    Ok(())
+}
+
+fn run_interop_matrix(
+    server: &Path,
+    client: &Path,
+    label: &str,
+    server_is_rust: bool,
+    client_is_rust: bool,
+) -> Result<()> {
+    let fixture = Fixture::new()?;
+    let mut daemon = Daemon::start(&fixture, server, label, &[])?;
+    let status = fixture.cli(client, label, &["status"])?;
+    ensure!(status["state"]["execution"] == label, "cross-process status");
+    fixture.cli(
+        client,
+        label,
+        &["enqueue", "--id=interop", "--prompt=<>& interop"],
+    )?;
+    applied(&daemon, 1)?;
+    let state: Response = serde_json::from_value(daemon.status()?)?;
+    let record = state
+        .state
+        .records
+        .first()
+        .context("enqueue missing record")?;
+    ensure!(
+        record.digest
+            == sanctuary_wire::digest_notice_mode(
+                &state.state.notice_mode,
+                &record.notice,
+                &state.state.selection
+            ),
+        "live digest mismatch"
+    );
+    let set_resp = fixture.cli(
+        client,
+        label,
+        &[
+            "goal",
+            "set",
+            "--objective=interop goal",
+            "--step=one",
+            "--step=two",
+            "--grace-ms=600000",
+        ],
+    )?;
+    ensure!(
+        set_resp["code"] == "ok" && set_resp["state"]["goal"]["state"] == "active",
+        "goal set must return full response with active state.goal: {set_resp}"
+    );
+    fn goal_obj(resp: &Value, client_is_rust: bool) -> &Value {
         if client_is_rust {
-            ensure!(
-                goal.get("state").is_none(),
-                "rust goal status must omit full state dump"
-            );
-        }
-        let goal = fixture.cli(client, label, &["goal", "advance"])?;
-        ensure!(
-            goal_obj(&goal, client_is_rust)["current_index"] == 1,
-            "cross-engine goal advance"
-        );
-        if client_is_rust {
-            ensure!(
-                goal.get("state").is_none(),
-                "rust goal advance must omit full state dump"
-            );
-        }
-        // Actual cross-engine WakeHook delivery: register a WakeHook targeting
-        // a live peer daemon running on the opposite engine (`client`), advance
-        // the goal to completion, and prove the notice arrives on the peer!
-        // Subscribe to both `goal_completed` (fired directly by Rust `goal.advance`)
-        // and `quiescent` (fired on the supervision tick by frozen Go once idle).
-        let peer_label = format!("{label}-peer");
-        let mut peer_daemon = Daemon::start(&fixture, client, &peer_label, &[])?;
-        let (_, peer_sock) = fixture.paths(&peer_label);
-        fixture.cli(
-            client,
-            label,
-            &[
-                "hooks",
-                "add",
-                "--id=interop-hook",
-                &format!("--notify-execution={peer_label}"),
-                &format!("--notify-socket={}", path(&peer_sock)),
-                "--on=goal_completed,quiescent",
-            ],
-        )?;
-        let hooks = fixture.cli(client, label, &["hooks", "list"])?;
-        ensure!(
-            hooks
-                .as_array()
-                .is_some_and(|a| a.iter().any(|h| h["id"] == "interop-hook")),
-            "cross-engine hook list"
-        );
-        fixture.cli(client, label, &["goal", "advance"])?;
-        applied(&peer_daemon, 1)?;
-        let peer_state = peer_daemon.status()?;
-        ensure!(
-            peer_state["state"]["records"]
-                .as_array()
-                .is_some_and(|recs| recs.iter().any(|r| {
-                    r["notice"]["prompt"].as_str().is_some_and(|p| {
-                        p.contains(label)
-                            && (p.contains("goal_completed") || p.contains("quiescent"))
-                    })
-                })),
-            "cross-engine WakeHook did not deliver wake notice to opposite-engine peer: {peer_state}"
-        );
-        peer_daemon.stop()?;
-        fixture.cli(
-            client,
-            label,
-            &[
-                "reminders",
-                "add",
-                "--id=interop-reminder",
-                "--prompt=remember",
-                "--on=goal_completed",
-            ],
-        )?;
-        let reminders = fixture.cli(client, label, &["reminders", "list"])?;
-        ensure!(
-            reminders["reminders"]
-                .as_array()
-                .is_some_and(|a| a.iter().any(|r| r["id"] == "interop-reminder")),
-            "cross-engine reminders"
-        );
-        fixture.cli(client, label, &["freeze", "--reason=interop"])?;
-        ensure!(
-            daemon.status()?["state"]["frozen"] == true,
-            "cross-engine freeze"
-        );
-        fixture.cli(client, label, &["unfreeze"])?;
-        ensure!(
-            daemon.status()?["state"]["frozen"] != true,
-            "cross-engine unfreeze"
-        );
-        fixture.cli(client, label, &["stop"])?;
-        if let Some(child) = &mut daemon.child {
-            wait_child(&mut child.0, SHORT)?;
-        }
-        let mut interactive = interactive(&fixture, server, "cross-wait")?;
-        thread::scope(|scope| -> Result<()> {
-            let waiter =
-                scope.spawn(|| fixture.cli(client, "cross-wait", &["wait", "--timeout=3s"]));
-            eventually(SHORT, || {
-                Ok(interactive.status()?["state"]["wait_subscribers"]
-                    .as_i64()
-                    .unwrap_or(0)
-                    > 0)
-            })?;
-            interactive.enqueue("cross-notice", true)?;
-            let delivery = waiter
-                .join()
-                .map_err(|_| anyhow::anyhow!("wait CLI worker failed"))??;
-            ensure!(
-                delivery["code"] == "ok" && delivery["count"].as_u64().is_some_and(|n| n > 0),
-                "cross-engine wait ACK"
-            );
-            eventually(SHORT, || {
-                Ok(!pending(&interactive.status()?, "cross-notice"))
-            })?;
-            Ok(())
-        })?;
-        if server == rust {
-            interactive.stop()?;
+            &resp["goal"]
         } else {
-            // Go's legacy native PTY stop RPC returns ok without reaping the
-            // PTY child (the scar fixed by HS-RSHELL-007); verify ok and reap.
-            let stopped = interactive.request(json!({"op":"stop"}))?;
-            ensure!(stopped["code"] == "ok", "go native stop returned {stopped}");
-            interactive.crash();
+            &resp["state"]["goal"]
         }
     }
-    // 1) Go writes state.json -> crash -> Rust reclaims stale sockets & dead
-    // runner, verifies Go digests, bumps epoch, preserves state, and applies #2.
+    let goal = fixture.cli(client, label, &["goal", "status"])?;
+    ensure!(
+        goal_obj(&goal, client_is_rust)["state"] == "active",
+        "cross-process goal status"
+    );
+    if client_is_rust {
+        ensure!(
+            goal.get("state").is_none(),
+            "rust goal status must omit full state dump"
+        );
+    }
+    let goal = fixture.cli(client, label, &["goal", "advance"])?;
+    ensure!(
+        goal_obj(&goal, client_is_rust)["current_index"] == 1,
+        "cross-process goal advance"
+    );
+    if client_is_rust {
+        ensure!(
+            goal.get("state").is_none(),
+            "rust goal advance must omit full state dump"
+        );
+    }
+    // Cross-daemon WakeHook delivery: register a WakeHook targeting a live
+    // peer daemon, advance the goal to completion, and prove the notice arrives.
+    let peer_label = format!("{label}-peer");
+    let mut peer_daemon = Daemon::start(&fixture, client, &peer_label, &[])?;
+    let (_, peer_sock) = fixture.paths(&peer_label);
+    fixture.cli(
+        client,
+        label,
+        &[
+            "hooks",
+            "add",
+            "--id=interop-hook",
+            &format!("--notify-execution={peer_label}"),
+            &format!("--notify-socket={}", path(&peer_sock)),
+            "--on=goal_completed,quiescent",
+        ],
+    )?;
+    let hooks = fixture.cli(client, label, &["hooks", "list"])?;
+    ensure!(
+        hooks
+            .as_array()
+            .is_some_and(|a| a.iter().any(|h| h["id"] == "interop-hook")),
+        "cross-process hook list"
+    );
+    fixture.cli(client, label, &["goal", "advance"])?;
+    applied(&peer_daemon, 1)?;
+    let peer_state = peer_daemon.status()?;
+    ensure!(
+        peer_state["state"]["records"]
+            .as_array()
+            .is_some_and(|recs| recs.iter().any(|r| {
+                r["notice"]["prompt"].as_str().is_some_and(|p| {
+                    p.contains(label)
+                        && (p.contains("goal_completed") || p.contains("quiescent"))
+                })
+            })),
+        "WakeHook did not deliver wake notice to peer daemon: {peer_state}"
+    );
+    peer_daemon.stop()?;
+    fixture.cli(
+        client,
+        label,
+        &[
+            "reminders",
+            "add",
+            "--id=interop-reminder",
+            "--prompt=remember",
+            "--on=goal_completed",
+        ],
+    )?;
+    let reminders = fixture.cli(client, label, &["reminders", "list"])?;
+    ensure!(
+        reminders["reminders"]
+            .as_array()
+            .is_some_and(|a| a.iter().any(|r| r["id"] == "interop-reminder")),
+        "cross-process reminders"
+    );
+    fixture.cli(client, label, &["freeze", "--reason=interop"])?;
+    ensure!(
+        daemon.status()?["state"]["frozen"] == true,
+        "cross-process freeze"
+    );
+    fixture.cli(client, label, &["unfreeze"])?;
+    ensure!(
+        daemon.status()?["state"]["frozen"] != true,
+        "cross-process unfreeze"
+    );
+    fixture.cli(client, label, &["stop"])?;
+    if let Some(child) = &mut daemon.child {
+        wait_child(&mut child.0, SHORT)?;
+    }
+    let mut interactive = interactive(&fixture, server, "cross-wait")?;
+    thread::scope(|scope| -> Result<()> {
+        let waiter =
+            scope.spawn(|| fixture.cli(client, "cross-wait", &["wait", "--timeout=3s"]));
+        eventually(SHORT, || {
+            Ok(interactive.status()?["state"]["wait_subscribers"]
+                .as_i64()
+                .unwrap_or(0)
+                > 0)
+        })?;
+        interactive.enqueue("cross-notice", true)?;
+        let delivery = waiter
+            .join()
+            .map_err(|_| anyhow::anyhow!("wait CLI worker failed"))??;
+        ensure!(
+            delivery["code"] == "ok" && delivery["count"].as_u64().is_some_and(|n| n > 0),
+            "cross-process wait ACK"
+        );
+        eventually(SHORT, || {
+            Ok(!pending(&interactive.status()?, "cross-notice"))
+        })?;
+        Ok(())
+    })?;
+    if server_is_rust {
+        interactive.stop()?;
+    } else {
+        // Legacy Go native PTY stop RPC returns ok without reaping the PTY child
+        // (the scar fixed by HS-RSHELL-007); verify ok and reap.
+        let stopped = interactive.request(json!({"op":"stop"}))?;
+        ensure!(stopped["code"] == "ok", "go native stop returned {stopped}");
+        interactive.crash();
+    }
+    Ok(())
+}
+
+pub(super) fn interop(rust: &Path, go: Option<&Path>) -> Result<&'static str> {
+    ensure!(
+        crate::harness::executable(Some(rust)),
+        "--rust-bin is not an existing executable file: {}",
+        rust.display()
+    );
+    if let Some(go) = go {
+        ensure!(
+            crate::harness::executable(Some(go)),
+            "--go-bin is not an existing executable file: {}",
+            go.display()
+        );
+        crate::harness::distinct_binaries(Some(go), Some(rust))?;
+        run_interop_matrix(go, rust, "go-rust", false, true)?;
+        run_interop_matrix(rust, go, "rust-go", true, false)?;
+        // 1) Go writes state.json -> crash -> Rust reclaims stale sockets & dead
+        // runner, verifies Go digests, bumps epoch, preserves state, and applies #2.
+        {
+            let fixture = Fixture::new()?;
+            let mut first = Daemon::start(&fixture, go, "handoff", &[])?;
+            first.enqueue("handoff-notice", false)?;
+            applied(&first, 1)?;
+            add_retained(&first)?;
+            let before = first.status()?;
+            first.crash();
+            let persisted = sanctuary_store::SessionStore::open(&first.state)?;
+            let state = persisted.read()?.context("handoff state missing")?;
+            sanctuary_store::validate_state(&state)?;
+            ensure!(
+                state.epoch == before["state"]["epoch"].as_u64().context("epoch missing")?,
+                "disk epoch mismatch"
+            );
+            drop(persisted);
+            let mut second = Daemon::start(&fixture, rust, "handoff", &[])?;
+            continuity(&before, &second.status()?)?;
+            second.enqueue("post-handoff", false)?;
+            applied(&second, 2)?;
+            second.stop()?;
+        }
+        // 2) Rust writes state.json -> Go `list` & `doctor --json` decode Rust's
+        // state.json with zero corruption findings and matching fields.
+        {
+            let fixture = Fixture::new()?;
+            let mut first = Daemon::start(&fixture, rust, "handoff", &[])?;
+            first.enqueue("handoff-notice", false)?;
+            applied(&first, 1)?;
+            add_retained(&first)?;
+            let before = first.status()?;
+            first.crash();
+            for name in ["host.sock", "runner.sock"] {
+                let _ = fs::remove_file(first.state.join(name));
+            }
+            verify_handoff_list_and_doctor(&fixture, go, &before, "Go")?;
+        }
+        return Ok("mode=cross_engine_go_rust");
+    }
+
+    // Default post-PRINC-002 Rust-authoritative mode:
+    // 1) Full cross-process Rust daemon <-> Rust CLI command & WakeHook matrix.
+    run_interop_matrix(rust, rust, "rust-rust", true, true)?;
+    // 2) Authentic Go-1.25.5-emitted inert state.json handoff -> strict open/read/
+    //    validate/drop -> Rust daemon reopen -> continuity + sequence 2.
     {
         let fixture = Fixture::new()?;
-        let mut first = Daemon::start(&fixture, go, "handoff", &[])?;
-        first.enqueue("handoff-notice", false)?;
-        applied(&first, 1)?;
-        add_retained(&first)?;
-        let before = first.status()?;
-        first.crash();
-        let persisted = sanctuary_store::SessionStore::open(&first.state)?;
-        let state = persisted.read()?.context("handoff state missing")?;
+        let sessions = fixture.home.join("sessions");
+        fs::create_dir(&sessions)?;
+        fs::set_permissions(&sessions, fs::Permissions::from_mode(0o700))?;
+        let (state_dir, _) = fixture.paths("handoff");
+        fs::create_dir(&state_dir)?;
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
+        // Validate the complete approved inert fixture contract BEFORE starting
+        // the Rust daemon (pinned digest, zero live PIDs/instances/frozen_pids,
+        // exact hook/reminder cardinality, inert `:` hook, empty check_cmds,
+        // active unpaused GoalChain, and zero external paths/URLs).
+        const EXPECTED_HANDOFF_SHA256: &str =
+            "1649f37d32bc6286f09c2891b07c8f7fdc7e264e82b6a37b603d7fb0c90e8f79";
+        let actual_sha: String = <sha2::Sha256 as sha2::Digest>::digest(
+            LEGACY_GO_HANDOFF_STATE.as_bytes(),
+        )
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
         ensure!(
-            state.epoch == before["state"]["epoch"].as_u64().context("epoch missing")?,
-            "disk epoch mismatch"
+            actual_sha == EXPECTED_HANDOFF_SHA256,
+            "legacy Go handoff fixture SHA-256 drifted: got {actual_sha}, want {EXPECTED_HANDOFF_SHA256}"
+        );
+        for forbidden in [
+            "/usr/", "/bin/", "/opt/", "/tmp/", ".sock", "http://", "https://",
+        ] {
+            ensure!(
+                !LEGACY_GO_HANDOFF_STATE.contains(forbidden),
+                "legacy Go handoff fixture contains forbidden external reference '{forbidden}'"
+            );
+        }
+        write_private(
+            &state_dir.join("state.json"),
+            LEGACY_GO_HANDOFF_STATE.as_bytes(),
+        )?;
+        let persisted = sanctuary_store::SessionStore::open(&state_dir)?;
+        let loaded = persisted.read()?.context("legacy Go handoff state missing")?;
+        sanctuary_store::validate_state(&loaded)?;
+        let goal = loaded.goal.as_ref().context("legacy Go handoff goal missing")?;
+        let step_idx = usize::try_from(goal.current_index)
+            .context("negative legacy Go handoff goal current_index")?;
+        ensure!(
+            loaded.execution == "handoff"
+                && loaded.adapter == "json-fixture"
+                && loaded.epoch == 1
+                && loaded.sequence == 1
+                && loaded.runner_pid == 0
+                && loaded.runner_instance.is_empty()
+                && loaded.frozen_pids.is_empty()
+                && loaded.wake_hooks.len() == 1
+                && loaded.reminders.len() == 1
+                && loaded.wake_hooks.iter().all(|h| {
+                    h.target_execution.is_empty()
+                        && h.target_socket.is_empty()
+                        && h.tmux_session.is_empty()
+                        && !h.command.contains('/')
+                        && h.command == ":"
+                })
+                && goal.spec.check_cmd.is_empty()
+                && goal.spec.steps.iter().all(|s| s.check_cmd.is_empty())
+                && goal.steps.iter().all(|s| s.check_cmd.is_empty())
+                && goal.state == sanctuary_wire::WireGoalState::Active
+                && !goal.paused
+                && goal.paused_at.is_empty()
+                && goal.steps.get(step_idx).and_then(|s| s.state)
+                    == Some(sanctuary_wire::WireGoalStepState::Active),
+            "legacy Go handoff fixture violated inertness or metadata contract"
         );
         drop(persisted);
+        let before = json!({"state": serde_json::to_value(&loaded)?});
         let mut second = Daemon::start(&fixture, rust, "handoff", &[])?;
         continuity(&before, &second.status()?)?;
         second.enqueue("post-handoff", false)?;
         applied(&second, 2)?;
         second.stop()?;
     }
-    // 2) Rust writes state.json -> Go `list` & `doctor --json` decode Rust's
-    // state.json with zero corrupt_state_json findings and matching fields.
-    // (Go `start` cannot reclaim a dead runner_instance or stale socket.)
+    // 3) Rust writes state.json -> crash -> Rust `list` & `doctor --json` decode
+    //    strictly with exit 0, explicit findings array, and zero corruption.
     {
         let fixture = Fixture::new()?;
         let mut first = Daemon::start(&fixture, rust, "handoff", &[])?;
@@ -759,47 +1000,9 @@ pub(super) fn interop(rust: &Path, go: &Path) -> Result<()> {
         for name in ["host.sock", "runner.sock"] {
             let _ = fs::remove_file(first.state.join(name));
         }
-        let listed = fixture
-            .execute(
-                go,
-                &["list".into(), "--home".into(), path(&fixture.home)],
-                SHORT,
-            )?
-            .json()?;
-        let summary = listed
-            .as_array()
-            .and_then(|a| a.iter().find(|s| s["execution"] == "handoff"))
-            .context("Go list omitted Rust handoff session")?;
-        ensure!(
-            summary["epoch"] == before["state"]["epoch"]
-                && summary["fence"] == "open"
-                && summary["input_state"] == "idle"
-                && summary["goal_status"] == "active",
-            "Go list disagreed with Rust state.json: {summary}"
-        );
-        let doc = fixture.execute(
-            go,
-            &[
-                "doctor".into(),
-                "--home".into(),
-                path(&fixture.home),
-                "--execution=handoff".into(),
-                "--check-clis=false".into(),
-                "--json".into(),
-            ],
-            SHORT,
-        )?;
-        let report: Value =
-            serde_json::from_slice(&doc.stdout).context("Go doctor stdout is not JSON")?;
-        let corrupt = report["findings"]
-            .as_array()
-            .is_some_and(|a| a.iter().any(|f| f["code"] == "corrupt_state_json"));
-        ensure!(
-            !corrupt,
-            "Go doctor reported corrupt_state_json on Rust state.json: {report}"
-        );
+        verify_handoff_list_and_doctor(&fixture, rust, &before, "Rust")?;
     }
-    Ok(())
+    Ok("mode=rust_only_plus_go_fixture")
 }
 
 pub(super) fn keyed_coalesce(binary: &Path) -> Result<()> {
@@ -1231,4 +1434,85 @@ pub fn goal_pause_resume(binary: &Path) -> Result<()> {
         }
     }
     daemon.stop()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_state(epoch: u64, goal: Value) -> Value {
+        json!({
+            "state": {
+                "epoch": epoch,
+                "sequence": 1,
+                "records": [],
+                "wake_hooks": [],
+                "reminders": [],
+                "goal": goal
+            }
+        })
+    }
+
+    #[test]
+    fn continuity_rejects_active_to_paused_exhausted_and_step_regression() {
+        let active_goal = json!({
+            "spec": {"id": "g1", "objective": "obj"},
+            "steps": [{"id": "s1", "objective": "step 1", "state": "active"}],
+            "current_index": 0,
+            "state": "active"
+        });
+        let before = sample_state(1, active_goal.clone());
+
+        // Positive control: active unpaused -> active unpaused with bumped epoch passes.
+        let after_ok = sample_state(2, active_goal);
+        assert!(continuity(&before, &after_ok).is_ok());
+
+        // Negative control 1 (P2-4): active unpaused -> paused (`paused: true` + `paused_at`)
+        // with unchanged `state: "active"`, `steps`, and `current_index` MUST fail.
+        let after_paused = sample_state(
+            2,
+            json!({
+                "spec": {"id": "g1", "objective": "obj"},
+                "steps": [{"id": "s1", "objective": "step 1", "state": "active"}],
+                "current_index": 0,
+                "state": "active",
+                "paused": true,
+                "paused_at": "2026-12-30T00:00:00Z"
+            }),
+        );
+        assert!(
+            continuity(&before, &after_paused).is_err(),
+            "continuity must reject active -> paused transition"
+        );
+
+        // Negative control 2: active -> exhausted MUST fail.
+        let after_exhausted = sample_state(
+            2,
+            json!({
+                "spec": {"id": "g1", "objective": "obj"},
+                "steps": [{"id": "s1", "objective": "step 1", "state": "active"}],
+                "current_index": 0,
+                "state": "exhausted"
+            }),
+        );
+        assert!(
+            continuity(&before, &after_exhausted).is_err(),
+            "continuity must reject active -> exhausted transition"
+        );
+
+        // Negative control 3: active step -> pending step MUST fail.
+        let after_step_drift = sample_state(
+            2,
+            json!({
+                "spec": {"id": "g1", "objective": "obj"},
+                "steps": [{"id": "s1", "objective": "step 1", "state": "pending"}],
+                "current_index": 0,
+                "state": "active"
+            }),
+        );
+        assert!(
+            continuity(&before, &after_step_drift).is_err(),
+            "continuity must reject current step state drift"
+        );
+    }
 }

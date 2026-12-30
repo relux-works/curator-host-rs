@@ -18,13 +18,14 @@ The crate also persists `config.json`, dual-prefix `selection.env` and
 `frozen-tmux.json`, and resolves home/session/shared-socket paths. Tests inject
 environment and shared roots and use `tempfile::tempdir()` exclusively.
 
-Go verification (on a machine with Go 1.25.5 or later):
+Legacy Go 1.25.5 wire/state oracle regression:
 
 ```sh
-SANCTUARY_GO=/path/to/go cargo test -p sanctuary-store --test go_reference -- --ignored --nocapture
+cargo test -p sanctuary-store --test legacy_go_oracle
 ```
 
-The oracle creates a Go compiler overlay and fixtures inside a Rust tempdir;
-it does not modify Go sources. It invokes the actual private `digestNoticeMode`
-and Go `store.read`, checks eight digests, 18 schemas, pretty protocol checkpoints,
-selection environment bytes and a Go-to-Rust-to-Go-compatible state round trip.
+The always-executed `legacy_go_oracle` test verifies byte-exact parity against
+authentic inert Go-1.25.5-emitted fixtures captured from immutable commit
+`eecf221ebb7eca7847887c1a4e0c92197eb895d1` (`testdata/legacy-go-oracle/`),
+covering all eight digests, 18 compact schemas, pretty protocol checkpoint,
+empty record window, dual-prefix `selection.env`, and `SessionStore` round-trips.

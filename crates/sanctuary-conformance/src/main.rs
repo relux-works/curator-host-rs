@@ -31,7 +31,12 @@ fn run() -> Result<bool> {
         )?
         .vectors
         {
-            report(&v.id, Backend::Live, core_vectors::check(&v), &mut counts);
+            report(
+                &v.id,
+                Backend::Live,
+                core_vectors::check(&v).map(|()| String::new()),
+                &mut counts,
+            );
         }
     }
     if shell_selected {
@@ -47,7 +52,7 @@ fn run() -> Result<bool> {
         // to test inherited-FD scrubbing; run it sequentially before spawning
         // the remaining live vectors in parallel so sibling children can never
         // inherit its write FD.
-        let mut v06_result: Option<Result<()>> = None;
+        let mut v06_result: Option<Result<String>> = None;
         if executable(opts.rust.as_deref()) && vectors.iter().any(|v| v.id == "SHELL-V06") {
             v06_result = Some(live::run_vector(
                 "SHELL-V06",
@@ -55,7 +60,7 @@ fn run() -> Result<bool> {
                 opts.go.as_deref(),
             ));
         }
-        let outcomes: Vec<(&str, Option<Result<()>>)> = std::thread::scope(|scope| {
+        let outcomes: Vec<(&str, Option<Result<String>>)> = std::thread::scope(|scope| {
             let mut v06_slot = v06_result;
             let handles: Vec<_> = vectors
                 .iter()
@@ -63,15 +68,17 @@ fn run() -> Result<bool> {
                     let id = v.id.as_str();
                     if id == "SHELL-V01" || id == "SHELL-V02" {
                         let res = if id == "SHELL-V01" {
-                            shell::wire_parity()
+                            shell::wire_parity().map(|()| String::new())
                         } else {
-                            shell::store_durability()
+                            shell::store_durability().map(|()| String::new())
                         };
                         (id, None, Some(res))
                     } else if id == "SHELL-V06" {
                         (id, None, v06_slot.take())
                     } else if executable(opts.rust.as_deref())
-                        && (id != "SHELL-V10" || executable(opts.go.as_deref()))
+                        && (id != "SHELL-V10"
+                            || opts.go.is_none()
+                            || executable(opts.go.as_deref()))
                     {
                         let rust = opts.rust.as_deref();
                         let go = opts.go.as_deref();
@@ -127,12 +134,12 @@ fn run() -> Result<bool> {
         .iter()
         .any(|c| c[1] > 0 || (!opts.allow_skip && c[2] > 0)))
 }
-fn report(id: &str, backend: Backend, result: Result<()>, counts: &mut [[usize; 3]; 2]) {
+fn report(id: &str, backend: Backend, result: Result<String>, counts: &mut [[usize; 3]; 2]) {
     let i = usize::from(backend == Backend::Mock);
     match result {
-        Ok(()) => {
+        Ok(detail) => {
             counts[i][0] += 1;
-            println!("{}", vector_line(id, backend, "PASS", ""));
+            println!("{}", vector_line(id, backend, "PASS", &detail));
         }
         Err(e) => {
             counts[i][1] += 1;

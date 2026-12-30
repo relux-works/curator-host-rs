@@ -1,0 +1,106 @@
+{
+  "version": 1,
+  "execution": "handoff",
+  "runner_instance": "",
+  "adapter": "json-fixture",
+  "selection": {
+    "vendor": "default",
+    "model": "default",
+    "reasoning": "default"
+  },
+  "epoch": 1,
+  "sequence": 1,
+  "fence": "open",
+  "records": [
+    {
+      "notice": {
+        "id": "handoff-notice",
+        "reference": "",
+        "prompt": "notice handoff-notice \u003c\u003e\u0026"
+      },
+      "digest": "d962f689a51b9244995d811e6babc78ba84a6e684234a14e12941462f3fcf1cb",
+      "sequence": 1,
+      "state": "applied"
+    }
+  ],
+  "stop_requested": false,
+  "input_state": "idle",
+  "security_stopped": false,
+  "mode": "headless",
+  "access_mode": "local",
+  "features": {
+    "auto_unstuck": true,
+    "auto_supervisor_hook": true,
+    "goal_chain": true,
+    "agent_self_goals": true,
+    "wake_hooks": true,
+    "reminders": true,
+    "model_switch": true,
+    "live_mode_switch": true,
+    "external_attach": true,
+    "external_prompt": true,
+    "external_goals": true,
+    "interactive_backend": "native",
+    "interactive_scrollback_lines": 50000,
+    "interactive_scroll_mode": "native",
+    "interactive_detach_key": "ctrl-] d"
+  },
+  "goal": {
+    "spec": {
+      "id": "goal-legacy-handoff",
+      "objective": "legacy go handoff goal",
+      "steps": [
+        {
+          "id": "step-1",
+          "objective": "step one",
+          "state": "pending"
+        },
+        {
+          "id": "step-2",
+          "objective": "step two",
+          "state": "pending"
+        }
+      ],
+      "grace_ms": 600000,
+      "max_nudges": 3
+    },
+    "steps": [
+      {
+        "id": "step-1",
+        "objective": "step one",
+        "state": "active"
+      },
+      {
+        "id": "step-2",
+        "objective": "step two",
+        "state": "pending"
+      }
+    ],
+    "current_index": 0,
+    "state": "active",
+    "nudges_sent": 0,
+    "active_background_work": 0,
+    "predicate_satisfied": false,
+    "idle_since": "0001-01-01T00:00:00Z",
+    "last_nudge_at": "0001-01-01T00:00:00Z"
+  },
+  "wake_hooks": [
+    {
+      "id": "keep-hook",
+      "events": [
+        "goal_completed"
+      ],
+      "command": ":",
+      "fired_count": 0
+    }
+  ],
+  "reminders": [
+    {
+      "id": "keep-reminder",
+      "prompt": "remember",
+      "trigger_event": "goal_completed",
+      "fired_count": 0,
+      "enabled": true
+    }
+  ]
+}

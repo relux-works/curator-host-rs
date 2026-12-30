@@ -60,12 +60,12 @@ async fn run(args: &[&str], stdin: Option<&[u8]>) -> Result<Vec<u8>, TransportEr
     run_with_socket(None, args, stdin).await
 }
 
-async fn run_with_socket(
+async fn run_with_bin(
+    bin: &Path,
     socket_name: Option<&str>,
     args: &[&str],
     stdin: Option<&[u8]>,
 ) -> Result<Vec<u8>, TransportError> {
-    let bin = tmux_binary()?;
     let mut command = tokio::process::Command::new(bin);
     if let Some(sock) = socket_name {
         command.args(["-L", sock]);
@@ -100,6 +100,15 @@ async fn run_with_socket(
         return Err(TransportError::coded("tmux_command_failed", detail));
     }
     Ok(output.stdout)
+}
+
+async fn run_with_socket(
+    socket_name: Option<&str>,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+) -> Result<Vec<u8>, TransportError> {
+    let bin = tmux_binary()?;
+    run_with_bin(&bin, socket_name, args, stdin).await
 }
 
 #[derive(Clone, Debug)]
@@ -427,9 +436,15 @@ impl TmuxBackend {
             .any(|line| !line.trim().is_empty()))
     }
 
-    pub(crate) async fn active_pane_id(&self) -> Result<String, TransportError> {
+    async fn active_pane_id_with_bin(
+        &self,
+        bin: &Path,
+        socket_name: Option<&str>,
+    ) -> Result<String, TransportError> {
         let exact_target = exact_tmux_window_target(&self.session)?;
-        let out = run(
+        let out = run_with_bin(
+            bin,
+            socket_name,
             &["display-message", "-p", "-t", &exact_target, "#{pane_id}"],
             None,
         )
@@ -437,6 +452,11 @@ impl TmuxBackend {
         let pane = String::from_utf8_lossy(&out).trim().to_owned();
         require_resolved_pane_id(&pane)?;
         Ok(pane)
+    }
+
+    pub(crate) async fn active_pane_id(&self) -> Result<String, TransportError> {
+        let bin = tmux_binary()?;
+        self.active_pane_id_with_bin(&bin, None).await
     }
 
     pub(crate) async fn capture_pane(&self, target: &str) -> Result<String, TransportError> {
@@ -457,18 +477,33 @@ impl TmuxBackend {
             .find_map(|l| l.trim().parse::<i64>().ok())
     }
 
+    async fn paste_with_bin(
+        &self,
+        bin: &Path,
+        socket_name: Option<&str>,
+        _buffer_id: &str,
+        text: &str,
+    ) -> Result<(), TransportError> {
+        let sanitized = sanitize_pty_paste_text(text);
+        if sanitized.trim_end_matches('\n').is_empty() {
+            return Err(coded("empty_sanitized_payload"));
+        }
+        let _target = self.active_pane_id_with_bin(bin, socket_name).await?;
+        Err(coded("tmux_unmediated_ownership"))
+    }
+
     /// WakeHook tmux submission boundary: fails closed with
     /// `empty_sanitized_payload` when sanitization leaves no safe text (never
     /// returning `Ok(())` after 0 bytes written), and holds automatic Enter
     /// fail-closed (`tmux_unmediated_ownership`) because direct `tmux attach`
     /// clients cannot be serialized with revocable Enter submission.
-    pub(crate) async fn paste(&self, _buffer_id: &str, text: &str) -> Result<(), TransportError> {
+    pub(crate) async fn paste(&self, buffer_id: &str, text: &str) -> Result<(), TransportError> {
         let sanitized = sanitize_pty_paste_text(text);
         if sanitized.trim_end_matches('\n').is_empty() {
             return Err(coded("empty_sanitized_payload"));
         }
-        let _target = self.active_pane_id().await?;
-        Err(coded("tmux_unmediated_ownership"))
+        let bin = tmux_binary()?;
+        self.paste_with_bin(&bin, None, buffer_id, text).await
     }
 
     /// Sends translated keys strictly to an already-resolved immutable tmux
@@ -1105,6 +1140,81 @@ mod tests {
                 "canonical session missing after legacy reconciliation for {exec}"
             );
         }
+        Ok(())
+    }
+
+    // Claim (CONF-001 / CONF-002 / SPEC-011 HS-RSHELL-011): `TmuxBackend::paste`
+    // fails closed with `empty_sanitized_payload` on empty/escape-only input and
+    // with `tmux_unmediated_ownership` on valid text against a live isolated tmux
+    // session (never injecting unmediated automatic paste bytes).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tmux_paste_fails_closed_with_unmediated_ownership_and_empty_sanitized()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let bin = tmux_binary().ok().or_else(|| {
+            ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
+                .into_iter()
+                .map(std::path::PathBuf::from)
+                .find(|p| p.is_file())
+        });
+        let Some(bin) = bin else {
+            return Ok(());
+        };
+        let sock = format!(
+            "sanctuary-paste-test-{}-{}",
+            std::process::id(),
+            crate::util::now_nanos()
+        );
+        struct KillServer {
+            bin: std::path::PathBuf,
+            sock: String,
+        }
+        impl Drop for KillServer {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new(&self.bin)
+                    .args(["-L", &self.sock, "kill-server"])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+        let _cleanup = KillServer {
+            bin: bin.clone(),
+            sock: sock.clone(),
+        };
+
+        let created = std::process::Command::new(&bin)
+            .args([
+                "-L",
+                &sock,
+                "-f",
+                "/dev/null",
+                "new-session",
+                "-d",
+                "-s",
+                "paste-seat",
+                "sleep 30",
+            ])
+            .stdin(Stdio::null())
+            .output()?;
+        assert!(created.status.success(), "tmux new-session failed");
+
+        let backend = TmuxBackend {
+            session: "paste-seat".to_owned(),
+        };
+        let empty_err = backend
+            .paste_with_bin(&bin, Some(&sock), "buf-empty", "\x1b[31m\x1b[0m\n")
+            .await
+            .err()
+            .ok_or("expected empty_sanitized_payload")?;
+        assert_eq!(empty_err.code(), "empty_sanitized_payload");
+
+        let unmediated_err = backend
+            .paste_with_bin(&bin, Some(&sock), "buf-live", "do not inject unmediated")
+            .await
+            .err()
+            .ok_or("expected tmux_unmediated_ownership")?;
+        assert_eq!(unmediated_err.code(), "tmux_unmediated_ownership");
         Ok(())
     }
 }

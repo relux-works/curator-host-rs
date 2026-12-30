@@ -44,8 +44,9 @@ pub fn fixture() -> State {
     }
 }
 pub fn wire_parity() -> Result<()> {
-    // Independent expected digests captured by the Go oracle in
-    // sanctuary-store/tests/go_reference.rs, not calculated by the DUT.
+    // Independent expected digests captured from legacy Go 1.25.5
+    // `digestNoticeMode` at immutable commit `eecf221ebb7eca7847887c1a4e0c92197eb895d1`
+    // (`testdata/legacy-go-oracle/wire_oracle.json`), not calculated by the DUT.
     let selection = Selection {
         vendor: "fixture".into(),
         model: "tiny".into(),

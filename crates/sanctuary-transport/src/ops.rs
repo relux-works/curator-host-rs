@@ -790,6 +790,25 @@ fn checked_haligward_path(path: &Path, source: &str) -> Result<String, Transport
     checked_haligward_bin(value, source)
 }
 
+fn select_launcher_env(
+    curator_bin: Result<String, std::env::VarError>,
+    haligward_bin: Result<String, std::env::VarError>,
+) -> Result<Option<(&'static str, String)>, TransportError> {
+    match curator_bin {
+        Ok(v) => Ok(Some((CURATOR_BIN_ENV, v))),
+        Err(std::env::VarError::NotUnicode(_)) => {
+            Err(invalid_bin(format!("{CURATOR_BIN_ENV} is not valid UTF-8")))
+        }
+        Err(std::env::VarError::NotPresent) => match haligward_bin {
+            Ok(v) => Ok(Some((HALIGWARD_BIN_ENV, v))),
+            Err(std::env::VarError::NotPresent) => Ok(None),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                Err(invalid_bin(format!("{HALIGWARD_BIN_ENV} is not valid UTF-8")))
+            }
+        },
+    }
+}
+
 /// `curator` (compat: `haligward`) executable for `up`: explicit `--curator-bin`
 /// / `--haligward-bin`, then `CURATOR_BIN`, `HALIGWARD_BIN`, `curator` on `PATH`,
 /// `$HOME/.local/bin/curator`, `haligward` on `PATH`, `$HOME/.local/bin/haligward`,
@@ -800,19 +819,10 @@ pub fn resolve_haligward_bin(explicit: Option<&str>) -> Result<String, Transport
     if let Some(value) = explicit {
         return checked_haligward_bin(value, "--haligward-bin");
     }
-    let env = match std::env::var(CURATOR_BIN_ENV) {
-        Ok(v) => Some((CURATOR_BIN_ENV, v)),
-        Err(std::env::VarError::NotUnicode(_)) => {
-            return Err(invalid_bin(format!("{CURATOR_BIN_ENV} is not valid UTF-8")));
-        }
-        Err(std::env::VarError::NotPresent) => match std::env::var(HALIGWARD_BIN_ENV) {
-            Ok(v) => Some((HALIGWARD_BIN_ENV, v)),
-            Err(std::env::VarError::NotPresent) => None,
-            Err(std::env::VarError::NotUnicode(_)) => {
-                return Err(invalid_bin(format!("{HALIGWARD_BIN_ENV} is not valid UTF-8")));
-            }
-        },
-    };
+    let env = select_launcher_env(
+        std::env::var(CURATOR_BIN_ENV),
+        std::env::var(HALIGWARD_BIN_ENV),
+    )?;
     resolve_haligward_bin_with(
         None,
         env.as_ref().map(|(_, v)| v.as_str()),
@@ -3136,6 +3146,85 @@ mod tests {
         std::fs::set_permissions(&odd_bin, std::fs::Permissions::from_mode(0o700))?;
         let err = resolve_haligward_bin_with(None, None, none, Some(&odd)).err().ok_or("accepted control home")?;
         assert_eq!(err.code(), "invalid_haligward_bin");
+        Ok(())
+    }
+
+    // Claim (CONF-005 HS-WIRE-010): canonical launcher precedence enforces
+    // explicit `--curator-bin`/`--haligward-bin` > `CURATOR_BIN` > `HALIGWARD_BIN`
+    // > `curator` on PATH > `$HOME/.local/bin/curator` > `haligward` on PATH >
+    // `$HOME/.local/bin/haligward` > bare `"curator"`, including when executable
+    // `$HOME/.local/bin/curator` competes with `haligward` on PATH.
+    #[test]
+    fn curator_vs_haligward_bin_env_and_local_precedence() -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1) `CURATOR_BIN` beats `HALIGWARD_BIN`; invalid empty `CURATOR_BIN` fails closed without falling back.
+        assert_eq!(
+            select_launcher_env(Ok("/cur/bin".into()), Ok("/hw/bin".into()))?,
+            Some((CURATOR_BIN_ENV, "/cur/bin".into()))
+        );
+        assert_eq!(
+            select_launcher_env(Err(std::env::VarError::NotPresent), Ok("/hw/bin".into()))?,
+            Some((HALIGWARD_BIN_ENV, "/hw/bin".into()))
+        );
+        assert_eq!(
+            select_launcher_env(
+                Err(std::env::VarError::NotPresent),
+                Err(std::env::VarError::NotPresent),
+            )?,
+            None
+        );
+        let non_utf8_cur = select_launcher_env(
+            Err(std::env::VarError::NotUnicode(std::ffi::OsString::from("bad"))),
+            Ok("/hw/bin".into()),
+        )
+        .err()
+        .ok_or("non-UTF-8 CURATOR_BIN must fail closed")?;
+        assert_eq!(non_utf8_cur.code(), "invalid_haligward_bin");
+
+        // 2) Competing candidates: local executable `$HOME/.local/bin/curator`
+        // beats `haligward` on PATH; `curator` on PATH beats local `curator`;
+        // `haligward` on PATH beats local `haligward`; local `haligward` beats bare `"curator"`.
+        let home = tempfile::tempdir()?;
+        let local = home.path().join(".local/bin");
+        std::fs::create_dir_all(&local)?;
+        let local_curator = local.join("curator");
+        let local_haligward = local.join("haligward");
+        for p in [&local_curator, &local_haligward] {
+            std::fs::write(p, "#!/bin/sh\n")?;
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let path_both = |name: &str| Some(PathBuf::from(format!("/path/{name}")));
+        let path_haligward_only = |name: &str| (name == "haligward").then(|| PathBuf::from("/path/haligward"));
+        let path_none = |_: &str| None;
+
+        // `curator` on PATH beats local `curator` and `haligward` on PATH.
+        assert_eq!(
+            resolve_haligward_bin_with(None, None, path_both, Some(home.path()))?,
+            "/path/curator"
+        );
+        // Local executable `curator` beats `haligward` on PATH.
+        assert_eq!(
+            resolve_haligward_bin_with(None, None, path_haligward_only, Some(home.path()))?,
+            local_curator.display().to_string()
+        );
+        // Remove local `curator`: `haligward` on PATH beats local `haligward`.
+        std::fs::remove_file(&local_curator)?;
+        assert_eq!(
+            resolve_haligward_bin_with(None, None, path_haligward_only, Some(home.path()))?,
+            "/path/haligward"
+        );
+        // Without `haligward` on PATH, local `haligward` beats bare `"curator"`.
+        assert_eq!(
+            resolve_haligward_bin_with(None, None, path_none, Some(home.path()))?,
+            local_haligward.display().to_string()
+        );
+        // Remove local `haligward`: falls back to bare `"curator"`.
+        std::fs::remove_file(&local_haligward)?;
+        assert_eq!(
+            resolve_haligward_bin_with(None, None, path_none, Some(home.path()))?,
+            "curator"
+        );
         Ok(())
     }
 

@@ -21,6 +21,8 @@ Core conversions cover the enums present in `sanctuary_core::types`; wake events
 map to the core bit masks. Mode, backend, scroll mode, control operations and goal
 step state currently have no corresponding core enum.
 
-`tests/digests.rs` contains eight fixed SHA-256 values computed by the original Go
-function. The opt-in Go oracle in `sanctuary-store` additionally checks the actual
-Go implementation and both directions of state compatibility.
+`tests/digests.rs` contains eight fixed SHA-256 values computed by the legacy Go
+1.25.5 function (commit `eecf221ebb7eca7847887c1a4e0c92197eb895d1`). The always-
+executed `legacy_go_oracle` suite in `sanctuary-store` additionally verifies all
+18 serialized Go schemas, pretty protocol checkpoints, empty record windows, and
+`SessionStore` round-trips against `testdata/legacy-go-oracle/wire_oracle.json`.

@@ -1,17 +1,18 @@
+<!-- axiloom-spec-sync: key=SPEC-007 type=spec state=accepted rev_no=6 rev_id=rev_skkx7rtyj5346jlbdbmw6te2qe -->
+
+> **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r6` (`rev_skkx7rtyj5346jlbdbmw6te2qe`)
+> **Grounded On:** [AXIOM-001](./AXIOM-001.md)
+
 # SPEC-007: Post-Reboot WakeHook Resilience (Bounded Backoff Retry) and Sanctuary Doctor (HS-RES-001..005)
 
-<!-- axiloom-spec-sync: key=SPEC-007 type=spec state=accepted rev_no=5 rev_id=rev_xnmvymfm4fmjwucl52mxtdm7wm -->
-
-> **Key:** `SPEC-007` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r5` (`rev_xnmvymfm4fmjwucl52mxtdm7wm`)
-> **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 
 ## 1. Abstract, Scope & Non-Goals
 Governs post-reboot WakeHook delivery resilience and diagnostic auditing in `haligward-sanctuary` (CTO RETR-014).
 
 Scope:
-- Bounded backoff retry on transient target IPC transport errors in `Host.FireWakeHooks` (`internal/sessionhost/wakehooks.go`) preserving instant non-blocking shutdown on caller or host context cancellation.
-- `haligward-sanctuary doctor` (`internal/sessionhost/doctor.go`, `internal/sanctuarycli/doctor.go`) auditing active `host.sock` liveness, WakeHook target reachability/delivery errors, corrupt state files, and broken symlinks across session directories.
-- Public-by-default hygiene hardening (`.axiloom.json` gitignored, portable `axiloom` lookup in `internal/goal/proctree.go`).
+- Bounded backoff retry on transient target IPC transport errors in `Host.FireWakeHooks` (`crates/sanctuary-transport/src/host.rs`) preserving instant non-blocking shutdown on caller or host context cancellation.
+- `haligward-sanctuary doctor` (`crates/sanctuary-transport/src/ops.rs`, `crates/sanctuary-cli/src/commands.rs`) auditing active `host.sock` liveness, WakeHook target reachability/delivery errors, corrupt state files, and broken symlinks across session directories.
+- Public-by-default hygiene hardening (`.axiloom.json` gitignored, portable `axiloom` lookup in `crates/sanctuary-transport`).
 
 Non-Goals:
 - Infinite retry loops or retrying non-transient semantic refusals (`access_locked`, `invalid_request`, `frozen`).
@@ -38,5 +39,5 @@ Keywords MUST, MUST NOT, REQUIRED, SHALL, SHOULD, MAY follow RFC 2119 / RFC 8174
 - Never commit `.axiloom.json`, credentials, personal paths, or external employer/client names to public repositories.
 
 ## 6. Conformance Matrix, Vector Suites & Mutation/Race Gates
-- Verified via `internal/sessionhost/wakehooks_test.go` and `internal/sessionhost/doctor_test.go` under `go test -race -count=1 ./...` on a secondary build host, cross-host binary SHA-256 parity, and live `doctor` execution.
+- Verified via `crates/sanctuary-transport/tests/hooks.rs`, `crates/sanctuary-transport/tests/ops.rs`, and `crates/sanctuary-cli/tests/cli.rs` under offloaded `rust-test` (`lint`, `test`, `prop`, `security`, `proof`) and live `doctor` execution.
 - Maturity: `live-verified`.

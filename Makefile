@@ -1,5 +1,4 @@
 CARGO ?= cargo
-GO ?= go
 RUST_TEST ?= rust-test
 RUST_TEST_REMOTE ?=
 PROOF_TREE_REMOTE ?= $(RUST_TEST_REMOTE)
@@ -12,7 +11,7 @@ PROOF_TREE_TIMEOUT ?= 900
 ALLOW_LOCAL_BUILD ?= 0
 STAGED_OUT ?= $(HOME)/.local/bin/curator-host.staged
 
-.PHONY: build stage-release build-go-legacy vet-go-legacy test-go-legacy race-go-legacy spec-sync rust-lint rust-test rust-prop rust-security rust-proof rust-verify verify-proof-tree
+.PHONY: build stage-release spec-sync rust-lint rust-test rust-prop rust-security rust-proof rust-verify verify-proof-tree
 
 define require_remote
 	@if [ -z "$(strip $(1))" ]; then \
@@ -121,19 +120,6 @@ stage-release:
 	trap 'rm -rf -- "$$STAGE_DIR"' EXIT HUP INT TERM; \
 	./scripts/remote-build.sh --remote "$(RUST_TEST_REMOTE)" --rev "$$REV" --out "$$STAGE_DIR/curator-host"; \
 	./scripts/stage-release.sh --release-bin "$$STAGE_DIR/curator-host" --out "$(STAGED_OUT)"
-
-# Retired legacy Go targets (retained strictly for historical interop checks).
-build-go-legacy:
-	$(GO) build -trimpath -o bin/haligward-sanctuary ./cmd/haligward-sanctuary
-
-vet-go-legacy:
-	$(GO) vet ./...
-
-test-go-legacy:
-	$(GO) test -count=1 ./...
-
-race-go-legacy:
-	$(GO) test -race -count=1 ./...
 
 spec-sync:
 	axiloom spec sync --commit

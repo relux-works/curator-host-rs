@@ -333,22 +333,79 @@ impl AuthenticatedIo {
     }
 }
 
+fn authorize_unix_peer(
+    self_euid: u32,
+    peer_uid: u32,
+    peer_gid: u32,
+    acl: ListenAcl,
+    in_group: impl FnOnce(u32, u32) -> bool,
+) -> Result<(), TransportError> {
+    if peer_uid != self_euid {
+        let ListenAcl::Shared(gid) = acl else {
+            return Err(coded("peer_refused"));
+        };
+        if peer_gid != gid && !in_group(peer_uid, gid) {
+            return Err(coded("peer_refused"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn peer_allowed(stream: UnixStream, acl: ListenAcl) -> Result<AuthenticatedIo, TransportError> {
     let cred = stream.peer_cred().map_err(|_| coded("peer_refused"))?;
     let uid = cred.uid();
     let pid = cred.pid().map(i64::from);
-    if uid != nix::unistd::geteuid().as_raw() {
-        let ListenAcl::Shared(gid) = acl else {
-            return Err(coded("peer_refused"));
-        };
-        if cred.gid() != gid && !uid_in_group(uid, gid) {
-            return Err(coded("peer_refused"));
-        }
-    }
+    authorize_unix_peer(
+        nix::unistd::geteuid().as_raw(),
+        uid,
+        cred.gid(),
+        acl,
+        uid_in_group,
+    )?;
     Ok(AuthenticatedIo {
         io: Box::new(stream),
         peer: VerifiedPeer::Unix { uid, pid },
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn authorize_client_peer_meta(
+    self_uid: u32,
+    peer_uid: u32,
+    peer_gid: u32,
+    sock_is_socket: bool,
+    sock_mode: u32,
+    sock_uid: u32,
+    sock_gid: u32,
+    parent_is_dir: bool,
+    parent_mode: u32,
+    client_in_group: impl FnOnce(u32) -> bool,
+    peer_in_group: impl FnOnce(u32, u32) -> bool,
+) -> Result<(), TransportError> {
+    let refused = || coded("host_peer_refused");
+    if peer_uid == self_uid {
+        return Ok(());
+    }
+    if !sock_is_socket {
+        return Err(refused());
+    }
+    let perm = sock_mode & 0o777;
+    if perm & 0o007 != 0 || perm & 0o060 != 0o060 {
+        return Err(refused());
+    }
+    if !parent_is_dir || parent_mode & 0o007 != 0 {
+        return Err(refused());
+    }
+    if sock_uid != peer_uid {
+        return Err(refused());
+    }
+    if !client_in_group(sock_gid) {
+        return Err(refused());
+    }
+    if peer_gid != sock_gid && !peer_in_group(peer_uid, sock_gid) {
+        return Err(refused());
+    }
+    Ok(())
 }
 
 /// Client anti-squatting check: a cross-UID endpoint must be a group-shared
@@ -357,33 +414,26 @@ pub(crate) fn verify_client_peer(path: &Path, stream: &UnixStream) -> Result<(),
     let refused = || coded("host_peer_refused");
     let cred = stream.peer_cred().map_err(|_| refused())?;
     let peer_uid = cred.uid();
-    if peer_uid == getuid().as_raw() {
+    let self_uid = getuid().as_raw();
+    if peer_uid == self_uid {
         return Ok(());
     }
     let info = fs::symlink_metadata(path).map_err(|_| refused())?;
-    if !info.file_type().is_socket() {
-        return Err(refused());
-    }
-    let perm = info.permissions().mode() & 0o777;
-    if perm & 0o007 != 0 || perm & 0o060 != 0o060 {
-        return Err(refused());
-    }
     let parent = path.parent().ok_or_else(refused)?;
     let parent_info = fs::symlink_metadata(parent).map_err(|_| refused())?;
-    if !parent_info.is_dir() || parent_info.permissions().mode() & 0o007 != 0 {
-        return Err(refused());
-    }
-    if info.uid() != peer_uid {
-        return Err(refused());
-    }
-    let gid = info.gid();
-    if !self_in_group(gid) {
-        return Err(refused());
-    }
-    if cred.gid() != gid && !uid_in_group(peer_uid, gid) {
-        return Err(refused());
-    }
-    Ok(())
+    authorize_client_peer_meta(
+        self_uid,
+        peer_uid,
+        cred.gid(),
+        info.file_type().is_socket(),
+        info.permissions().mode(),
+        info.uid(),
+        info.gid(),
+        parent_info.is_dir(),
+        parent_info.permissions().mode(),
+        self_in_group,
+        uid_in_group,
+    )
 }
 
 /// Strict same-UID client peer check for v1 `exec-loop` consumers (`HS-RSHELL-019`).
@@ -701,6 +751,115 @@ mod tests {
             .err()
             .ok_or("expected empty candidates error")?;
         assert_eq!(empty.code(), "host_unavailable");
+        Ok(())
+    }
+
+    #[test]
+    fn cross_uid_peer_allowed_enforces_private_shared_and_nss_membership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Same-UID peer is admitted in both private and shared ACL modes.
+        assert!(authorize_unix_peer(501, 501, 20, ListenAcl::Private, |_, _| false).is_ok());
+        assert!(authorize_unix_peer(501, 501, 20, ListenAcl::Shared(900), |_, _| false).is_ok());
+
+        // Cross-UID peer under Private ACL is refused with `peer_refused`.
+        let priv_err = authorize_unix_peer(501, 502, 900, ListenAcl::Private, |_, _| true)
+            .err()
+            .ok_or("private ACL must refuse cross-UID peer")?;
+        assert_eq!(priv_err.code(), "peer_refused");
+
+        // Cross-UID peer under Shared ACL with matching primary GID is admitted.
+        assert!(authorize_unix_peer(501, 502, 900, ListenAcl::Shared(900), |_, _| false).is_ok());
+
+        // Cross-UID peer under Shared ACL with supplementary NSS group membership is admitted.
+        assert!(
+            authorize_unix_peer(501, 502, 20, ListenAcl::Shared(900), |u, g| u == 502 && g == 900)
+                .is_ok()
+        );
+
+        // Cross-UID non-member under Shared ACL is refused with `peer_refused`.
+        let non_member = authorize_unix_peer(501, 503, 20, ListenAcl::Shared(900), |_, _| false)
+            .err()
+            .ok_or("non-member cross-UID peer must be refused")?;
+        assert_eq!(non_member.code(), "peer_refused");
+        Ok(())
+    }
+
+    #[test]
+    fn cross_uid_client_peer_enforces_anti_squatting_and_group_membership()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Same-UID skips cross-UID socket checks.
+        assert!(
+            authorize_client_peer_meta(
+                501, 501, 20, false, 0o777, 999, 999, false, 0o777, |_| false, |_, _| false,
+            )
+            .is_ok()
+        );
+
+        // Valid cross-UID 0660 socket in 0770 dir owned by peer UID; both in group (primary or NSS).
+        assert!(
+            authorize_client_peer_meta(
+                501, 502, 900, true, 0o660, 502, 900, true, 0o770, |g| g == 900, |_, _| false,
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_client_peer_meta(
+                501,
+                502,
+                20,
+                true,
+                0o660,
+                502,
+                900,
+                true,
+                0o770,
+                |g| g == 900,
+                |u, g| u == 502 && g == 900,
+            )
+            .is_ok()
+        );
+
+        // Negative controls: every anti-squatting or ACL violation fails with `host_peer_refused`.
+        let cases = [
+            // non-socket file
+            authorize_client_peer_meta(
+                501, 502, 900, false, 0o660, 502, 900, true, 0o770, |_| true, |_, _| true,
+            ),
+            // world-readable socket (0664)
+            authorize_client_peer_meta(
+                501, 502, 900, true, 0o664, 502, 900, true, 0o770, |_| true, |_, _| true,
+            ),
+            // missing group rw bits (0640)
+            authorize_client_peer_meta(
+                501, 502, 900, true, 0o640, 502, 900, true, 0o770, |_| true, |_, _| true,
+            ),
+            // parent is not a directory
+            authorize_client_peer_meta(
+                501, 502, 900, true, 0o660, 502, 900, false, 0o770, |_| true, |_, _| true,
+            ),
+            // world-accessible parent directory (0775)
+            authorize_client_peer_meta(
+                501, 502, 900, true, 0o660, 502, 900, true, 0o775, |_| true, |_, _| true,
+            ),
+            // socket squatting: socket owner UID (503) != kernel peer UID (502)
+            authorize_client_peer_meta(
+                501, 502, 900, true, 0o660, 503, 900, true, 0o770, |_| true, |_, _| true,
+            ),
+            // client not in socket group
+            authorize_client_peer_meta(
+                501, 502, 900, true, 0o660, 502, 900, true, 0o770, |_| false, |_, _| true,
+            ),
+            // peer not in socket group (primary mismatch + NSS false)
+            authorize_client_peer_meta(
+                501, 502, 20, true, 0o660, 502, 900, true, 0o770, |_| true, |_, _| false,
+            ),
+        ];
+        for (idx, res) in cases.into_iter().enumerate() {
+            let err = res
+                .err()
+                .ok_or_else(|| format!("case #{idx}: expected host_peer_refused"))?;
+            assert_eq!(err.code(), "host_peer_refused", "case #{idx} wrong refusal code");
+        }
         Ok(())
     }
 }

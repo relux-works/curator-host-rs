@@ -1,22 +1,28 @@
 //! Executable conformance gate for `HS-RSHELL-009`: isolated `/tmp` live
-//! bidirectional Go<->Rust interop (`SHELL-V10`), full live suite execution
-//! under `SANCTUARY_REQUIRE_LIVE=1`, per-vector `[backend=live]`/`[backend=mock]`
-//! output validation, and fail-closed refusal when either binary is missing or
-//! skips occur without `--allow-skip`.
+//! cross-process Rust + legacy Go state.json compatibility (`SHELL-V10`, plus
+//! optional cross-engine Go<->Rust interop when `SANCTUARY_GO_BIN` is set),
+//! full live suite execution under `SANCTUARY_REQUIRE_LIVE=1`, per-vector
+//! `[backend=live]`/`[backend=mock]` output validation, and fail-closed refusal
+//! when live binaries are missing, empty, non-executable, identical, or skips
+//! occur without `--allow-skip`.
 
 use sanctuary_conformance::{
-    harness::require_live,
+    harness::{distinct_binaries, executable, require_live},
     live::Fixture,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn is_workspace_root(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file() && dir.join("crates/sanctuary-cli/Cargo.toml").is_file()
+}
 
 fn workspace_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
-    if manifest.join("go.mod").is_file() {
+    if is_workspace_root(&manifest) {
         return Ok(manifest);
     }
     let root = manifest
@@ -24,20 +30,27 @@ fn workspace_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
         .and_then(|p| p.parent())
         .ok_or("cannot derive workspace root from CARGO_MANIFEST_DIR")?
         .to_path_buf();
-    if root.join("go.mod").is_file() {
+    if is_workspace_root(&root) {
         return Ok(root);
     }
-    Err(format!("go.mod not found under {}", root.display()).into())
+    Err(format!(
+        "workspace root markers (Cargo.toml + crates/sanctuary-cli/Cargo.toml) not found under {}",
+        root.display()
+    )
+    .into())
 }
 
-fn resolve_rust_binary(tmp_dir: &std::path::Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Some(p) = std::env::var_os("SANCTUARY_RUST_BIN").filter(|s| !s.is_empty()) {
+fn resolve_rust_binary(tmp_dir: &Path) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    if let Some(p) = std::env::var_os("SANCTUARY_RUST_BIN") {
+        if p.is_empty() {
+            return Err("explicit SANCTUARY_RUST_BIN must not be empty".into());
+        }
         let path = PathBuf::from(p);
-        if path.is_file() {
+        if executable(Some(&path)) {
             return Ok(path);
         }
         return Err(format!(
-            "explicit SANCTUARY_RUST_BIN does not exist or is not a file: {}",
+            "explicit SANCTUARY_RUST_BIN is not an existing executable file: {}",
             path.display()
         )
         .into());
@@ -129,55 +142,23 @@ fn resolve_rust_binary(tmp_dir: &std::path::Path) -> Result<PathBuf, Box<dyn std
     .into())
 }
 
-fn resolve_go_bin() -> PathBuf {
-    if let Some(path_env) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_env) {
-            let cand = dir.join("go");
-            if cand.is_file() {
-                return cand;
+fn resolve_optional_go_binary() -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
+    match std::env::var_os("SANCTUARY_GO_BIN") {
+        None => Ok(None),
+        Some(p) if p.is_empty() => Err("explicit SANCTUARY_GO_BIN must not be empty".into()),
+        Some(p) => {
+            let path = PathBuf::from(p);
+            if executable(Some(&path)) {
+                Ok(Some(path))
+            } else {
+                Err(format!(
+                    "explicit SANCTUARY_GO_BIN is not an existing executable file: {}",
+                    path.display()
+                )
+                .into())
             }
         }
     }
-    for fallback in ["/opt/homebrew/bin/go", "/usr/local/go/bin/go", "/usr/local/bin/go"] {
-        let p = PathBuf::from(fallback);
-        if p.is_file() {
-            return p;
-        }
-    }
-    PathBuf::from("go")
-}
-
-fn resolve_or_build_go_binary(
-    tmp_dir: &std::path::Path,
-) -> Result<PathBuf, Box<dyn std::error::Error>> {
-    if let Some(p) = std::env::var_os("SANCTUARY_GO_BIN").filter(|s| !s.is_empty()) {
-        let path = PathBuf::from(p);
-        if path.is_file() {
-            return Ok(path);
-        }
-        return Err(format!(
-            "explicit SANCTUARY_GO_BIN does not exist or is not a file: {}",
-            path.display()
-        )
-        .into());
-    }
-    let root = workspace_root()?;
-    let out = tmp_dir.join("haligward-sanctuary-go");
-    let build = Command::new(resolve_go_bin())
-        .args(["build", "-trimpath", "-o"])
-        .arg(&out)
-        .arg("./cmd/haligward-sanctuary")
-        .current_dir(&root)
-        .output()?;
-    if !build.status.success() {
-        return Err(format!(
-            "failed to build legacy Go interop binary: stdout={} stderr={}",
-            String::from_utf8_lossy(&build.stdout),
-            String::from_utf8_lossy(&build.stderr)
-        )
-        .into());
-    }
-    Ok(out)
 }
 
 #[test]
@@ -186,38 +167,43 @@ fn hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed()
     let tmp = tempfile::Builder::new()
         .prefix("hs-rshell-009-")
         .tempdir_in("/tmp")?;
-    let (rust_bin, go_bin) = std::thread::scope(|scope| {
-        let tmp_path = tmp.path();
-        let go_handle =
-            scope.spawn(move || resolve_or_build_go_binary(tmp_path).map_err(|e| e.to_string()));
-        let rust_res = resolve_rust_binary(tmp_path);
-        let go_res: Result<PathBuf, Box<dyn std::error::Error>> = match go_handle.join() {
-            Ok(Ok(path)) => Ok(path),
-            Ok(Err(msg)) => Err(msg.into()),
-            Err(_) => Err("go build helper thread panicked".into()),
-        };
-        (rust_res, go_res)
-    });
-    let rust_bin = rust_bin?;
-    let go_bin = go_bin?;
+    let rust_bin = resolve_rust_binary(tmp.path())?;
+    let go_bin = resolve_optional_go_binary()?;
+    let rust_copy = tmp.path().join("curator-host-copy");
+    std::fs::copy(&rust_bin, &rust_copy)?;
+    let nonexec = tmp.path().join("non-executable-file");
+    std::fs::write(&nonexec, b"not executable")?;
 
-    // 1. Fail-closed refusal when either required live binary is missing.
+    // 1. Fail-closed refusal when required or explicitly supplied binaries are
+    // missing, non-executable, or identical.
     let missing = PathBuf::from("/tmp/nonexistent-sanctuary-binary-hs-rshell-009");
     assert!(
-        require_live(true, Some(&go_bin), Some(&missing)).is_err(),
+        require_live(true, None, Some(&missing)).is_err(),
         "require_live must fail closed when Rust binary is missing"
     );
     assert!(
         require_live(true, Some(&missing), Some(&rust_bin)).is_err(),
-        "require_live must fail closed when Go binary is missing"
+        "require_live must fail closed when explicit Go binary is missing"
     );
     assert!(
-        require_live(true, None, Some(&rust_bin)).is_err(),
-        "require_live must fail closed when Go binary is omitted"
+        require_live(true, None, Some(&nonexec)).is_err(),
+        "require_live must fail closed when Rust binary is non-executable"
+    );
+    assert!(
+        require_live(true, Some(&nonexec), Some(&rust_bin)).is_err(),
+        "require_live must fail closed when explicit Go binary is non-executable"
     );
     assert!(
         require_live(true, None, None).is_err(),
         "require_live must fail closed when no live binaries are supplied"
+    );
+    assert!(
+        distinct_binaries(Some(&rust_bin), Some(&rust_bin)).is_err(),
+        "distinct_binaries must refuse identical path"
+    );
+    assert!(
+        distinct_binaries(Some(&rust_bin), Some(&rust_copy)).is_err(),
+        "distinct_binaries must refuse identical SHA-256 content"
     );
 
     // 2. Fixture session homes are strictly isolated under /tmp.
@@ -234,58 +220,159 @@ fn hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed()
         state.display()
     );
 
-    // 3. Conformance CLI fails closed under SANCTUARY_REQUIRE_LIVE=1 when either
-    // binary is missing AND fails closed on unpermitted skips without --allow-skip.
+    // 3. Conformance CLI fails closed under SANCTUARY_REQUIRE_LIVE=1 when
+    // --rust-bin is omitted/empty/missing or explicit --go-bin is empty/missing,
+    // fails closed on invalid explicit paths even with --allow-skip and live
+    // mode unset, and fails closed on unpermitted skips without --allow-skip.
     let conf_bin = env!("CARGO_BIN_EXE_sanctuary-conformance");
-    let fail_missing_go = Command::new(conf_bin)
+    for (label, args, live_env) in [
+        (
+            "require_live without --rust-bin",
+            vec!["--suite", "shell"],
+            true,
+        ),
+        (
+            "require_live with empty --rust-bin",
+            vec!["--suite", "shell", "--rust-bin="],
+            true,
+        ),
+        (
+            "require_live with missing --rust-bin",
+            vec!["--suite", "shell", "--rust-bin", "/tmp/nonexistent-hs-rshell-009"],
+            true,
+        ),
+        (
+            "require_live with empty --go-bin",
+            vec!["--suite", "shell", "--go-bin="],
+            true,
+        ),
+        (
+            "allow-skip with missing --rust-bin",
+            vec![
+                "--suite",
+                "shell",
+                "--allow-skip",
+                "--rust-bin",
+                "/tmp/nonexistent-hs-rshell-009",
+            ],
+            false,
+        ),
+        (
+            "allow-skip with missing --go-bin",
+            vec![
+                "--suite",
+                "shell",
+                "--allow-skip",
+                "--go-bin",
+                "/tmp/nonexistent-hs-rshell-009",
+            ],
+            false,
+        ),
+        (
+            "skips denied without --allow-skip",
+            vec!["--suite", "shell"],
+            false,
+        ),
+    ] {
+        let mut cmd = Command::new(conf_bin);
+        cmd.args(&args);
+        if live_env {
+            cmd.env("SANCTUARY_REQUIRE_LIVE", "1");
+        } else {
+            cmd.env_remove("SANCTUARY_REQUIRE_LIVE");
+        }
+        let out = cmd.output()?;
+        assert!(
+            !out.status.success(),
+            "conformance CLI must fail closed for case '{label}': stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    for (flag, path) in [
+        ("--rust-bin", &nonexec),
+        ("--go-bin", &nonexec),
+    ] {
+        let out = Command::new(conf_bin)
+            .args(["--suite", "shell", "--allow-skip", flag])
+            .arg(path)
+            .env_remove("SANCTUARY_REQUIRE_LIVE")
+            .output()?;
+        assert!(
+            !out.status.success(),
+            "conformance CLI must fail closed on non-executable {flag} even with --allow-skip"
+        );
+    }
+    for flag in ["--rust-bin", "--go-bin"] {
+        let dup = Command::new(conf_bin)
+            .args([
+                "--suite",
+                "shell",
+                "--allow-skip",
+                flag,
+                "/tmp/nonexistent-hs-rshell-009",
+                flag,
+            ])
+            .arg(&rust_bin)
+            .env_remove("SANCTUARY_REQUIRE_LIVE")
+            .output()?;
+        assert!(
+            !dup.status.success(),
+            "conformance CLI must fail closed on duplicate {flag} even when second occurrence is valid"
+        );
+    }
+    let fail_missing_go_with_rust = Command::new(conf_bin)
         .args(["--suite", "shell", "--rust-bin"])
         .arg(&rust_bin)
+        .args(["--go-bin", "/tmp/nonexistent-hs-rshell-009"])
         .env("SANCTUARY_REQUIRE_LIVE", "1")
         .output()?;
     assert!(
-        !fail_missing_go.status.success(),
-        "conformance CLI must fail closed when SANCTUARY_REQUIRE_LIVE=1 and Go binary omitted"
+        !fail_missing_go_with_rust.status.success(),
+        "conformance CLI must fail closed when explicit --go-bin is missing"
     );
-    let fail_missing_rust = Command::new(conf_bin)
-        .args(["--suite", "shell", "--go-bin"])
-        .arg(&go_bin)
-        .args(["--rust-bin", "/tmp/nonexistent-hs-rshell-009"])
+    let fail_identical = Command::new(conf_bin)
+        .args(["--suite", "shell", "--rust-bin"])
+        .arg(&rust_bin)
+        .arg("--go-bin")
+        .arg(&rust_copy)
         .env("SANCTUARY_REQUIRE_LIVE", "1")
         .output()?;
     assert!(
-        !fail_missing_rust.status.success(),
-        "conformance CLI must fail closed when SANCTUARY_REQUIRE_LIVE=1 and Rust binary missing"
-    );
-    let skip_denied = Command::new(conf_bin)
-        .args(["--suite", "shell"])
-        .env_remove("SANCTUARY_REQUIRE_LIVE")
-        .output()?;
-    assert!(
-        !skip_denied.status.success(),
-        "conformance CLI must fail closed when skips occur without --allow-skip"
+        !fail_identical.status.success(),
+        "conformance CLI must fail closed when --go-bin has identical SHA-256 to --rust-bin"
     );
 
     // 4. Full live conformance CLI run under `SANCTUARY_REQUIRE_LIVE=1` (zero skips):
-    // executes all 38 distinct core+shell vectors including bidirectional
-    // Go<->Rust `SHELL-V10`, and verifies EVERY line carries `[backend=live] PASS`.
-    let live_run = Command::new(conf_bin)
+    // executes all 39 distinct core+shell vectors including `SHELL-V10` with
+    // explicit mode reporting, and verifies EVERY line carries `[backend=live] PASS`.
+    let mut live_cmd = Command::new(conf_bin);
+    live_cmd
         .args(["--suite", "all", "--rust-bin"])
         .arg(&rust_bin)
-        .arg("--go-bin")
-        .arg(&go_bin)
-        .env("SANCTUARY_REQUIRE_LIVE", "1")
-        .output()?;
+        .env("SANCTUARY_REQUIRE_LIVE", "1");
+    if let Some(go) = &go_bin {
+        live_cmd.arg("--go-bin").arg(go);
+    }
+    let live_run = live_cmd.output()?;
     assert!(
         live_run.status.success(),
         "full live conformance CLI failed: stdout={} stderr={}",
         String::from_utf8_lossy(&live_run.stdout),
         String::from_utf8_lossy(&live_run.stderr)
     );
+    let expected_v10_mode = if go_bin.is_some() {
+        "mode=cross_engine_go_rust"
+    } else {
+        "mode=rust_only_plus_go_fixture"
+    };
     let stdout = String::from_utf8(live_run.stdout)?;
     let mut seen_vectors = std::collections::BTreeSet::new();
     let mut saw_live_summary = false;
+    let mut saw_v10_mode = false;
     let expected_total = sanctuary_conformance::core_vectors::VECTOR_COUNT + 12;
-    let expected_summary = format!("SUMMARY [backend=live] passed={expected_total} failed=0 skipped=0");
+    let expected_summary =
+        format!("SUMMARY [backend=live] passed={expected_total} failed=0 skipped=0");
     for line in stdout.lines() {
         if let Some(rest) = line.strip_prefix("VECTOR ") {
             let id = rest.split_whitespace().next().unwrap_or("");
@@ -297,6 +384,13 @@ fn hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed()
                 !line.contains("[backend=mock]"),
                 "unexpected mock backend tag on vector line: {line}"
             );
+            if id == "SHELL-V10" {
+                assert!(
+                    line.contains(expected_v10_mode),
+                    "SHELL-V10 missing expected mode '{expected_v10_mode}': {line}"
+                );
+                saw_v10_mode = true;
+            }
             assert!(
                 seen_vectors.insert(id.to_owned()),
                 "duplicate conformance vector ID reported: {id}"
@@ -325,6 +419,7 @@ fn hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed()
         let id = format!("SHELL-V{idx:02}");
         assert!(seen_vectors.contains(&id), "missing {id}: {stdout}");
     }
+    assert!(saw_v10_mode, "missing SHELL-V10 mode line: {stdout}");
     assert!(saw_live_summary, "missing live SUMMARY line: {stdout}");
     Ok(())
 }

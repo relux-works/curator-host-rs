@@ -1,4 +1,4 @@
-//! Black-box E2E: drives only the compiled `haligward-sanctuary` binary (detached
+//! Black-box E2E: drives only the compiled `curator-host` binary (detached
 //! `json-fixture` hosts + CLI RPCs) to cover the headless delivery fence and
 //! repeatable WakeHooks. Every host lives under a private `/tmp/sbbf-*` home.
 #![forbid(unsafe_code)]

@@ -445,3 +445,52 @@ async fn compact_only_leading_applied_and_protect_notification_or_outbox() -> Te
     }
     Ok(())
 }
+
+// Claim (CONF-004 HS-IPC-006/007): 32 queued notices refuse #33 with
+// `queue_capacity_exceeded`, while 42 small applied notices compact cleanly at
+// the exact `MAX_RECORDS = 32` count boundary, retaining contiguous monotonic
+// sequences `11..=42` and reloading identically across restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compact_42_small_applied_notices_retains_11_through_42_across_restart() -> TestResult {
+    // Part 1: 32 queued notices refuse #33 with `queue_capacity_exceeded`.
+    {
+        let home = tmp_home()?;
+        let host = start(cfg(home.path(), "queued-cap")?).await?;
+        assert_eq!(call(&host.cfg, "hold", |_| {}).await?.code, "ok");
+        for sequence in 1..=(MAX_RECORDS as u64) {
+            let reply = enqueue(&host.cfg, &format!("q-{sequence}"), "ok").await?;
+            assert_eq!(reply.code, "ok", "queued #{sequence}");
+            assert_eq!(reply.state.sequence, sequence);
+        }
+        let overflow = enqueue(&host.cfg, "q-33", "overflow").await?;
+        assert_eq!(overflow.code, "queue_capacity_exceeded");
+        assert_eq!(overflow.state.records.len(), MAX_RECORDS);
+        assert_eq!(overflow.state.sequence, MAX_RECORDS as u64);
+        assert_eq!(stop(host).await?.code, "ok");
+    }
+
+    // Part 2: 42 small applied notices retain exact contiguous `11..=42` (len 32)
+    // and survive restart cleanly with `epoch + 1`.
+    let home = tmp_home()?;
+    let mut config = cfg(home.path(), "count-boundary")?;
+    let host = start(config.clone()).await?;
+    for sequence in 1..=42_u64 {
+        apply(&host, &format!("small-{sequence}"), "hi", sequence).await?;
+    }
+    let state = status(&host.cfg).await?.state;
+    assert_eq!(state.sequence, 42);
+    assert_eq!(state.records.len(), MAX_RECORDS);
+    let seqs: Vec<u64> = state.records.iter().map(|r| r.sequence).collect();
+    assert_eq!(seqs, (11..=42).collect::<Vec<u64>>());
+    snapshot_on_disk(&host)?;
+
+    assert_eq!(stop(host).await?.code, "ok");
+    config.resume_stopped = true;
+    let host = start(config).await?;
+    let reloaded = status(&host.cfg).await?.state;
+    assert_eq!(reloaded.epoch, state.epoch + 1);
+    assert_eq!(reloaded.sequence, 42);
+    assert_eq!(reloaded.records, state.records);
+    assert_eq!(stop(host).await?.code, "ok");
+    Ok(())
+}

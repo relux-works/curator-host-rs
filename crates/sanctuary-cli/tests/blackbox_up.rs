@@ -1,4 +1,4 @@
-//! Black-box E2E for `haligward-sanctuary up`: drives only the compiled binary
+//! Black-box E2E for `curator-host up`: drives only the compiled binary
 //! against private `/tmp/sbup-*` homes with a scrubbed environment and a fake
 //! `haligward` that records its argv, working directory and environment. The
 //! real `haligward` is never reachable (`PATH=/usr/bin:/bin`, `HOME` =

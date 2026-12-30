@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=SPEC-004 type=spec state=accepted rev_no=9 rev_id=rev_nzf5yqnitr6kyhuifsxz4jhwrm -->
+<!-- axiloom-spec-sync: key=SPEC-004 type=spec state=accepted rev_no=11 rev_id=rev_2u42o6w5w7qw3yjmv4v3ykivy4 -->
 
-> **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r9` (`rev_nzf5yqnitr6kyhuifsxz4jhwrm`)
+> **Key:** `SPEC-004` · **Type:** `spec` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r11` (`rev_2u42o6w5w7qw3yjmv4v3ykivy4`)
 > **Grounded On:** [AXIOM-001](./AXIOM-001.md)
 > **Supports:** [CONF-003](./CONF-003.md)
 
@@ -52,6 +52,6 @@ The key words `MUST`, `MUST NOT`, `REQUIRED`, `SHALL`, `SHOULD`, and `MAY` are t
 ## 6. Conformance Matrix & Verification Gates
 | Rule IDs | Verification Target | Conformance Suite |
 |---|---|---|
-| `HS-WAKE-001..004` | `internal/sessionhost/wakehooks_test.go`, `internal/sanctuarycli/hooks_defaults_test.go` | `CONF-003` |
-| `HS-WAKE-005..010` | `crates/sanctuary-transport/src/unstuck.rs`, `crates/sanctuary-transport/tests/unstuck_trust.rs`, `internal/unstuck/unstuck_test.go`, `internal/sessionhost/{story003,reminders}_test.go` | `CONF-003` |
-- Gate: `rust-test --remote work-mac lint|test|prop|security|proof` + `go vet ./... && go test -race -count=1 ./internal/unstuck/... ./internal/sessionhost/... ./internal/sanctuarycli/...`.
+| `HS-WAKE-001..004` | `crates/sanctuary-transport/tests/hooks.rs`, `crates/sanctuary-cli/tests/blackbox_fence_hooks.rs` | `CONF-003` |
+| `HS-WAKE-005..010` | `crates/sanctuary-transport/src/unstuck.rs`, `crates/sanctuary-transport/tests/{unstuck,unstuck_trust,input_guard}.rs` | `CONF-003` |
+- Gate: `rust-test --remote <build-host> lint|test|prop|security|proof` + `proof-tree --strict-fspec --strict-shell-seam` (`TOOL-004`, `TOOL-005`).

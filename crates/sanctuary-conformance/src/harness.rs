@@ -75,9 +75,9 @@ pub fn executable(path: Option<&Path>) -> bool {
         .is_some_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
 }
 pub fn require_live(required: bool, go: Option<&Path>, rust: Option<&Path>) -> Result<()> {
-    if required && (!executable(go) || !executable(rust)) {
+    if required && (!executable(rust) || (go.is_some() && !executable(go))) {
         bail!(
-            "SANCTUARY_REQUIRE_LIVE=1: executable --go-bin and --rust-bin are required; mock fallback forbidden"
+            "SANCTUARY_REQUIRE_LIVE=1: executable --rust-bin (and --go-bin when supplied) is required; mock fallback forbidden"
         );
     }
     Ok(())
@@ -181,8 +181,16 @@ impl Options {
                 .context("flag value required")?;
             match flag {
                 "--suite" => o.suite = value,
-                "--go-bin" => o.go = Some(PathBuf::from(value)),
-                "--rust-bin" => o.rust = Some(PathBuf::from(value)),
+                "--go-bin" => {
+                    ensure!(o.go.is_none(), "duplicate --go-bin flag");
+                    ensure!(!value.is_empty(), "--go-bin must not be empty");
+                    o.go = Some(PathBuf::from(value));
+                }
+                "--rust-bin" => {
+                    ensure!(o.rust.is_none(), "duplicate --rust-bin flag");
+                    ensure!(!value.is_empty(), "--rust-bin must not be empty");
+                    o.rust = Some(PathBuf::from(value));
+                }
                 "--vectors-dir" => o.vectors = Some(PathBuf::from(value)),
                 _ => bail!("unknown flag"),
             }
@@ -191,8 +199,13 @@ impl Options {
             ["core", "shell", "all"].contains(&o.suite.as_str()),
             "--suite must be core, shell or all"
         );
-        for path in [&mut o.go, &mut o.rust].into_iter().flatten() {
-            if path.exists() {
+        for (flag, slot) in [("--go-bin", &mut o.go), ("--rust-bin", &mut o.rust)] {
+            if let Some(path) = slot.as_mut() {
+                ensure!(
+                    executable(Some(path.as_path())),
+                    "{flag} is not an existing executable file: {}",
+                    path.display()
+                );
                 *path = std::fs::canonicalize(&path)?;
             }
         }
@@ -251,13 +264,73 @@ mod tests {
             .prefix("sconf-")
             .tempdir_in("/tmp")?;
         let noexec = t.path().join("file");
+        let missing = t.path().join("missing");
         std::fs::write(&noexec, b"not executable")?;
         assert!(require_live(true, None, None).is_err());
         assert!(require_live(true, Some(&noexec), Some(&noexec)).is_err());
+        assert!(require_live(true, None, Some(&noexec)).is_err());
         assert!(require_live(false, None, None).is_ok());
         std::fs::set_permissions(&noexec, std::fs::Permissions::from_mode(0o700))?;
         assert!(require_live(true, Some(&noexec), None).is_err());
+        assert!(require_live(true, Some(&missing), Some(&noexec)).is_err());
+        assert!(require_live(true, None, Some(&noexec)).is_ok());
         assert!(require_live(true, Some(&noexec), Some(&noexec)).is_ok());
+        Ok(())
+    }
+
+    #[test]
+    fn options_parse_rejects_empty_invalid_and_identical_binaries() -> Result<()> {
+        let t = tempfile::Builder::new()
+            .prefix("sconf-opts-")
+            .tempdir_in("/tmp")?;
+        let missing = t.path().join("missing");
+        let nonexec = t.path().join("nonexec");
+        let bin_a = t.path().join("bin-a");
+        let bin_b = t.path().join("bin-b");
+        let bin_c = t.path().join("bin-c");
+        std::fs::write(&nonexec, b"plain")?;
+        std::fs::write(&bin_a, b"same-content")?;
+        std::fs::write(&bin_b, b"same-content")?;
+        std::fs::write(&bin_c, b"other-content")?;
+        for p in [&bin_a, &bin_b, &bin_c] {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o700))?;
+        }
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let ms = missing.to_string_lossy().into_owned();
+        let nx = nonexec.to_string_lossy().into_owned();
+        let a = bin_a.to_string_lossy().into_owned();
+        let b = bin_b.to_string_lossy().into_owned();
+        let c = bin_c.to_string_lossy().into_owned();
+
+        // Empty or invalid explicit paths fail closed even with --allow-skip.
+        assert!(Options::parse(s(&["--suite", "shell", "--allow-skip", "--rust-bin="])).is_err());
+        assert!(Options::parse(s(&["--suite", "shell", "--allow-skip", "--go-bin="])).is_err());
+        assert!(Options::parse(s(&["--suite", "shell", "--allow-skip", "--rust-bin", &ms])).is_err());
+        assert!(Options::parse(s(&["--suite", "shell", "--allow-skip", "--rust-bin", &nx])).is_err());
+        assert!(Options::parse(s(&["--suite", "shell", "--allow-skip", "--go-bin", &ms])).is_err());
+        assert!(Options::parse(s(&["--suite", "shell", "--allow-skip", "--go-bin", &nx])).is_err());
+        // Duplicate binary flags MUST fail closed so an invalid first flag cannot
+        // be masked by a later valid one.
+        assert!(
+            Options::parse(s(&[
+                "--suite", "shell", "--allow-skip", "--go-bin", &ms, "--go-bin", &c
+            ]))
+            .is_err()
+        );
+        assert!(
+            Options::parse(s(&[
+                "--suite", "shell", "--allow-skip", "--rust-bin", &ms, "--rust-bin", &a
+            ]))
+            .is_err()
+        );
+        assert!(Options::parse(s(&["--rust-bin", &a, "--rust-bin", &c])).is_err());
+        assert!(Options::parse(s(&["--go-bin", &a, "--go-bin", &c])).is_err());
+        // Same-path and same-content binaries refused.
+        assert!(Options::parse(s(&["--rust-bin", &a, "--go-bin", &a])).is_err());
+        assert!(Options::parse(s(&["--rust-bin", &a, "--go-bin", &b])).is_err());
+        // Valid Rust-only and distinct Go+Rust succeed.
+        assert!(Options::parse(s(&["--rust-bin", &a])).is_ok());
+        assert!(Options::parse(s(&["--rust-bin", &a, "--go-bin", &c])).is_ok());
         Ok(())
     }
 }

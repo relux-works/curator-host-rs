@@ -1,0 +1,149 @@
+{
+  "digests": [
+    {
+      "digest": "9845142455a4dfbc47f267886f937010a7868ddfca53c39a126904b0891dd636",
+      "mode": "",
+      "notice": {
+        "id": "plain",
+        "reference": "board/story"
+      },
+      "selection": {
+        "vendor": "fixture",
+        "model": "tiny",
+        "reasoning": "low"
+      }
+    },
+    {
+      "digest": "d835a536b6d932243943cda94359543e37e6b997761dd30c06b61f000afdb8a6",
+      "mode": "synthetic",
+      "notice": {
+        "id": "html",
+        "reference": "",
+        "prompt": "\u003c\u003e\u0026"
+      },
+      "selection": {
+        "vendor": "fixture",
+        "model": "tiny",
+        "reasoning": "low"
+      }
+    },
+    {
+      "digest": "e6a6431c9731e5203f3b10a28d3ef6dc606cdf32f1370204dc98d2feb4af16a0",
+      "mode": "",
+      "notice": {
+        "id": "urgent",
+        "reference": "ref",
+        "prompt": "\u003c\u003e\u0026",
+        "urgent": true
+      },
+      "selection": {
+        "vendor": "fixture",
+        "model": "tiny",
+        "reasoning": "low"
+      }
+    },
+    {
+      "digest": "481a904dce2a26dfa405411f3829aa090c7fe6d0397fbbb429c91ac74465f736",
+      "mode": "synthetic",
+      "notice": {
+        "id": "interrupt",
+        "reference": "ref",
+        "interrupt": true
+      },
+      "selection": {
+        "vendor": "fixture",
+        "model": "tiny",
+        "reasoning": "low"
+      }
+    },
+    {
+      "digest": "bc918efd67b5cffbeadbe83b18ab89fb7094c29d1a2623e91cd2e1d849379110",
+      "mode": "",
+      "notice": {
+        "id": "both",
+        "reference": "",
+        "prompt": "\u003c\u003e\u0026 🦀\u2028\u2029",
+        "urgent": true,
+        "interrupt": true
+      },
+      "selection": {
+        "vendor": "fixture",
+        "model": "tiny",
+        "reasoning": "low"
+      }
+    },
+    {
+      "digest": "b7fd0a1f18b8800dbf18440069aaea9db0a11d1e1792bc93f93ccdcaefceefcf",
+      "mode": "",
+      "notice": {
+        "id": "controls",
+        "reference": "quote\"\\\b\f\n\r\t\u0001\u001f",
+        "prompt": "\\u003c"
+      },
+      "selection": {
+        "vendor": "fixture",
+        "model": "tiny",
+        "reasoning": "low"
+      }
+    },
+    {
+      "digest": "9cea3de47590f9d9b2ed18a3d8e2d8da8aa40358b2ab93fd9b47c366b502a861",
+      "mode": "work-reference",
+      "notice": {
+        "id": "work",
+        "reference": "\u003c\u003e\u0026",
+        "prompt": "λ\u2028\u2029",
+        "urgent": true,
+        "interrupt": true
+      },
+      "selection": {
+        "vendor": "fixture",
+        "model": "tiny",
+        "reasoning": "low"
+      }
+    },
+    {
+      "digest": "84210ff0c91bfcec1d4715a73a207cef4e5930d477bb44e0ce12d2f13b96823b",
+      "mode": "future-mode",
+      "notice": {
+        "id": "other",
+        "reference": "ref"
+      },
+      "selection": {
+        "vendor": "fixture",
+        "model": "tiny",
+        "reasoning": "low"
+      }
+    }
+  ],
+  "go_empty_state_json": "{\n  \"version\": 1,\n  \"execution\": \"fixture\",\n  \"runner_instance\": \"\",\n  \"adapter\": \"json-fixture\",\n  \"selection\": {\n    \"vendor\": \"fixture\",\n    \"model\": \"tiny\",\n    \"reasoning\": \"low\"\n  },\n  \"epoch\": 1,\n  \"sequence\": 42,\n  \"fence\": \"held\",\n  \"records\": [],\n  \"stop_requested\": false,\n  \"input_state\": \"idle\",\n  \"security_stopped\": false\n}\n",
+  "go_state_json": "{\n  \"version\": 1,\n  \"execution\": \"go\",\n  \"runner_instance\": \"runner-go\",\n  \"adapter\": \"json-fixture\",\n  \"selection\": {\n    \"vendor\": \"fixture\",\n    \"model\": \"tiny\",\n    \"reasoning\": \"low\"\n  },\n  \"saved_selection\": {\n    \"vendor\": \"fixture\",\n    \"model\": \"tiny\",\n    \"reasoning\": \"low\"\n  },\n  \"revert_on_event\": \"goal_step\",\n  \"epoch\": 3,\n  \"sequence\": 34,\n  \"fence\": \"held\",\n  \"records\": [\n    {\n      \"notice\": {\n        \"id\": \"urgent\",\n        \"reference\": \"ref\",\n        \"prompt\": \"\\u003c\\u003e\\u0026\",\n        \"urgent\": true\n      },\n      \"digest\": \"e6a6431c9731e5203f3b10a28d3ef6dc606cdf32f1370204dc98d2feb4af16a0\",\n      \"sequence\": 34,\n      \"state\": \"applied\"\n    }\n  ],\n  \"stop_requested\": false,\n  \"input_state\": \"idle\",\n  \"security_stopped\": false,\n  \"mode\": \"interactive\",\n  \"access_mode\": \"local\",\n  \"features\": {\n    \"auto_unstuck\": true,\n    \"auto_supervisor_hook\": true,\n    \"goal_chain\": true,\n    \"agent_self_goals\": true,\n    \"wake_hooks\": true,\n    \"reminders\": true,\n    \"model_switch\": true,\n    \"live_mode_switch\": true,\n    \"external_attach\": true,\n    \"external_prompt\": true,\n    \"external_goals\": true,\n    \"interactive_backend\": \"native\",\n    \"interactive_scrollback_lines\": 50000,\n    \"interactive_scroll_mode\": \"native\",\n    \"interactive_detach_key\": \"ctrl-] d\"\n  },\n  \"interactive_backend\": \"native\",\n  \"interactive_scrollback_lines\": 50000,\n  \"interactive_scroll_mode\": \"native\",\n  \"interactive_detach_key\": \"ctrl-] d\",\n  \"tmux_session\": \"tmux\",\n  \"native_session\": \"native\",\n  \"goal\": {\n    \"spec\": {\n      \"id\": \"g\",\n      \"objective\": \"objective\",\n      \"check_cmd\": \"true\",\n      \"axiloom_story\": \"s\",\n      \"steps\": [\n        {\n          \"id\": \"step\",\n          \"objective\": \"next\",\n          \"state\": \"pending\"\n        }\n      ],\n      \"grace_ms\": 500,\n      \"max_nudges\": 10,\n      \"self_goal\": true\n    },\n    \"steps\": [\n      {\n        \"objective\": \"next\",\n        \"state\": \"active\"\n      }\n    ],\n    \"current_index\": 0,\n    \"state\": \"active\",\n    \"nudges_sent\": 0,\n    \"active_background_work\": 0,\n    \"predicate_satisfied\": false,\n    \"idle_since\": \"0001-01-01T00:00:00Z\",\n    \"last_nudge_at\": \"2026-12-04T01:02:03.456Z\"\n  },\n  \"unstuck_events\": [\n    {\n      \"rule_id\": \"r\",\n      \"action\": \"keys\",\n      \"payload\": \"Escape\",\n      \"attempt\": 1,\n      \"timestamp\": \"2026-12-04T00:00:00Z\"\n    }\n  ],\n  \"wake_hooks\": [\n    {\n      \"id\": \"h\",\n      \"events\": [\n        \"*\",\n        \"GoAl_StEp\",\n        \"supervisor_required\"\n      ],\n      \"target_execution\": \"parent\",\n      \"target_socket\": \"/tmp/p.sock\",\n      \"tmux_session\": \"t\",\n      \"command\": \"true\",\n      \"prompt_template\": \"\\u003c\\u003e\\u0026\",\n      \"once\": true,\n      \"fired_count\": 2,\n      \"last_fired_at\": \"now\",\n      \"last_trigger_key\": \"key\",\n      \"last_delivery_error\": \"host_unavailable\"\n    }\n  ],\n  \"reminders\": [\n    {\n      \"id\": \"r\",\n      \"prompt\": \"p\",\n      \"every_seconds\": 10,\n      \"after_seconds\": 20,\n      \"trigger_event\": \"SuPeRvIsOr_ReQuIrEd\",\n      \"next_fire_at\": \"next\",\n      \"last_fired_at\": \"last\",\n      \"fired_count\": 1,\n      \"once\": true,\n      \"enabled\": true\n    }\n  ],\n  \"pending_interactive\": [\n    {\n      \"id\": \"q\",\n      \"source\": \"reminder:r\",\n      \"prompt\": \"\\u003c\\u003e\\u0026\",\n      \"created_at\": \"now\",\n      \"urgent\": true\n    }\n  ],\n  \"background_work\": 2,\n  \"runner_pid\": 1234,\n  \"frozen\": true,\n  \"frozen_at\": \"now\",\n  \"freeze_reason\": \"reason\",\n  \"frozen_pids\": [\n    1235,\n    1236\n  ],\n  \"pre_freeze_fence\": \"open\",\n  \"wait_subscribers\": 2\n}\n",
+  "provenance": {
+    "base_commit": "eecf221ebb7eca7847887c1a4e0c92197eb895d1",
+    "go_version": "go1.25.5",
+    "note": "Authentic inert wire/state oracle emitted by legacy Go 1.25.5 prior to PRINC-002 Go-source purge (DIR-305).",
+    "package": "internal/sessionhost"
+  },
+  "schemas": {
+    "attach": "{\"kind\":\"input\",\"data\":\"AP9h\",\"rows\":24,\"cols\":80}",
+    "config": "{\"default_access\":\"local\",\"max_access\":\"remote\",\"features\":{\"auto_unstuck\":true,\"auto_supervisor_hook\":true,\"goal_chain\":true,\"agent_self_goals\":true,\"wake_hooks\":true,\"reminders\":true,\"model_switch\":true,\"live_mode_switch\":true,\"external_attach\":true,\"external_prompt\":true,\"external_goals\":true,\"interactive_backend\":\"native\",\"interactive_scrollback_lines\":50000,\"interactive_scroll_mode\":\"native\",\"interactive_detach_key\":\"ctrl-] d\"}}",
+    "doctor": "{\"home_dir\":\"/tmp/test\",\"checked_at\":\"now\",\"sessions_total\":1,\"active_sessions\":1,\"healthy\":true,\"error_count\":0,\"warn_count\":0,\"findings\":[{\"code\":\"ok\",\"severity\":\"warn\",\"execution\":\"go\",\"subject\":\"s\",\"detail\":\"detail\",\"hint\":\"hint\"}],\"sessions\":[{\"execution\":\"go\",\"host_socket_exists\":true,\"host_alive\":true,\"runner_alive\":true,\"runner_pid\":123,\"wake_hook_count\":1,\"broken_symlinks\":0,\"finding_count\":0}]}",
+    "empty_request": "{\"op\":\"status\",\"execution\":\"\",\"epoch\":0,\"notice\":{\"id\":\"\",\"reference\":\"\"}}",
+    "empty_response": "{\"code\":\"invalid_request\",\"state\":{\"version\":0,\"execution\":\"\",\"runner_instance\":\"\",\"adapter\":\"\",\"selection\":{\"vendor\":\"\",\"model\":\"\",\"reasoning\":\"\"},\"epoch\":0,\"sequence\":0,\"fence\":\"\",\"records\":null,\"stop_requested\":false,\"input_state\":\"\",\"security_stopped\":false}}",
+    "frozen_tmux": "{\"session\":\"s\",\"pane_pid\":123,\"pids\":[124],\"frozen_at\":\"now\",\"reason\":\"\\u003c\\u003e\\u0026\"}",
+    "launch": "{\"version\":\"launch-spec/v1\",\"seat\":\"s\",\"environment\":\"e\",\"harness\":\"fixture\",\"model\":\"m\",\"effort\":\"low\",\"permissions\":\"p\",\"cwd\":\"/tmp\",\"workspaces\":[\"/tmp/a\"],\"resume\":\"r\",\"supervisor\":\"sup\",\"backend\":\"native\",\"tags\":[\"tag\"]}",
+    "pretty_protocol_state": "{\n  \"version\": 3,\n  \"notice_mode\": \"work-reference\",\n  \"execution\": \"go\",\n  \"runner_instance\": \"runner-go\",\n  \"adapter\": \"json-fixture\",\n  \"selection\": {\n    \"vendor\": \"fixture\",\n    \"model\": \"tiny\",\n    \"reasoning\": \"low\"\n  },\n  \"saved_selection\": {\n    \"vendor\": \"fixture\",\n    \"model\": \"tiny\",\n    \"reasoning\": \"low\"\n  },\n  \"revert_on_event\": \"goal_step\",\n  \"epoch\": 3,\n  \"sequence\": 34,\n  \"fence\": \"held\",\n  \"records\": [\n    {\n      \"notice\": {\n        \"id\": \"urgent\",\n        \"reference\": \"ref\",\n        \"prompt\": \"\\u003c\\u003e\\u0026\",\n        \"urgent\": true\n      },\n      \"digest\": \"76829a5003ac393f9ac3dad5d796dfb2ef185b3a9d94269b93d755a5ea352b35\",\n      \"sequence\": 34,\n      \"state\": \"applied\",\n      \"native_accepted\": true,\n      \"native_session\": \"s\",\n      \"native_turn\": \"t\",\n      \"native_receipt\": \"receipt\",\n      \"outcome\": \"completed\"\n    }\n  ],\n  \"stop_requested\": false,\n  \"input_state\": \"idle\",\n  \"security_stopped\": false,\n  \"protocol\": {\n    \"boundary_version\": 1,\n    \"observed_release\": \"schematic\",\n    \"checkpoint\": {\n      \"cursor\": 1,\n      \"z\": 1e+03,\n      \"a\": -0,\n      \"text\": \"\\u003c\\u003e\\u0026\"\n    },\n    \"wire_sequence\": 1,\n    \"pending\": [\n      {\n        \"sequence\": 1,\n        \"key\": \"key\",\n        \"input_id\": \"urgent\",\n        \"data\": \"AP9hCg==\",\n        \"digest\": \"ab537004c8945f156a7ad256f1458647062a1b9d66c60ee78101daef9b58b01d\",\n        \"receipt\": \"write_unknown\"\n      }\n    ],\n    \"view\": {\n      \"InputID\": \"urgent\",\n      \"Activity\": \"busy\",\n      \"NativeSession\": \"s\",\n      \"CurrentTurn\": \"t\"\n    },\n    \"attention\": [\n      {\n        \"Kind\": \"authority-required\",\n        \"Key\": \"k\",\n        \"Class\": \"c\",\n        \"OwnerOnly\": true\n      }\n    ],\n    \"usage\": {\n      \"InputTokens\": 1,\n      \"OutputTokens\": 2,\n      \"CacheReadTokens\": 3,\n      \"NativeSession\": \"s\",\n      \"NativeTurn\": \"t\"\n    }\n  },\n  \"mode\": \"interactive\",\n  \"access_mode\": \"local\",\n  \"features\": {\n    \"auto_unstuck\": true,\n    \"auto_supervisor_hook\": true,\n    \"goal_chain\": true,\n    \"agent_self_goals\": true,\n    \"wake_hooks\": true,\n    \"reminders\": true,\n    \"model_switch\": true,\n    \"live_mode_switch\": true,\n    \"external_attach\": true,\n    \"external_prompt\": true,\n    \"external_goals\": true,\n    \"interactive_backend\": \"native\",\n    \"interactive_scrollback_lines\": 50000,\n    \"interactive_scroll_mode\": \"native\",\n    \"interactive_detach_key\": \"ctrl-] d\"\n  },\n  \"interactive_backend\": \"native\",\n  \"interactive_scrollback_lines\": 50000,\n  \"interactive_scroll_mode\": \"native\",\n  \"interactive_detach_key\": \"ctrl-] d\",\n  \"tmux_session\": \"tmux\",\n  \"native_session\": \"native\",\n  \"goal\": {\n    \"spec\": {\n      \"id\": \"g\",\n      \"objective\": \"objective\",\n      \"check_cmd\": \"true\",\n      \"axiloom_story\": \"s\",\n      \"steps\": [\n        {\n          \"id\": \"step\",\n          \"objective\": \"next\",\n          \"state\": \"pending\"\n        }\n      ],\n      \"grace_ms\": 500,\n      \"max_nudges\": 10,\n      \"self_goal\": true\n    },\n    \"steps\": [\n      {\n        \"objective\": \"next\",\n        \"state\": \"active\"\n      }\n    ],\n    \"current_index\": 0,\n    \"state\": \"active\",\n    \"nudges_sent\": 0,\n    \"active_background_work\": 0,\n    \"predicate_satisfied\": false,\n    \"idle_since\": \"0001-01-01T00:00:00Z\",\n    \"last_nudge_at\": \"2026-12-04T01:02:03.456Z\"\n  },\n  \"unstuck_events\": [\n    {\n      \"rule_id\": \"r\",\n      \"action\": \"keys\",\n      \"payload\": \"Escape\",\n      \"attempt\": 1,\n      \"timestamp\": \"2026-12-04T00:00:00Z\"\n    }\n  ],\n  \"wake_hooks\": [\n    {\n      \"id\": \"h\",\n      \"events\": [\n        \"*\",\n        \"GoAl_StEp\",\n        \"supervisor_required\"\n      ],\n      \"target_execution\": \"parent\",\n      \"target_socket\": \"/tmp/p.sock\",\n      \"tmux_session\": \"t\",\n      \"command\": \"true\",\n      \"prompt_template\": \"\\u003c\\u003e\\u0026\",\n      \"once\": true,\n      \"fired_count\": 2,\n      \"last_fired_at\": \"now\",\n      \"last_trigger_key\": \"key\",\n      \"last_delivery_error\": \"host_unavailable\"\n    }\n  ],\n  \"reminders\": [\n    {\n      \"id\": \"r\",\n      \"prompt\": \"p\",\n      \"every_seconds\": 10,\n      \"after_seconds\": 20,\n      \"trigger_event\": \"SuPeRvIsOr_ReQuIrEd\",\n      \"next_fire_at\": \"next\",\n      \"last_fired_at\": \"last\",\n      \"fired_count\": 1,\n      \"once\": true,\n      \"enabled\": true\n    }\n  ],\n  \"pending_interactive\": [\n    {\n      \"id\": \"q\",\n      \"source\": \"reminder:r\",\n      \"prompt\": \"\\u003c\\u003e\\u0026\",\n      \"created_at\": \"now\",\n      \"urgent\": true\n    }\n  ],\n  \"background_work\": 2,\n  \"runner_pid\": 1234,\n  \"frozen\": true,\n  \"frozen_at\": \"now\",\n  \"freeze_reason\": \"reason\",\n  \"frozen_pids\": [\n    1235,\n    1236\n  ],\n  \"pre_freeze_fence\": \"open\",\n  \"wait_subscribers\": 2\n}",
+    "protocol_state": "{\"version\":3,\"notice_mode\":\"work-reference\",\"execution\":\"go\",\"runner_instance\":\"runner-go\",\"adapter\":\"json-fixture\",\"selection\":{\"vendor\":\"fixture\",\"model\":\"tiny\",\"reasoning\":\"low\"},\"saved_selection\":{\"vendor\":\"fixture\",\"model\":\"tiny\",\"reasoning\":\"low\"},\"revert_on_event\":\"goal_step\",\"epoch\":3,\"sequence\":34,\"fence\":\"held\",\"records\":[{\"notice\":{\"id\":\"urgent\",\"reference\":\"ref\",\"prompt\":\"\\u003c\\u003e\\u0026\",\"urgent\":true},\"digest\":\"76829a5003ac393f9ac3dad5d796dfb2ef185b3a9d94269b93d755a5ea352b35\",\"sequence\":34,\"state\":\"applied\",\"native_accepted\":true,\"native_session\":\"s\",\"native_turn\":\"t\",\"native_receipt\":\"receipt\",\"outcome\":\"completed\"}],\"stop_requested\":false,\"input_state\":\"idle\",\"security_stopped\":false,\"protocol\":{\"boundary_version\":1,\"observed_release\":\"schematic\",\"checkpoint\":{\"cursor\":1,\"z\":1e+03,\"a\":-0,\"text\":\"\\u003c\\u003e\\u0026\"},\"wire_sequence\":1,\"pending\":[{\"sequence\":1,\"key\":\"key\",\"input_id\":\"urgent\",\"data\":\"AP9hCg==\",\"digest\":\"ab537004c8945f156a7ad256f1458647062a1b9d66c60ee78101daef9b58b01d\",\"receipt\":\"write_unknown\"}],\"view\":{\"InputID\":\"urgent\",\"Activity\":\"busy\",\"NativeSession\":\"s\",\"CurrentTurn\":\"t\"},\"attention\":[{\"Kind\":\"authority-required\",\"Key\":\"k\",\"Class\":\"c\",\"OwnerOnly\":true}],\"usage\":{\"InputTokens\":1,\"OutputTokens\":2,\"CacheReadTokens\":3,\"NativeSession\":\"s\",\"NativeTurn\":\"t\"}},\"mode\":\"interactive\",\"access_mode\":\"local\",\"features\":{\"auto_unstuck\":true,\"auto_supervisor_hook\":true,\"goal_chain\":true,\"agent_self_goals\":true,\"wake_hooks\":true,\"reminders\":true,\"model_switch\":true,\"live_mode_switch\":true,\"external_attach\":true,\"external_prompt\":true,\"external_goals\":true,\"interactive_backend\":\"native\",\"interactive_scrollback_lines\":50000,\"interactive_scroll_mode\":\"native\",\"interactive_detach_key\":\"ctrl-] d\"},\"interactive_backend\":\"native\",\"interactive_scrollback_lines\":50000,\"interactive_scroll_mode\":\"native\",\"interactive_detach_key\":\"ctrl-] d\",\"tmux_session\":\"tmux\",\"native_session\":\"native\",\"goal\":{\"spec\":{\"id\":\"g\",\"objective\":\"objective\",\"check_cmd\":\"true\",\"axiloom_story\":\"s\",\"steps\":[{\"id\":\"step\",\"objective\":\"next\",\"state\":\"pending\"}],\"grace_ms\":500,\"max_nudges\":10,\"self_goal\":true},\"steps\":[{\"objective\":\"next\",\"state\":\"active\"}],\"current_index\":0,\"state\":\"active\",\"nudges_sent\":0,\"active_background_work\":0,\"predicate_satisfied\":false,\"idle_since\":\"0001-01-01T00:00:00Z\",\"last_nudge_at\":\"2026-12-04T01:02:03.456Z\"},\"unstuck_events\":[{\"rule_id\":\"r\",\"action\":\"keys\",\"payload\":\"Escape\",\"attempt\":1,\"timestamp\":\"2026-12-04T00:00:00Z\"}],\"wake_hooks\":[{\"id\":\"h\",\"events\":[\"*\",\"GoAl_StEp\",\"supervisor_required\"],\"target_execution\":\"parent\",\"target_socket\":\"/tmp/p.sock\",\"tmux_session\":\"t\",\"command\":\"true\",\"prompt_template\":\"\\u003c\\u003e\\u0026\",\"once\":true,\"fired_count\":2,\"last_fired_at\":\"now\",\"last_trigger_key\":\"key\",\"last_delivery_error\":\"host_unavailable\"}],\"reminders\":[{\"id\":\"r\",\"prompt\":\"p\",\"every_seconds\":10,\"after_seconds\":20,\"trigger_event\":\"SuPeRvIsOr_ReQuIrEd\",\"next_fire_at\":\"next\",\"last_fired_at\":\"last\",\"fired_count\":1,\"once\":true,\"enabled\":true}],\"pending_interactive\":[{\"id\":\"q\",\"source\":\"reminder:r\",\"prompt\":\"\\u003c\\u003e\\u0026\",\"created_at\":\"now\",\"urgent\":true}],\"background_work\":2,\"runner_pid\":1234,\"frozen\":true,\"frozen_at\":\"now\",\"freeze_reason\":\"reason\",\"frozen_pids\":[1235,1236],\"pre_freeze_fence\":\"open\",\"wait_subscribers\":2}",
+    "request": "{\"op\":\"goal.set\",\"execution\":\"go\",\"epoch\":3,\"notice\":{\"id\":\"both\",\"reference\":\"\",\"prompt\":\"\\u003c\\u003e\\u0026 🦀\\u2028\\u2029\",\"urgent\":true,\"interrupt\":true},\"offset\":5,\"goal\":{\"reference\":\"ref\",\"objective\":\"goal\",\"check_cmd\":\"true\",\"axiloom_story\":\"story\",\"steps\":[{\"id\":\"step\",\"objective\":\"next\",\"state\":\"pending\"}],\"grace_ms\":500,\"max_nudges\":10,\"self_goal\":true},\"hook\":{\"id\":\"h\",\"events\":[\"*\",\"GoAl_StEp\",\"supervisor_required\"],\"target_execution\":\"parent\",\"target_socket\":\"/tmp/p.sock\",\"tmux_session\":\"t\",\"command\":\"true\",\"prompt_template\":\"\\u003c\\u003e\\u0026\",\"once\":true,\"fired_count\":2,\"last_fired_at\":\"now\",\"last_trigger_key\":\"key\",\"last_delivery_error\":\"host_unavailable\"},\"hook_id\":\"h\",\"reminder\":{\"id\":\"r\",\"prompt\":\"p\",\"every_seconds\":10,\"after_seconds\":20,\"trigger_event\":\"SuPeRvIsOr_ReQuIrEd\",\"next_fire_at\":\"next\",\"last_fired_at\":\"last\",\"fired_count\":1,\"once\":true,\"enabled\":true},\"reminder_id\":\"r\",\"model_ctrl\":{\"vendor\":\"fixture\",\"model\":\"tiny\",\"reasoning\":\"low\",\"revert_on_event\":\"goal_step\"},\"mode\":\"interactive\",\"interactive_backend\":\"native\",\"self_token\":\"token\",\"reason\":\"why\",\"wait_timeout_ms\":42,\"attach_rows\":24,\"attach_cols\":80}",
+    "response": "{\"code\":\"ok\",\"state\":{\"version\":1,\"execution\":\"go\",\"runner_instance\":\"runner-go\",\"adapter\":\"json-fixture\",\"selection\":{\"vendor\":\"fixture\",\"model\":\"tiny\",\"reasoning\":\"low\"},\"saved_selection\":{\"vendor\":\"fixture\",\"model\":\"tiny\",\"reasoning\":\"low\"},\"revert_on_event\":\"goal_step\",\"epoch\":3,\"sequence\":34,\"fence\":\"held\",\"records\":[{\"notice\":{\"id\":\"urgent\",\"reference\":\"ref\",\"prompt\":\"\\u003c\\u003e\\u0026\",\"urgent\":true},\"digest\":\"e6a6431c9731e5203f3b10a28d3ef6dc606cdf32f1370204dc98d2feb4af16a0\",\"sequence\":34,\"state\":\"applied\"}],\"stop_requested\":false,\"input_state\":\"idle\",\"security_stopped\":false,\"mode\":\"interactive\",\"access_mode\":\"local\",\"features\":{\"auto_unstuck\":true,\"auto_supervisor_hook\":true,\"goal_chain\":true,\"agent_self_goals\":true,\"wake_hooks\":true,\"reminders\":true,\"model_switch\":true,\"live_mode_switch\":true,\"external_attach\":true,\"external_prompt\":true,\"external_goals\":true,\"interactive_backend\":\"native\",\"interactive_scrollback_lines\":50000,\"interactive_scroll_mode\":\"native\",\"interactive_detach_key\":\"ctrl-] d\"},\"interactive_backend\":\"native\",\"interactive_scrollback_lines\":50000,\"interactive_scroll_mode\":\"native\",\"interactive_detach_key\":\"ctrl-] d\",\"tmux_session\":\"tmux\",\"native_session\":\"native\",\"goal\":{\"spec\":{\"id\":\"g\",\"objective\":\"objective\",\"check_cmd\":\"true\",\"axiloom_story\":\"s\",\"steps\":[{\"id\":\"step\",\"objective\":\"next\",\"state\":\"pending\"}],\"grace_ms\":500,\"max_nudges\":10,\"self_goal\":true},\"steps\":[{\"objective\":\"next\",\"state\":\"active\"}],\"current_index\":0,\"state\":\"active\",\"nudges_sent\":0,\"active_background_work\":0,\"predicate_satisfied\":false,\"idle_since\":\"0001-01-01T00:00:00Z\",\"last_nudge_at\":\"2026-12-04T01:02:03.456Z\"},\"unstuck_events\":[{\"rule_id\":\"r\",\"action\":\"keys\",\"payload\":\"Escape\",\"attempt\":1,\"timestamp\":\"2026-12-04T00:00:00Z\"}],\"wake_hooks\":[{\"id\":\"h\",\"events\":[\"*\",\"GoAl_StEp\",\"supervisor_required\"],\"target_execution\":\"parent\",\"target_socket\":\"/tmp/p.sock\",\"tmux_session\":\"t\",\"command\":\"true\",\"prompt_template\":\"\\u003c\\u003e\\u0026\",\"once\":true,\"fired_count\":2,\"last_fired_at\":\"now\",\"last_trigger_key\":\"key\",\"last_delivery_error\":\"host_unavailable\"}],\"reminders\":[{\"id\":\"r\",\"prompt\":\"p\",\"every_seconds\":10,\"after_seconds\":20,\"trigger_event\":\"SuPeRvIsOr_ReQuIrEd\",\"next_fire_at\":\"next\",\"last_fired_at\":\"last\",\"fired_count\":1,\"once\":true,\"enabled\":true}],\"pending_interactive\":[{\"id\":\"q\",\"source\":\"reminder:r\",\"prompt\":\"\\u003c\\u003e\\u0026\",\"created_at\":\"now\",\"urgent\":true}],\"background_work\":2,\"runner_pid\":1234,\"frozen\":true,\"frozen_at\":\"now\",\"freeze_reason\":\"reason\",\"frozen_pids\":[1235,1236],\"pre_freeze_fence\":\"open\",\"wait_subscribers\":2},\"runner\":{\"protocol_version\":4,\"write_receipt_version\":1,\"code\":\"ok\",\"instance\":\"r\",\"epoch\":3,\"pid\":123,\"exited\":true,\"output_ended\":true,\"exit_code\":7,\"data\":\"AP9h\",\"offset\":10,\"base_offset\":2,\"at_tail\":true,\"overflow\":true,\"writes\":5},\"wait_delivery\":{\"delivery_id\":\"d\",\"items\":[{\"id\":\"q\",\"source\":\"reminder:r\",\"prompt\":\"\\u003c\\u003e\\u0026\",\"created_at\":\"now\",\"urgent\":true}],\"combined\":\"\\u003c\\u003e\\u0026\"},\"interrupted_pids\":[200]}",
+    "runner_plan": "{\"binary\":\"/bin/cat\",\"args\":[],\"cwd\":\"/tmp\",\"env\":[\"A=\\u003c\\u003e\\u0026\"]}",
+    "runner_request": "{\"op\":\"write\",\"execution\":\"go\",\"epoch\":3,\"sequence\":42,\"data\":\"AP9h\",\"offset\":4,\"digest\":\"d\"}",
+    "runner_response": "{\"protocol_version\":4,\"write_receipt_version\":1,\"code\":\"ok\",\"instance\":\"r\",\"epoch\":3,\"pid\":123,\"exited\":true,\"output_ended\":true,\"exit_code\":7,\"data\":\"AP9h\",\"offset\":10,\"base_offset\":2,\"at_tail\":true,\"overflow\":true,\"writes\":5}",
+    "runtime": "{\"version\":\"seat-runtime/v1\",\"seat\":\"s\",\"last_conversation_id\":\"c\",\"profile_rev\":\"r\",\"started_at\":\"now\",\"exit_status\":0}",
+    "state": "{\"version\":1,\"execution\":\"go\",\"runner_instance\":\"runner-go\",\"adapter\":\"json-fixture\",\"selection\":{\"vendor\":\"fixture\",\"model\":\"tiny\",\"reasoning\":\"low\"},\"saved_selection\":{\"vendor\":\"fixture\",\"model\":\"tiny\",\"reasoning\":\"low\"},\"revert_on_event\":\"goal_step\",\"epoch\":3,\"sequence\":34,\"fence\":\"held\",\"records\":[{\"notice\":{\"id\":\"urgent\",\"reference\":\"ref\",\"prompt\":\"\\u003c\\u003e\\u0026\",\"urgent\":true},\"digest\":\"e6a6431c9731e5203f3b10a28d3ef6dc606cdf32f1370204dc98d2feb4af16a0\",\"sequence\":34,\"state\":\"applied\"}],\"stop_requested\":false,\"input_state\":\"idle\",\"security_stopped\":false,\"mode\":\"interactive\",\"access_mode\":\"local\",\"features\":{\"auto_unstuck\":true,\"auto_supervisor_hook\":true,\"goal_chain\":true,\"agent_self_goals\":true,\"wake_hooks\":true,\"reminders\":true,\"model_switch\":true,\"live_mode_switch\":true,\"external_attach\":true,\"external_prompt\":true,\"external_goals\":true,\"interactive_backend\":\"native\",\"interactive_scrollback_lines\":50000,\"interactive_scroll_mode\":\"native\",\"interactive_detach_key\":\"ctrl-] d\"},\"interactive_backend\":\"native\",\"interactive_scrollback_lines\":50000,\"interactive_scroll_mode\":\"native\",\"interactive_detach_key\":\"ctrl-] d\",\"tmux_session\":\"tmux\",\"native_session\":\"native\",\"goal\":{\"spec\":{\"id\":\"g\",\"objective\":\"objective\",\"check_cmd\":\"true\",\"axiloom_story\":\"s\",\"steps\":[{\"id\":\"step\",\"objective\":\"next\",\"state\":\"pending\"}],\"grace_ms\":500,\"max_nudges\":10,\"self_goal\":true},\"steps\":[{\"objective\":\"next\",\"state\":\"active\"}],\"current_index\":0,\"state\":\"active\",\"nudges_sent\":0,\"active_background_work\":0,\"predicate_satisfied\":false,\"idle_since\":\"0001-01-01T00:00:00Z\",\"last_nudge_at\":\"2026-12-04T01:02:03.456Z\"},\"unstuck_events\":[{\"rule_id\":\"r\",\"action\":\"keys\",\"payload\":\"Escape\",\"attempt\":1,\"timestamp\":\"2026-12-04T00:00:00Z\"}],\"wake_hooks\":[{\"id\":\"h\",\"events\":[\"*\",\"GoAl_StEp\",\"supervisor_required\"],\"target_execution\":\"parent\",\"target_socket\":\"/tmp/p.sock\",\"tmux_session\":\"t\",\"command\":\"true\",\"prompt_template\":\"\\u003c\\u003e\\u0026\",\"once\":true,\"fired_count\":2,\"last_fired_at\":\"now\",\"last_trigger_key\":\"key\",\"last_delivery_error\":\"host_unavailable\"}],\"reminders\":[{\"id\":\"r\",\"prompt\":\"p\",\"every_seconds\":10,\"after_seconds\":20,\"trigger_event\":\"SuPeRvIsOr_ReQuIrEd\",\"next_fire_at\":\"next\",\"last_fired_at\":\"last\",\"fired_count\":1,\"once\":true,\"enabled\":true}],\"pending_interactive\":[{\"id\":\"q\",\"source\":\"reminder:r\",\"prompt\":\"\\u003c\\u003e\\u0026\",\"created_at\":\"now\",\"urgent\":true}],\"background_work\":2,\"runner_pid\":1234,\"frozen\":true,\"frozen_at\":\"now\",\"freeze_reason\":\"reason\",\"frozen_pids\":[1235,1236],\"pre_freeze_fence\":\"open\",\"wait_subscribers\":2}",
+    "summary": "{\"execution\":\"go\",\"adapter\":\"json-fixture\",\"mode\":\"interactive\",\"input_state\":\"idle\",\"fence\":\"open\",\"epoch\":0,\"bg_children\":0,\"goal_status\":\"active\",\"runner_alive\":true,\"host_alive\":false,\"unstuck_count\":0}",
+    "wait_ack": "{\"delivery_id\":\"d\"}",
+    "wait_delivery": "{\"delivery_id\":\"d\",\"items\":[{\"id\":\"q\",\"source\":\"reminder:r\",\"prompt\":\"\\u003c\\u003e\\u0026\",\"created_at\":\"now\",\"urgent\":true}],\"combined\":\"\\u003c\\u003e\\u0026\"}"
+  },
+  "selection_env": "HALIGWARD_VENDOR=\"fixture\"\nHALIGWARD_MODEL=\"tiny\"\nHALIGWARD_REASONING=\"low\"\nARCHON_VENDOR=\"fixture\"\nARCHON_MODEL=\"tiny\"\nARCHON_REASONING=\"low\"\n"
+}

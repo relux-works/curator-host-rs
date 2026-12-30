@@ -259,3 +259,184 @@ fn up_launch_forwards_interactive_delivery_before_cmd() -> TestResult {
     );
     Ok(())
 }
+
+// Claim (CONF-001 / CONF-002 / SPEC-011 HS-RSHELL-011): an interactive `tmux`
+// host in default `auto` delivery mode holds automatic Tier-2 paste fail-closed
+// when 0 `wait` subscribers are connected (retaining queued notices and writing
+// 0 prompt bytes to the tmux pane), while Tier-1 `wait` immediately delivers,
+// ACKs, and dequeues all retained notices.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tmux_backend_holds_automatic_tier2_retains_queue_and_delivers_via_tier1_wait()
+-> TestResult {
+    let tmux_bin = ["/opt/homebrew/bin/tmux", "/usr/local/bin/tmux", "/usr/bin/tmux"]
+        .into_iter()
+        .find(|p| Path::new(p).is_file());
+    let Some(tmux_bin) = tmux_bin else {
+        return Ok(());
+    };
+
+    let home = tmp_home()?;
+    let tmux_tmp = tempfile::Builder::new()
+        .prefix("sb-tmux-tier2-")
+        .tempdir_in("/tmp")?;
+    let log_path = home.path().join("tmux-pty-in.log");
+    let fx = write_fixture(
+        home.path(),
+        &serde_json::json!({
+            "execution": "tm-hold",
+            "home": home.path(),
+            "mode": "interactive",
+            "backend": "tmux",
+            "input_state": "idle",
+            "cmd": pty_recorder_cmd(&log_path)
+        }),
+    )?;
+
+    struct Guard {
+        child: std::process::Child,
+        tmux_bin: &'static str,
+        tmux_tmp: std::path::PathBuf,
+    }
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+            let _ = std::process::Command::new(self.tmux_bin)
+                .env("TMUX_TMPDIR", &self.tmux_tmp)
+                .env_remove("TMUX")
+                .env_remove("TMUX_PANE")
+                .args(["kill-server"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+
+    let tmux_dir = Path::new(tmux_bin)
+        .parent()
+        .ok_or("tmux binary has no parent dir")?;
+    let mut path_entries = vec![tmux_dir.to_path_buf()];
+    if let Some(existing) = std::env::var_os("PATH") {
+        path_entries.extend(std::env::split_paths(&existing));
+    }
+    let child_path = std::env::join_paths(path_entries)?;
+    let stderr_path = home.path().join("tmux-host-stderr.log");
+    let stderr_file = std::fs::File::create(&stderr_path)?;
+
+    let child = std::process::Command::new(fixture_bin())
+        .arg("host")
+        .arg(&fx)
+        .env("PATH", &child_path)
+        .env("TMUX_TMPDIR", tmux_tmp.path())
+        .env_remove("TMUX")
+        .env_remove("TMUX_PANE")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::from(stderr_file))
+        .spawn()?;
+    let mut guard = Guard {
+        child,
+        tmux_bin,
+        tmux_tmp: tmux_tmp.path().to_path_buf(),
+    };
+
+    let host_cfg = cfg(home.path(), "tm-hold")?;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Some(exit) = guard.child.try_wait()? {
+            let err_log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(format!(
+                "isolated tmux host exited early ({exit}): {err_log}"
+            )
+            .into());
+        }
+        if let Ok(resp) = status(&host_cfg).await
+            && resp.code == "ok"
+            && resp.state.interactive_backend == Some(WireInteractiveBackend::Tmux)
+        {
+            break;
+        }
+        if Instant::now() > deadline {
+            let err_log = std::fs::read_to_string(&stderr_path).unwrap_or_default();
+            return Err(format!(
+                "timed out waiting for isolated tmux host status: stderr={err_log}"
+            )
+            .into());
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Enqueue normal + urgent notices with 0 wait subscribers under default `auto`.
+    assert_eq!(
+        enqueue(&host_cfg, "tm-n1", "tmux-tier2-must-not-paste-normal").await?.code,
+        "ok"
+    );
+    let urgent_notice = Notice {
+        id: "tm-u1".into(),
+        reference: "tm-u1".into(),
+        prompt: "tmux-tier2-must-not-paste-urgent".into(),
+        urgent: true,
+        ..Notice::default()
+    };
+    assert_eq!(
+        call(&host_cfg, "enqueue", |r| r.notice = urgent_notice)
+            .await?
+            .code,
+        "ok"
+    );
+
+    // Wait across supervision ticks: automatic Tier-2 paste MUST stay held and
+    // both notices MUST remain durably retained in `pending_interactive`.
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let held = status(&host_cfg).await?.state;
+    assert_eq!(held.wait_subscribers, 0);
+    assert_eq!(
+        held.pending_interactive.len(),
+        2,
+        "tmux automatic Tier-2 must retain queued notices: {:?}",
+        held.pending_interactive
+    );
+    let pane_bytes = read_log(&log_path).await?;
+    assert!(
+        !pane_bytes
+            .windows(b"tmux-tier2-must-not-paste".len())
+            .any(|w| w == b"tmux-tier2-must-not-paste"),
+        "tmux automatic Tier-2 leaked prompt bytes into pane: {:?}",
+        String::from_utf8_lossy(&pane_bytes)
+    );
+
+    // Connect a Tier-1 `wait` subscriber: both retained notices MUST deliver
+    // out-of-band, ACK cleanly, and drain `pending_interactive` to empty while
+    // still writing 0 prompt bytes to the tmux pane.
+    match client(&host_cfg)
+        .wait("tm-hold", Duration::from_secs(5))
+        .await?
+    {
+        WaitResult::Delivered { delivery, state } => {
+            let ids: Vec<&str> = delivery.items.iter().map(|i| i.id.as_str()).collect();
+            assert_eq!(ids, vec!["tm-u1", "tm-n1"]);
+            assert!(delivery.combined.contains("tmux-tier2-must-not-paste-urgent"));
+            assert!(delivery.combined.contains("tmux-tier2-must-not-paste-normal"));
+            assert!(state.pending_interactive.is_empty());
+        }
+        WaitResult::Timeout { .. } => {
+            return Err("tmux Tier-1 wait did not deliver retained notices".into());
+        }
+    }
+    wait_state(&host_cfg, Duration::from_secs(5), |s| {
+        s.pending_interactive.is_empty()
+    })
+    .await?;
+    let pane_after = read_log(&log_path).await?;
+    assert!(
+        !pane_after
+            .windows(b"tmux-tier2-must-not-paste".len())
+            .any(|w| w == b"tmux-tier2-must-not-paste"),
+        "Tier-1 wait delivery unexpectedly wrote prompt bytes to tmux pane"
+    );
+
+    let stopped = call(&host_cfg, "stop", |_| {}).await?;
+    assert_eq!(stopped.code, "ok");
+    Ok(())
+}

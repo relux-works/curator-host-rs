@@ -1167,4 +1167,143 @@ mod tests {
         assert_eq!(kv.get("KEEP").copied(), Some("ok"), "legitimate env dropped: {body}");
         Ok(())
     }
+
+    // Claim (SPEC-001 HS-CORE-001 / CONF-003): `runner-identify-request-v1`
+    // validates JSON framing, schema, execution, and `expected_instance`, and
+    // fails closed with `unavailable`/`birth_unavailable` (live child) or
+    // `unavailable`/`child_reaped` (internal/exited runner) rather than
+    // fabricating an unverified kernel child-birth proof.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn identify_enforces_schema_execution_instance_and_fails_closed_birth_unavailable()
+    -> TestResult {
+        use std::os::unix::fs::PermissionsExt;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        async fn raw_identify(
+            socket: &Path,
+            payload: &[u8],
+        ) -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+            let mut stream = tokio::net::UnixStream::connect(socket).await?;
+            stream.write_all(payload).await?;
+            stream.flush().await?;
+            let mut line = String::new();
+            BufReader::new(stream).read_line(&mut line).await?;
+            Ok(serde_json::from_str(&line)?)
+        }
+
+        let dir = tempfile::Builder::new().prefix("rident-").tempdir_in("/tmp")?;
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700))?;
+
+        // 1) Live external child runner: schema/execution/instance refusals + `birth_unavailable`.
+        let live_sock = dir.path().join("live.sock");
+        let live = RunnerServer::start(RunnerConfig {
+            socket: live_sock.clone(),
+            execution: "ident-seat".to_owned(),
+            plan: Some(RunnerPlan {
+                binary: "/bin/sleep".to_owned(),
+                args: vec!["10".to_owned()].into(),
+                cwd: dir.path().display().to_string(),
+                env: vec!["PATH=/usr/bin:/bin".to_owned()].into(),
+            }),
+            io_timeout: Duration::from_secs(3),
+            stop_signal: "term".to_owned(),
+        })
+        .await?;
+        let mut client = RunnerClient::dial(&live_sock, Duration::from_secs(3)).await?;
+        let claim = client
+            .call(&RunnerRequest {
+                op: "claim".into(),
+                execution: "ident-seat".into(),
+                epoch: 1,
+                ..RunnerRequest::default()
+            })
+            .await?;
+        assert_eq!(claim.code, "ok");
+        let instance = claim.instance;
+        assert!(!instance.is_empty());
+
+        let bad_json = raw_identify(&live_sock, b"{\"schema\":123}\n").await?;
+        assert_eq!(bad_json["schema"], "runner-identify-response-v1");
+        assert_eq!(bad_json["result"], "refused");
+        assert_eq!(bad_json["reason"], "invalid_identify_frame");
+
+        let bad_schema = raw_identify(
+            &live_sock,
+            br#"{"schema":"runner-identify-request-v999","execution":"ident-seat","expected_instance":"x"}"#.iter().chain(b"\n").copied().collect::<Vec<_>>().as_slice(),
+        )
+        .await?;
+        assert_eq!(bad_schema["result"], "refused");
+        assert_eq!(bad_schema["reason"], "unsupported_schema");
+
+        let wrong_exec = raw_identify(
+            &live_sock,
+            format!(
+                "{{\"schema\":\"runner-identify-request-v1\",\"execution\":\"other\",\"expected_instance\":\"{instance}\"}}\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+        assert_eq!(wrong_exec["result"], "conflict");
+        assert_eq!(wrong_exec["reason"], "execution_mismatch");
+
+        let wrong_inst = raw_identify(
+            &live_sock,
+            b"{\"schema\":\"runner-identify-request-v1\",\"execution\":\"ident-seat\",\"expected_instance\":\"wrong-instance\"}\n",
+        )
+        .await?;
+        assert_eq!(wrong_inst["result"], "conflict");
+        assert_eq!(wrong_inst["reason"], "instance_mismatch");
+
+        let live_ok_req = raw_identify(
+            &live_sock,
+            format!(
+                "{{\"schema\":\"runner-identify-request-v1\",\"execution\":\"ident-seat\",\"expected_instance\":\"{instance}\"}}\n"
+            )
+            .as_bytes(),
+        )
+        .await?;
+        assert_eq!(live_ok_req["schema"], "runner-identify-response-v1");
+        assert_eq!(live_ok_req["result"], "unavailable");
+        assert_eq!(live_ok_req["reason"], "birth_unavailable");
+        assert!(live_ok_req["child"].is_null());
+
+        drop(client);
+        live.shutdown().await;
+
+        // 2) Internal nop runner (no live external child): fails closed with `child_reaped`.
+        let nop_sock = dir.path().join("nop.sock");
+        let nop = RunnerServer::start(RunnerConfig {
+            socket: nop_sock.clone(),
+            execution: "ident-nop".to_owned(),
+            plan: None,
+            io_timeout: Duration::from_secs(3),
+            stop_signal: "term".to_owned(),
+        })
+        .await?;
+        let mut nop_client = RunnerClient::dial(&nop_sock, Duration::from_secs(3)).await?;
+        let nop_claim = nop_client
+            .call(&RunnerRequest {
+                op: "claim".into(),
+                execution: "ident-nop".into(),
+                epoch: 1,
+                ..RunnerRequest::default()
+            })
+            .await?;
+        assert_eq!(nop_claim.code, "ok");
+        let nop_ident = raw_identify(
+            &nop_sock,
+            format!(
+                "{{\"schema\":\"runner-identify-request-v1\",\"execution\":\"ident-nop\",\"expected_instance\":\"{}\"}}\n",
+                nop_claim.instance
+            )
+            .as_bytes(),
+        )
+        .await?;
+        assert_eq!(nop_ident["result"], "unavailable");
+        assert_eq!(nop_ident["reason"], "child_reaped");
+
+        drop(nop_client);
+        nop.shutdown().await;
+        Ok(())
+    }
 }

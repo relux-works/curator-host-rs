@@ -1,5 +1,5 @@
 //! Strict `launch-spec/v1` validation and `seat-runtime/v1` resume resolution
-//! (Go `internal/launchspec` parity, `HS-WIRE-007`).
+//! (`HS-WIRE-007`).
 //!
 //! A LaunchSpec never carries a raw shell string: every field is a closed
 //! value forwarded as one argv element, so validation rejects anything that
