@@ -604,16 +604,16 @@
   "leaves": {
     "aeneas_lean_sha256": "9fc35592d1d1fe4780bbc1367c58896be71a23d8d296b81b0081e40e435d48b4",
     "check_axioms_sha256": "a347d963716365351f61af4e0744e9a33b28c34270420d278024c411bf1f368c",
-    "inputs_sha256": "810839b1d95b8da2bddbde560855e875e2ac7c7f4bf1c9a0664ad1eff8ece3de",
+    "inputs_sha256": "f1602cf29102b888bf85e0f2ae2ad09a24d20ca4dc850e0066db5b2d22ee3e49",
     "manifest_rules_sha256": "66ecc0c995c9aa10c114b51b6d5102443d84b15de94a7be4b019aacd3626291f",
     "proofs_lean_sha256": "d7f04517b97834302adb49d81180deec187ae7ee3dd5e1aae4f342df81bdb6a9",
     "rust_core_files_sha256": "e2807e9af53480c94be5ee3a1c04ed8d6cd52fc71c636861e8d24c983f94890e",
-    "shell_crates_sha256": "76a1df5c9047622815f4a9bdcf13e4d515394e3c50e99c81da3455873267413e",
+    "shell_crates_sha256": "0bbe95064bb228f7d9d6edd03bc6c5c2e830a7dd2492dbe17cb19771ad3523b5",
     "spec_revs_sha256": "55541ed88801787e0bb2025f090dbf664c39070a2fe52ea056675cf49f0c849c",
-    "test_crates_sha256": "2401555ea9f64cd999920dc09effdfd4a90136d01fc95b431edbc6f82054966b"
+    "test_crates_sha256": "dd5bf6c61d95e8374b13688d555a0ec04524d03b586182b05b841649b524d1ea"
   },
   "project": "curator-host",
-  "proof_tree_sha256": "11d2d3805cee790bfa583260863ed4e410340167bba6ff92fea87647a3f9c1e6",
+  "proof_tree_sha256": "feecd46cbb6bdc012bf07eefe26634973f27e2f00cfc69c752bd695869831805",
   "schema_version": 3,
   "shell_seam_audit": {
     "audited_targets": [
@@ -1955,8 +1955,8 @@
     "unresolved_possible_calls": [],
     "waived_unresolved_calls": []
   },
-  "snapshot_sha256": "9c746978834961c660d96028f1dce07a60ff65b242eaf6da1417b2aa2d456587",
-  "source_rev": "f0cb89e4b11b6aad7108c5fb23a274fa92d3f1a8",
+  "snapshot_sha256": "1815c0ffa312f58969b6ca2c927e060d1339ec9959ec9ccf3e70cf720df5532b",
+  "source_rev": "6a3a33b07b41b47001b94260391c76e494a54a7b",
   "strict_fspec": true,
   "strict_shell_seam": true,
   "theorem_bindings": [
