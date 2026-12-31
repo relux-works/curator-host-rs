@@ -1436,6 +1436,580 @@ pub fn goal_pause_resume(binary: &Path) -> Result<()> {
     daemon.stop()
 }
 
+pub(super) fn supervisor_guide_and_ask(binary: &Path) -> Result<()> {
+    let fixture = Fixture::new()?;
+    let wait_script = fixture.script("v13-cat", "exec /bin/cat\n")?;
+
+    let sup_sock = fixture.home.join("sessions/v13-sup/host.sock");
+    let lock_sock = fixture.home.join("sessions/v13-lock/host.sock");
+
+    let start_seat = |exec: &str, extra: &[&str]| -> Result<()> {
+        let mut argv = vec![
+            "start".to_owned(),
+            "--detach".to_owned(),
+            "--home".to_owned(),
+            path(&fixture.home),
+            "--execution".to_owned(),
+            exec.to_owned(),
+            "--mode".to_owned(),
+            "interactive".to_owned(),
+            "--interactive-backend".to_owned(),
+            "native".to_owned(),
+            "--interactive-delivery".to_owned(),
+            "wait_only".to_owned(),
+            "--cmd".to_owned(),
+            path(&wait_script),
+            "--workspace".to_owned(),
+            path(fixture.root.path()),
+        ];
+        argv.extend(extra.iter().map(|s| (*s).to_owned()));
+        let out = fixture.execute(binary, &argv, SHORT)?;
+        ensure!(
+            out.status.success(),
+            "v13 start {exec} failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Ok(())
+    };
+
+    start_seat("v13-sup", &["--supervisor=", "--auto-supervisor-hook=false"])?;
+    start_seat("v13-child", &["--supervisor=v13-sup", "--auto-supervisor-hook=true"])?;
+    start_seat("v13-lock", &["--access=locked", "--supervisor=", "--auto-supervisor-hook=false"])?;
+
+    let stop_all = || {
+        for exec in ["v13-child", "v13-sup", "v13-lock"] {
+            let _ = fixture.execute(
+                binary,
+                &[
+                    "stop".into(),
+                    "--home".into(),
+                    path(&fixture.home),
+                    "--execution".into(),
+                    exec.into(),
+                ],
+                SHORT,
+            );
+        }
+    };
+
+    let run = (|| -> Result<()> {
+        // Unsupervised `v13-sup` omits `## Fleet Surroundings`.
+        let sup_guide = fixture.execute(
+            binary,
+            &[
+                "guide".into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution".into(),
+                "v13-sup".into(),
+            ],
+            SHORT,
+        )?;
+        ensure!(sup_guide.status.success());
+        let sup_guide_text = String::from_utf8(sup_guide.stdout)?;
+        ensure!(
+            !sup_guide_text.contains("## Fleet Surroundings"),
+            "unsupervised guide must omit Fleet Surroundings: {sup_guide_text}"
+        );
+
+        // Supervised `v13-child` renders `## Fleet Surroundings` even after `hooks clear`.
+        let clear = fixture.execute(
+            binary,
+            &[
+                "hooks".into(),
+                "clear".into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution".into(),
+                "v13-child".into(),
+            ],
+            SHORT,
+        )?;
+        ensure!(clear.status.success(), "v13 hooks clear failed");
+        let child_guide = fixture.execute(
+            binary,
+            &[
+                "guide".into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution".into(),
+                "v13-child".into(),
+            ],
+            SHORT,
+        )?;
+        ensure!(child_guide.status.success());
+        let child_guide_text = String::from_utf8(child_guide.stdout)?;
+        ensure!(
+            child_guide_text.contains("## Fleet Surroundings")
+                && child_guide_text.contains("- **Me**: `v13-child`")
+                && child_guide_text.contains("- **Supervisor**: `v13-sup`")
+                && child_guide_text
+                    .contains("curator-host enqueue --ask --execution v13-sup --prompt-stdin"),
+            "supervised guide missing expected Fleet Surroundings: {child_guide_text}"
+        );
+
+        // Raw-byte UDS exchange on `v13-sup` WITHOUT calling `status`:
+        // assert exact `{"code":"ok","correlation_id":"ask-<32hex>"}` (zero `"state"` key!).
+        let raw_ok_bytes = raw_wire_exchange(
+            &sup_sock,
+            br#"{"op":"enqueue.ask","execution":"v13-sup","notice":{"id":"","reference":"","prompt":"v13 raw ask","preserve_prompt":true}}"#,
+        )?;
+        let raw_ok_str = std::str::from_utf8(&raw_ok_bytes)?;
+        ensure!(
+            !raw_ok_str.contains("\"state\""),
+            "raw enqueue.ask leaked state: {raw_ok_str}"
+        );
+        let decoded_ok = sanctuary_wire::decode_ask_response(&raw_ok_bytes)
+            .map_err(|e| anyhow::anyhow!("invalid AskResponse ({e}): {raw_ok_str}"))?;
+        ensure!(decoded_ok.code == "ok");
+
+        // Nonzero epoch on `enqueue.ask` MUST return exact `{"code":"invalid_request"}` (zero `"state"`!).
+        let raw_epoch = raw_wire_exchange(
+            &sup_sock,
+            br#"{"op":"enqueue.ask","execution":"v13-sup","epoch":1,"notice":{"id":"","reference":"","prompt":"v13 bad epoch","preserve_prompt":true}}"#,
+        )?;
+        ensure!(
+            std::str::from_utf8(&raw_epoch)? == r#"{"code":"invalid_request"}"#,
+            "nonzero epoch must return exact invalid_request without state: {}",
+            String::from_utf8_lossy(&raw_epoch)
+        );
+
+        // Locked target raw exchange MUST return exact `{"code":"access_locked"}` (zero `"state"`!).
+        let raw_lock = raw_wire_exchange(
+            &lock_sock,
+            br#"{"op":"enqueue.ask","execution":"v13-lock","notice":{"id":"","reference":"","prompt":"v13 locked","preserve_prompt":true}}"#,
+        )?;
+        ensure!(
+            std::str::from_utf8(&raw_lock)? == r#"{"code":"access_locked"}"#,
+            "locked ask must return exact access_locked without state: {}",
+            String::from_utf8_lossy(&raw_lock)
+        );
+
+        // CLI `enqueue --ask --prompt` emits strictly `{"code":"ok","correlation_id":"ask-..."}`.
+        let cli_ask = fixture.execute(
+            binary,
+            &[
+                "enqueue".into(),
+                "--ask".into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution".into(),
+                "v13-sup".into(),
+                "--prompt".into(),
+                "v13 cli ask".into(),
+            ],
+            SHORT,
+        )?;
+        ensure!(
+            cli_ask.status.success(),
+            "v13 CLI enqueue --ask failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&cli_ask.stdout),
+            String::from_utf8_lossy(&cli_ask.stderr)
+        );
+        let cli_stdout = String::from_utf8(cli_ask.stdout)?;
+        ensure!(!cli_stdout.contains("\"state\""), "CLI leaked state: {cli_stdout}");
+        let cli_decoded = sanctuary_wire::decode_ask_response(cli_stdout.trim().as_bytes())
+            .map_err(|e| anyhow::anyhow!("invalid CLI AskResponse ({e}): {cli_stdout}"))?;
+        ensure!(cli_decoded.code == "ok");
+
+        // Spy Unix socket proxy: verify live CLI `enqueue --ask --prompt-stdin` sends ZERO
+        // `status` RPCs, receives ZERO `"state"` bytes, and preserves identical-prompt multiplicity!
+        let spy_sock = fixture.root.path().join("v13-spy.sock");
+        let spy_listener = UnixListener::bind(&spy_sock)?;
+        let spy_target = sup_sock.clone();
+        let spy_status_count = Arc::new(AtomicUsize::new(0));
+        let spy_state_count = Arc::new(AtomicUsize::new(0));
+        let spy_ops_count = Arc::new(AtomicUsize::new(0));
+        let spy_s_ref = Arc::clone(&spy_status_count);
+        let spy_st_ref = Arc::clone(&spy_state_count);
+        let spy_o_ref = Arc::clone(&spy_ops_count);
+        let spy_thread = std::thread::spawn(move || {
+            use std::io::{BufRead, Write};
+            for _ in 0..2 {
+                let Ok((mut client_s, _)) = spy_listener.accept() else {
+                    break;
+                };
+                let Ok(mut backend_s) = UnixStream::connect(&spy_target) else {
+                    break;
+                };
+                let Ok(client_r) = client_s.try_clone() else {
+                    break;
+                };
+                let mut cbr = BufReader::new(client_r);
+                let mut req_line = String::new();
+                if cbr.read_line(&mut req_line).unwrap_or(0) == 0 {
+                    break;
+                }
+                spy_o_ref.fetch_add(1, Ordering::Relaxed);
+                if req_line.contains("\"op\":\"status\"") {
+                    spy_s_ref.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = backend_s.write_all(req_line.as_bytes());
+                let _ = backend_s.flush();
+                let mut bbr = BufReader::new(backend_s);
+                let mut resp_line = String::new();
+                if bbr.read_line(&mut resp_line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if resp_line.contains("\"state\"") {
+                    spy_st_ref.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = client_s.write_all(resp_line.as_bytes());
+                let _ = client_s.flush();
+            }
+        });
+        let mut stdin_cids = Vec::new();
+        for _ in 0..2 {
+            let mut stdin_file = tempfile::NamedTempFile::new_in(fixture.root.path())?;
+            std::io::Write::write_all(&mut stdin_file, b"v13 identical ask\n")?;
+            let mut cmd = fixture.command(binary);
+            cmd.args([
+                "enqueue",
+                "--ask",
+                "--socket",
+                &path(&spy_sock),
+                "--execution",
+                "v13-sup",
+                "--prompt-stdin",
+            ]);
+            cmd.stdin(stdin_file.reopen()?);
+            let out = fixture.execute_command(cmd, SHORT)?;
+            ensure!(
+                out.status.success(),
+                "v13 CLI --prompt-stdin ask failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            ensure!(out.stderr.is_empty());
+            let body = String::from_utf8(out.stdout)?;
+            ensure!(!body.contains("\"state\""), "CLI stdin ask leaked state: {body}");
+            let dec = sanctuary_wire::decode_ask_response(body.trim().as_bytes())
+                .map_err(|e| anyhow::anyhow!("invalid stdin AskResponse ({e}): {body}"))?;
+            ensure!(dec.code == "ok");
+            stdin_cids.push(dec.correlation_id);
+        }
+        let _ = spy_thread.join();
+        ensure!(
+            spy_ops_count.load(Ordering::Relaxed) == 2,
+            "expected exactly 2 ask RPCs via spy, got {}",
+            spy_ops_count.load(Ordering::Relaxed)
+        );
+        ensure!(
+            spy_status_count.load(Ordering::Relaxed) == 0,
+            "CLI enqueue --ask MUST NOT call target status preflight"
+        );
+        ensure!(
+            spy_state_count.load(Ordering::Relaxed) == 0,
+            "enqueue.ask wire replies MUST NOT contain state key"
+        );
+        ensure!(
+            stdin_cids[0] != stdin_cids[1],
+            "identical --prompt-stdin asks must mint distinct correlation IDs"
+        );
+
+        // Down-rev mock socket returning `{"code":"unsupported_operation","state":{...}}`:
+        // record every complete frame on every accepted connection, drain pending queued
+        // accepts after CLI completion, enforce bounded worker settlement, and verify CLI
+        // exits 1 with exact `ask_unsupported\n`, empty stdout, zero state leak, and
+        // strictly 1 connection + 1 `enqueue.ask` frame (ZERO fallback to privileged `enqueue`!).
+        let downrev_sock = fixture.root.path().join("v13-downrev.sock");
+        let downrev_mock = DownrevMockServer::start(&downrev_sock)?;
+        let dr_out = fixture.execute(
+            binary,
+            &[
+                "enqueue".into(),
+                "--ask".into(),
+                "--socket".into(),
+                path(&downrev_sock),
+                "--execution".into(),
+                "secret-target".into(),
+                "--prompt".into(),
+                "downrev check".into(),
+            ],
+            SHORT,
+        )?;
+        let (recorded_conns, recorded_frames) = downrev_mock.finish(Duration::from_secs(2))?;
+        ensure!(dr_out.status.code() == Some(1), "down-rev ask must exit 1");
+        ensure!(
+            dr_out.stdout.is_empty(),
+            "down-rev ask stdout must be empty: {}",
+            String::from_utf8_lossy(&dr_out.stdout)
+        );
+        let dr_err = String::from_utf8(dr_out.stderr)?;
+        ensure!(
+            dr_err == "ask_unsupported\n",
+            "down-rev ask stderr must be exact code-only ask_unsupported\\n: {dr_err:?}"
+        );
+        ensure!(!dr_err.contains("secret-target") && !dr_err.contains("state"));
+        ensure!(
+            recorded_conns == 1 && recorded_frames.len() == 1,
+            "down-rev mock observed {recorded_conns} connections and {} frames (expected 1/1, zero fallback): {:?}",
+            recorded_frames.len(),
+            recorded_frames
+        );
+        let first_req: Value = serde_json::from_str(recorded_frames[0].trim())?;
+        ensure!(
+            first_req["op"] == "enqueue.ask",
+            "expected first op enqueue.ask, got {first_req}"
+        );
+
+        // Invalid `--supervisor` on an otherwise 100% valid interactive launch config MUST exit 2
+        // with exact `invalid_supervisor\n` stderr, empty stdout, and ZERO startup side effects!
+        let bad_sup = fixture.execute(
+            binary,
+            &[
+                "start".into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution".into(),
+                "v13-bad".into(),
+                "--mode".into(),
+                "interactive".into(),
+                "--interactive-backend".into(),
+                "native".into(),
+                "--interactive-delivery".into(),
+                "wait_only".into(),
+                "--cmd".into(),
+                path(&wait_script),
+                "--workspace".into(),
+                path(fixture.root.path()),
+                "--supervisor".into(),
+                "bad\nInject".into(),
+            ],
+            SHORT,
+        )?;
+        ensure!(bad_sup.status.code() == Some(2), "invalid supervisor must exit 2");
+        ensure!(
+            bad_sup.stdout.is_empty(),
+            "invalid supervisor stdout must be empty"
+        );
+        let bad_sup_err = String::from_utf8(bad_sup.stderr)?;
+        ensure!(
+            bad_sup_err == "invalid_supervisor\n",
+            "expected exact invalid_supervisor\\n stderr, got: {bad_sup_err:?}"
+        );
+        ensure!(
+            !fixture.home.join("sessions/v13-bad/state.json").exists(),
+            "invalid supervisor must not create state.json"
+        );
+
+        let bad_flag = fixture.execute(
+            binary,
+            &[
+                "enqueue".into(),
+                "--ask".into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution".into(),
+                "v13-sup".into(),
+                "--prompt".into(),
+                "no".into(),
+                "--urgent".into(),
+            ],
+            SHORT,
+        )?;
+        ensure!(bad_flag.status.code() == Some(2));
+
+        // Verify `v13-sup` drained all 4 asks cleanly (preserving identical-prompt multiplicity!).
+        let drained = fixture.execute(
+            binary,
+            &[
+                "drain".into(),
+                "--home".into(),
+                path(&fixture.home),
+                "--execution".into(),
+                "v13-sup".into(),
+                "--format".into(),
+                "json".into(),
+            ],
+            SHORT,
+        )?;
+        ensure!(drained.status.success());
+        let drained_val: Value = serde_json::from_slice(&drained.stdout)?;
+        let combined = drained_val["combined"].as_str().unwrap_or("");
+        ensure!(
+            drained_val["count"] == 4
+                && drained_val["items"][0]["id"] == decoded_ok.correlation_id
+                && drained_val["items"][1]["id"] == cli_decoded.correlation_id
+                && drained_val["items"][2]["id"] == stdin_cids[0]
+                && drained_val["items"][3]["id"] == stdin_cids[1]
+                && combined.matches("v13 identical ask").count() == 2,
+            "drained asks mismatch: {drained_val}"
+        );
+        Ok(())
+    })();
+
+    stop_all();
+    run
+}
+
+struct DownrevMockServer {
+    stop: Arc<AtomicBool>,
+    connections: Arc<AtomicUsize>,
+    frames: Arc<std::sync::Mutex<Vec<String>>>,
+    done: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DownrevMockServer {
+    fn start(socket: &Path) -> Result<Self> {
+        let listener = UnixListener::bind(socket)?;
+        listener.set_nonblocking(true)?;
+        let stop = Arc::new(AtomicBool::new(false));
+        let connections = Arc::new(AtomicUsize::new(0));
+        let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let done = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+
+        let stop_ref = Arc::clone(&stop);
+        let conns_ref = Arc::clone(&connections);
+        let frames_ref = Arc::clone(&frames);
+        let done_ref = Arc::clone(&done);
+
+        let thread = std::thread::spawn(move || {
+            struct NotifyDone(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+            impl Drop for NotifyDone {
+                fn drop(&mut self) {
+                    if let Ok(mut flag) = self.0.0.lock() {
+                        *flag = true;
+                        self.0.1.notify_all();
+                    }
+                }
+            }
+            let _notify = NotifyDone(done_ref);
+            let deadline = Instant::now() + Duration::from_secs(10);
+
+            let serve_conn = |mut stream: std::os::unix::net::UnixStream, conn_dl: Instant| {
+                use std::io::{BufRead, Write};
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                let Ok(reader_stream) = stream.try_clone() else {
+                    return;
+                };
+                let mut br = BufReader::new(reader_stream);
+                loop {
+                    let rem = conn_dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let slice = rem.min(Duration::from_millis(200));
+                    let _ = br.get_ref().set_read_timeout(Some(slice));
+                    let mut line = String::new();
+                    match br.read_line(&mut line) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            if !line.is_empty()
+                                && let Ok(mut guard) = frames_ref.lock()
+                            {
+                                guard.push(line);
+                            }
+                            let _ = stream.write_all(
+                                br#"{"code":"unsupported_operation","state":{"version":1,"execution":"secret-target","epoch":9}}"#,
+                            );
+                            let _ = stream.write_all(b"\n");
+                            let _ = stream.flush();
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            if stop_ref.load(Ordering::Acquire) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            };
+
+            while !stop_ref.load(Ordering::Acquire) && Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        conns_ref.fetch_add(1, Ordering::AcqRel);
+                        let conn_dl = (Instant::now() + Duration::from_secs(2)).min(deadline);
+                        serve_conn(stream, conn_dl);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+            // Final nonblocking accept-drain loop AFTER `stop` so any connection
+            // already queued in the kernel listen backlog through CLI completion
+            // is accepted, read to EOF, and recorded cleanly.
+            while Instant::now() < deadline {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        conns_ref.fetch_add(1, Ordering::AcqRel);
+                        let conn_dl = (Instant::now() + Duration::from_millis(500)).min(deadline);
+                        serve_conn(stream, conn_dl);
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Ok(Self {
+            stop,
+            connections,
+            frames,
+            done,
+            thread: Some(thread),
+        })
+    }
+
+    fn finish(mut self, settle_timeout: Duration) -> Result<(usize, Vec<String>)> {
+        self.stop.store(true, Ordering::Release);
+        let settled = {
+            let guard = self
+                .done
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("down-rev mock done lock poisoned"))?;
+            let (guard, _) = self
+                .done
+                .1
+                .wait_timeout_while(guard, settle_timeout, |done| !*done)
+                .map_err(|_| anyhow::anyhow!("down-rev mock condvar wait poisoned"))?;
+            *guard
+        };
+        ensure!(
+            settled,
+            "down-rev mock worker failed to settle within {settle_timeout:?}"
+        );
+        if let Some(handle) = self.thread.take() {
+            handle
+                .join()
+                .map_err(|_| anyhow::anyhow!("down-rev mock worker panicked"))?;
+        }
+        let frames = self
+            .frames
+            .lock()
+            .map_err(|_| anyhow::anyhow!("down-rev mock frames lock poisoned"))?
+            .clone();
+        Ok((self.connections.load(Ordering::Acquire), frames))
+    }
+}
+
+fn raw_wire_exchange(socket: &Path, json_line: &[u8]) -> Result<Vec<u8>> {
+    use std::io::{BufRead, Write};
+    let mut stream = connect(socket)?;
+    stream.write_all(json_line)?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+    let mut reader = BufReader::new(stream);
+    let mut line = Vec::new();
+    let n = reader.read_until(b'\n', &mut line)?;
+    ensure!(n > 0, "empty wire response from {}", socket.display());
+    if line.last() == Some(&b'\n') {
+        line.pop();
+    }
+    Ok(line)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1514,5 +2088,68 @@ mod tests {
             continuity(&before, &after_step_drift).is_err(),
             "continuity must reject current step state drift"
         );
+    }
+
+    #[test]
+    fn downrev_mock_records_multiple_frames_and_queued_extra_connections() -> Result<()> {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::Builder::new()
+            .prefix("downrev-mock-")
+            .tempdir_in("/tmp")?;
+
+        // Negative control 1: multiple frames sent on a SINGLE connection MUST all be recorded.
+        let multi_sock = dir.path().join("multi-frame.sock");
+        let multi_mock = DownrevMockServer::start(&multi_sock)?;
+        {
+            let mut s = UnixStream::connect(&multi_sock)?;
+            s.set_read_timeout(Some(Duration::from_secs(2)))?;
+            s.write_all(b"{\"op\":\"enqueue.ask\"}\n{\"op\":\"enqueue\"}\n")?;
+            s.flush()?;
+            let mut br = BufReader::new(s);
+            let mut r1 = String::new();
+            let mut r2 = String::new();
+            assert!(br.read_line(&mut r1)? > 0);
+            assert!(br.read_line(&mut r2)? > 0);
+        }
+        let (conns, frames) = multi_mock.finish(Duration::from_secs(2))?;
+        assert_eq!(conns, 1);
+        assert_eq!(
+            frames.len(),
+            2,
+            "down-rev mock must record every complete frame on a connection: {frames:?}"
+        );
+        assert!(frames[0].contains("enqueue.ask"));
+        assert!(frames[1].contains("\"enqueue\""));
+
+        // Negative control 2: an additional connection queued in the backlog while connection 1
+        // is still active and right before `finish()` MUST still be drained and counted.
+        let extra_sock = dir.path().join("extra-conn.sock");
+        let extra_mock = DownrevMockServer::start(&extra_sock)?;
+        {
+            let mut c1 = UnixStream::connect(&extra_sock)?;
+            let mut c2 = UnixStream::connect(&extra_sock)?;
+            // Write frame 2 first while c1 still holds the worker loop, then finish c1 and close both.
+            c2.write_all(b"{\"op\":\"enqueue\"}\n")?;
+            c2.flush()?;
+            drop(c2);
+            c1.write_all(b"{\"op\":\"enqueue.ask\"}\n")?;
+            c1.flush()?;
+            let mut r1 = String::new();
+            let mut br1 = BufReader::new(c1);
+            assert!(br1.read_line(&mut r1)? > 0);
+        }
+        let (conns2, frames2) = extra_mock.finish(Duration::from_secs(2))?;
+        assert_eq!(
+            conns2, 2,
+            "down-rev mock must drain queued additional connections through shutdown"
+        );
+        assert_eq!(
+            frames2.len(),
+            2,
+            "down-rev mock must record frames from every queued connection: {frames2:?}"
+        );
+        Ok(())
     }
 }

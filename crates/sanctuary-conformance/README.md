@@ -37,6 +37,7 @@ every expected core result field, including refusal codes.
 | SHELL-V10 | Cross-process Rust daemon/CLI matrix, peer WakeHooks, wait/ACK, authentic Go-1.25.5 legacy `state.json` reopen (`mode=rust_only_plus_go_fixture`), and optional bidirectional Go<->Rust cross-engine interop when `--go-bin` is supplied (`mode=cross_engine_go_rust`) |
 | SHELL-V11 | Keyed coalesce-to-latest, negative keyed ingress refusals, `wait_max_items=1`, and same-UID `ExclusiveConsumer` |
 | SHELL-V12 | Explicit `goal.pause`/`goal.resume` supervision suspension, restart persistence, non-resuming `send`, `exhausted` refusal, and F-05 boundary |
+| SHELL-V13 | Launch-config-only supervisor display in `guide` (`## Fleet Surroundings`), restricted ack-only `enqueue --ask` (`--prompt` & `--prompt-stdin`, zero `status` preflight via spy proxy, zero `state` leak, identical-prompt multiplicity, nonzero-epoch/locked/down-rev/invalid-supervisor/forbidden-flag refusals; cross-UID kernel-peer `ask_unauthorized` covered by transport server unit test) |
 
 Each process fixture gets an empty environment, explicit home/socket/state and
 workspace paths inside a fresh `/tmp` tempdir, private files, bounded I/O, and

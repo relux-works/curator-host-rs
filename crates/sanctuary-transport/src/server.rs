@@ -18,11 +18,11 @@ use crate::{
 use sanctuary_store::StoreError;
 use sanctuary_wire::{
     AcpAttachEvent, AcpMediaAbort, AcpMediaBegin, AcpMediaChunk, AcpMediaEnd,
-    AcpPromoteQueuedSubmit, AcpPromptSubmit, AcpSetModelSubmit, AttachFrame, ControlOp, GoBytes,
-    GoSlice, MAX_ACP_TURN_IMAGES, MAX_CONCURRENT_RPC, MAX_FRAME_BYTES, Request, Response, State,
-    WaitAck, WireAccessMode, WireInteractiveBackend, WireMode, encode_acp_attach_frame,
-    validate_acp_media_id, validate_acp_model_id, validate_acp_req_id,
-    validate_acp_upload_id,
+    AcpPromoteQueuedSubmit, AcpPromptSubmit, AcpSetModelSubmit, AskRefusalCode, AskResponse,
+    AttachFrame, ControlOp, GoBytes, GoSlice, MAX_ACP_TURN_IMAGES, MAX_CONCURRENT_RPC,
+    MAX_FRAME_BYTES, Request, Response, State, WaitAck, WireAccessMode, WireInteractiveBackend,
+    WireMode, encode_acp_attach_frame, validate_acp_media_id, validate_acp_model_id,
+    validate_acp_req_id, validate_acp_upload_id,
 };
 use std::{
     collections::VecDeque,
@@ -62,6 +62,11 @@ impl StreamTracker {
         StreamGuard {
             tracker: Arc::clone(self),
         }
+    }
+
+    #[cfg(test)]
+    fn active_count(&self) -> usize {
+        self.active.load(Ordering::Acquire)
     }
 
     async fn wait_idle(&self) {
@@ -273,7 +278,7 @@ fn resolve_consumer_auth(
     }))
 }
 
-/// Closed 33-op dispatch for non-streaming requests.
+/// Closed 34-op dispatch for non-streaming requests.
 pub(crate) async fn execute(
     host: &Arc<Host>,
     req: &Request,
@@ -407,7 +412,8 @@ pub(crate) async fn execute(
         ControlOp::ModelRevert => host.op_model_revert(),
         ControlOp::Freeze => host.op_freeze_at(&req.reason, Some(req.epoch)).await,
         ControlOp::Unfreeze => host.op_unfreeze_at(Some(req.epoch)).await,
-        ControlOp::Wait
+        ControlOp::EnqueueAsk
+        | ControlOp::Wait
         | ControlOp::Drain
         | ControlOp::Attach
         | ControlOp::ConsumerAcquire
@@ -442,12 +448,100 @@ pub(crate) async fn execute(
     }
 }
 
+pub(crate) fn ask_refusal_code(err: &TransportError) -> AskRefusalCode {
+    match err.code() {
+        "ask_unauthorized" => AskRefusalCode::AskUnauthorized,
+        "peer_refused" => AskRefusalCode::PeerRefused,
+        "access_locked" => AskRefusalCode::AccessLocked,
+        "execution_mismatch" => AskRefusalCode::ExecutionMismatch,
+        "invalid_request" => AskRefusalCode::InvalidRequest,
+        "invalid_execution" => AskRefusalCode::InvalidExecution,
+        "empty_prompt" => AskRefusalCode::EmptyPrompt,
+        "payload_too_large" => AskRefusalCode::PayloadTooLarge,
+        "invalid_notice" => AskRefusalCode::InvalidNotice,
+        "invalid_frame" => AskRefusalCode::InvalidFrame,
+        "frame_too_large" => AskRefusalCode::FrameTooLarge,
+        "input_guard_blocked" => AskRefusalCode::InputGuardBlocked,
+        "security_stopped" => AskRefusalCode::SecurityStopped,
+        "session_stopped" => AskRefusalCode::SessionStopped,
+        "queue_capacity_exceeded" => AskRefusalCode::QueueCapacityExceeded,
+        "state_capacity_exceeded" => AskRefusalCode::StateCapacityExceeded,
+        "adapter_input_refused" => AskRefusalCode::AdapterInputRefused,
+        "request_conflict" => AskRefusalCode::RequestConflict,
+        "sequence_exhausted" => AskRefusalCode::SequenceExhausted,
+        "state_update_unknown" => AskRefusalCode::StateUpdateUnknown,
+        _ => AskRefusalCode::HostUnavailable,
+    }
+}
+
+/// Evaluates `ControlOp::EnqueueAsk` strictly on the restricted ack-only wire
+/// contract (`HS-RSHELL-021`): checks peer auth FIRST (cross-UID fails closed
+/// with `ask_unauthorized` before touching execution or state), never invokes
+/// `host.snapshot()`, and returns strictly `AskResponse`.
+pub(crate) fn serve_enqueue_ask_raw(
+    host: &Host,
+    raw_frame: &[u8],
+    req: &Request,
+    peer: ipc::VerifiedPeer,
+    host_euid: u32,
+) -> AskResponse {
+    if !peer.is_same_uid_or_tls(host_euid) {
+        return AskResponse::refused(AskRefusalCode::AskUnauthorized);
+    }
+    if host.is_shutting_down() {
+        return AskResponse::refused(AskRefusalCode::HostUnavailable);
+    }
+    if let Err(code) = sanctuary_wire::validate_raw_ask_json(raw_frame) {
+        return AskResponse::refused(match code {
+            "invalid_frame" => AskRefusalCode::InvalidFrame,
+            _ => AskRefusalCode::InvalidRequest,
+        });
+    }
+    serve_enqueue_ask(host, req, peer, host_euid)
+}
+
+pub(crate) fn serve_enqueue_ask(
+    host: &Host,
+    req: &Request,
+    peer: ipc::VerifiedPeer,
+    host_euid: u32,
+) -> AskResponse {
+    if !peer.is_same_uid_or_tls(host_euid) {
+        return AskResponse::refused(AskRefusalCode::AskUnauthorized);
+    }
+    if host.is_shutting_down() {
+        return AskResponse::refused(AskRefusalCode::HostUnavailable);
+    }
+    match host.op_enqueue_ask(req, "ask") {
+        Ok(correlation_id) => AskResponse::ok(correlation_id)
+            .unwrap_or_else(|_| AskResponse::refused(AskRefusalCode::HostUnavailable)),
+        Err(err) => AskResponse::refused(ask_refusal_code(&err)),
+    }
+}
+
 /// One control connection (UDS after peer ACL, or authenticated TLS).
 pub(super) async fn handle(
     host: Arc<Host>,
     io: AuthenticatedIo,
     permit: OwnedSemaphorePermit,
     wait_streams: Arc<StreamTracker>,
+) {
+    Box::pin(handle_with_euid(
+        host,
+        io,
+        permit,
+        wait_streams,
+        nix::unistd::geteuid().as_raw(),
+    ))
+    .await;
+}
+
+pub(super) async fn handle_with_euid(
+    host: Arc<Host>,
+    io: AuthenticatedIo,
+    permit: OwnedSemaphorePermit,
+    wait_streams: Arc<StreamTracker>,
+    host_euid: u32,
 ) {
     let timeout = io_timeout(&host);
     let (stream, peer) = io.into_parts();
@@ -456,7 +550,7 @@ pub(super) async fn handle(
     let frame = match tokio::time::timeout(timeout, ipc::read_frame(&mut reader)).await {
         Ok(Ok(Some(frame))) => frame,
         Ok(Err(e)) => {
-            send(&mut w, &response(error_code(&e), State::default()), timeout).await;
+            send(&mut w, &AskResponse::refused(ask_refusal_code(&e)), timeout).await;
             return;
         }
         _ => return,
@@ -464,11 +558,21 @@ pub(super) async fn handle(
     let req: Request = match ipc::decode_request(&frame) {
         Ok(req) => req,
         Err(_) => {
-            send(&mut w, &response("invalid_frame", State::default()), timeout).await;
+            send(
+                &mut w,
+                &AskResponse::refused(AskRefusalCode::InvalidFrame),
+                timeout,
+            )
+            .await;
             return;
         }
     };
     match req.parsed_op() {
+        Some(ControlOp::EnqueueAsk) => {
+            let resp = serve_enqueue_ask_raw(&host, &frame, &req, peer, host_euid);
+            send(&mut w, &resp, timeout).await;
+            drop(permit);
+        }
         Some(ControlOp::Wait) => {
             let _stream_guard = wait_streams.enter();
             drop(permit);
@@ -2700,13 +2804,59 @@ async fn serve_attach_acp_inner<W: AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
+#[cfg(test)]
+#[derive(Clone)]
+struct AcceptLoopProbes {
+    tls_waiting_permit: Arc<AtomicUsize>,
+    unix_waiting_permit: Arc<AtomicUsize>,
+}
+
+#[cfg(test)]
+struct WaitCounterGuard(Arc<AtomicUsize>);
+
+#[cfg(test)]
+impl WaitCounterGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+#[cfg(test)]
+impl Drop for WaitCounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 async fn accept_loop(
     host: Arc<Host>,
     listener: UnixListener,
     acl: ListenAcl,
     tls: Option<(TcpListener, crate::tls::ServerTls)>,
 ) {
-    let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC));
+    Box::pin(accept_loop_inner(
+        host,
+        listener,
+        acl,
+        tls,
+        Arc::new(Semaphore::new(MAX_CONCURRENT_RPC)),
+        Arc::new(StreamTracker::default()),
+        #[cfg(test)]
+        None,
+    ))
+    .await;
+}
+
+async fn accept_loop_inner(
+    host: Arc<Host>,
+    listener: UnixListener,
+    acl: ListenAcl,
+    tls: Option<(TcpListener, crate::tls::ServerTls)>,
+    slots: Arc<Semaphore>,
+    tls_admission: Arc<StreamTracker>,
+    #[cfg(test)] probes: Option<AcceptLoopProbes>,
+) {
     let wait_streams = Arc::new(StreamTracker::default());
     let mut shutdown = host.shutdown_rx();
     let (tcp, acceptor) = match tls {
@@ -2725,7 +2875,19 @@ async fn accept_loop(
             accepted = listener.accept() => {
                 let Ok((stream, _)) = accepted else { continue };
                 let Ok(io) = ipc::peer_allowed(stream, acl) else { continue };
-                let Ok(permit) = slots.clone().acquire_owned().await else { break };
+                #[cfg(test)]
+                let _unix_wait_guard = probes
+                    .as_ref()
+                    .map(|p| WaitCounterGuard::enter(&p.unix_waiting_permit));
+                let permit = tokio::select! {
+                    () = crate::util::until_true(&mut shutdown) => break,
+                    res = slots.clone().acquire_owned() => match res {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    },
+                };
+                #[cfg(test)]
+                drop(_unix_wait_guard);
                 tokio::spawn(handle(host.clone(), io, permit, Arc::clone(&wait_streams)));
             }
             accepted = tls_accept => {
@@ -2733,20 +2895,41 @@ async fn accept_loop(
                 let host = host.clone();
                 let slots = slots.clone();
                 let wait_streams = Arc::clone(&wait_streams);
+                let admission_guard = tls_admission.enter();
+                let mut task_shutdown = host.shutdown_rx();
+                #[cfg(test)]
+                let tls_wait_counter = probes.as_ref().map(|p| Arc::clone(&p.tls_waiting_permit));
                 tokio::spawn(async move {
                     let timeout = io_timeout(&host);
-                    let Ok(Ok(tls)) = tokio::time::timeout(timeout, AuthenticatedIo::accept_tls(&acceptor, stream)).await else {
-                        return;
+                    let tls = tokio::select! {
+                        () = crate::util::until_true(&mut task_shutdown) => return,
+                        res = tokio::time::timeout(timeout, AuthenticatedIo::accept_tls(&acceptor, stream)) => {
+                            match res {
+                                Ok(Ok(tls)) => tls,
+                                _ => return,
+                            }
+                        }
                     };
-                    let Ok(permit) = slots.acquire_owned().await else { return };
+                    #[cfg(test)]
+                    let _tls_wait_guard = tls_wait_counter.as_ref().map(WaitCounterGuard::enter);
+                    let permit = tokio::select! {
+                        () = crate::util::until_true(&mut task_shutdown) => return,
+                        res = slots.acquire_owned() => match res {
+                            Ok(p) => p,
+                            Err(_) => return,
+                        },
+                    };
+                    #[cfg(test)]
+                    drop(_tls_wait_guard);
+                    drop(admission_guard);
                     handle(host, tls, permit, wait_streams).await;
                 });
             }
         }
     }
-    // Wait for in-flight RPCs (notably `stop`) AND active `wait`/`drain`
-    // streams (each bounded by `io_timeout` for ACK settlement + `io_timeout`
-    // for final ACK response flush) before `run()` tears down storage and exits.
+    // Wait for in-flight RPCs (notably `stop`), TLS handshakes, AND active
+    // `wait`/`drain` streams (each bounded by `io_timeout` for ACK settlement +
+    // `io_timeout` for final ACK response flush) before `run()` tears down storage.
     let io_t = io_timeout(&host);
     let ack_budget = acp_ack_close_budget(&host);
     let drain = io_t
@@ -2755,6 +2938,7 @@ async fn accept_loop(
         .saturating_add(Duration::from_secs(2))
         .max(Duration::from_secs(7));
     if tokio::time::timeout(drain, async {
+        tls_admission.wait_idle().await;
         let _ = slots
             .acquire_many(u32::try_from(MAX_CONCURRENT_RPC).unwrap_or(32))
             .await;
@@ -3099,6 +3283,9 @@ async fn run_inner(cfg: HostConfig, on_ready: Option<ReadyHostHook>) -> Result<(
     if cfg.mode == sanctuary_wire::WireMode::Headless {
         sanctuary_store::SocketPath::parse(&cfg.runner_socket)?;
     }
+    if let Some(raw) = cfg.supervisor.as_deref().filter(|s| !s.is_empty()) {
+        sanctuary_wire::validate_supervisor(&cfg.execution, raw).map_err(coded)?;
+    }
     let acl = ipc::resolve_acl(&cfg.socket_acl)?;
     ipc::check_socket_dir_separation(&socket_path, acl, &cfg.state_dir)?;
     // Serialize startup admission across default `$HOME` migration roots
@@ -3238,13 +3425,13 @@ async fn run_inner(cfg: HostConfig, on_ready: Option<ReadyHostHook>) -> Result<(
         };
         let ingress_entries = if let Some(resolved) = resolved {
             if let Some(summary) = resolved.startup_attachments {
-                host.apply_resolved_startup_attachments(summary);
+                host.stage_resolved_startup_attachments(summary);
             }
             resolved.ingress
         } else {
             Vec::new()
         };
-        host.start().await?;
+        Box::pin(host.start()).await?;
         if *start_shutdown.borrow() {
             return Err(coded("host_unavailable"));
         }
@@ -5326,6 +5513,745 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(3), srv_task3).await??;
             assert_eq!(host.test_closing_conns_len(), 0);
             host.close().await;
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir312_cross_uid_ask_refusal_input_guard_redaction_and_early_fresh_validation()
+    -> TestResult {
+        use super::StreamTracker;
+        use crate::{
+            HostConfig,
+            host::Host,
+            ipc::{AuthenticatedIo, VerifiedPeer},
+        };
+        use sanctuary_wire::{
+            AskResponse, MAX_CONCURRENT_RPC, Notice, Request, State, WireAccessMode,
+            WireInteractiveBackend, WireMode,
+        };
+        use std::sync::Arc;
+        use tokio::{io::BufReader, sync::Semaphore};
+
+        let home = tempfile::Builder::new().prefix("srv-ask-").tempdir_in("/tmp")?;
+        let unstuck_path = home.path().join("unstuck.toml");
+        std::fs::write(
+            &unstuck_path,
+            concat!(
+                "[input_guard]\n",
+                "enabled = true\n",
+                "[[input_guard.rules]]\n",
+                "id = \"secret-rule-99\"\n",
+                "harness = \"*\"\n",
+                "match = \"(?i)forbidden-secret\"\n",
+                "action = \"block\"\n",
+                "message = \"internal target hint\"\n",
+            ),
+        )?;
+        let mut cfg = HostConfig::for_session(home.path(), "ask-srv")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.cmd = Some("/bin/cat".to_owned());
+        cfg.unstuck_config = Some(unstuck_path);
+        cfg.supervisor = Some("cto".to_owned());
+        cfg.auto_supervisor_hook = false;
+
+        crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+        let store = sanctuary_store::SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg.clone(), store, None)?;
+        Box::pin(host.start()).await?;
+        let euid = nix::unistd::geteuid().as_raw();
+        let wait_streams = Arc::new(StreamTracker::default());
+        let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC));
+
+        let send_wire = |req: Request, peer: VerifiedPeer| {
+            let host = Arc::clone(&host);
+            let wait_streams = Arc::clone(&wait_streams);
+            let slots = Arc::clone(&slots);
+            async move {
+                let (client_io, server_io) = tokio::net::UnixStream::pair()?;
+                let auth_io = AuthenticatedIo::from_test_parts(Box::new(server_io), peer);
+                let permit = slots.acquire_owned().await?;
+                let task = tokio::spawn(super::handle_with_euid(
+                    host,
+                    auth_io,
+                    permit,
+                    wait_streams,
+                    euid,
+                ));
+                let (r, mut w) = tokio::io::split(client_io);
+                ipc::write_frame(&mut w, &req).await?;
+                let mut br = BufReader::new(r);
+                let frame = ipc::read_frame(&mut br)
+                    .await?
+                    .ok_or("missing response frame")?;
+                task.await?;
+                Ok::<Vec<u8>, Box<dyn std::error::Error>>(frame)
+            }
+        };
+
+        // 1. Cross-UID peer MUST fail closed `ask_unauthorized` BEFORE checking execution
+        //    or state, emitting strictly `{"code":"ask_unauthorized"}` (zero `state`!).
+        let cross_req = Request {
+            op: "enqueue.ask".into(),
+            execution: "wrong-target".into(),
+            notice: Notice {
+                prompt: "cross-uid probe".into(),
+                preserve_prompt: true,
+                ..Notice::default()
+            },
+            ..Request::default()
+        };
+        let cross_raw = send_wire(
+            cross_req,
+            VerifiedPeer::Unix {
+                uid: euid.saturating_add(1),
+                pid: Some(99_999),
+            },
+        )
+        .await?;
+        assert_eq!(
+            std::str::from_utf8(&cross_raw)?.trim_end_matches('\n'),
+            r#"{"code":"ask_unauthorized"}"#
+        );
+
+        // 2. Same-UID peer + input_guard block emits strictly `{"code":"input_guard_blocked"}`
+        //    (ZERO rule ID `secret-rule-99`, ZERO internal message, ZERO `state`!).
+        let blocked_req = Request {
+            op: "enqueue.ask".into(),
+            execution: "ask-srv".into(),
+            notice: Notice {
+                prompt: "please run forbidden-secret now".into(),
+                preserve_prompt: true,
+                ..Notice::default()
+            },
+            ..Request::default()
+        };
+        let blocked_raw = send_wire(
+            blocked_req,
+            VerifiedPeer::Unix {
+                uid: euid,
+                pid: Some(i64::from(std::process::id())),
+            },
+        )
+        .await?;
+        assert_eq!(
+            std::str::from_utf8(&blocked_raw)?.trim_end_matches('\n'),
+            r#"{"code":"input_guard_blocked"}"#
+        );
+
+        // 3. Same-UID peer and TLS peer BOTH succeed with strictly `{"code":"ok","correlation_id":"ask-..."}`.
+        for peer in [
+            VerifiedPeer::Unix {
+                uid: euid,
+                pid: Some(i64::from(std::process::id())),
+            },
+            VerifiedPeer::Tls {
+                _client_key: [7u8; 32],
+            },
+        ] {
+            let ok_req = Request {
+                op: "enqueue.ask".into(),
+                execution: "ask-srv".into(),
+                notice: Notice {
+                    prompt: "same question".into(),
+                    preserve_prompt: true,
+                    ..Notice::default()
+                },
+                ..Request::default()
+            };
+            let ok_raw = send_wire(ok_req, peer).await?;
+            let text = std::str::from_utf8(&ok_raw)?;
+            assert!(!text.contains("\"state\""), "leaked state: {text}");
+            let decoded: AskResponse = sanctuary_wire::decode_ask_response(&ok_raw)
+                .map_err(|e| format!("decode_ask_response failed: {e}: {text}"))?;
+            assert_eq!(decoded.code, "ok");
+            assert!(sanctuary_wire::validate_ask_correlation_id(&decoded.correlation_id));
+        }
+
+        // 4. Unstuck deduplication isolation (ask-then-unstuck AND unstuck-then-ask):
+        //    identical prompt in `ask` MUST NOT suppress unstuck admission, and unstuck MUST NOT
+        //    absorb an ask item.
+        let snap_before = host.snapshot();
+        assert_eq!(snap_before.pending_interactive.len(), 2);
+        let ask_ids: Vec<String> = snap_before
+            .pending_interactive
+            .iter()
+            .map(|i| i.id.clone())
+            .collect();
+        assert_ne!(ask_ids[0], ask_ids[1], "duplicate ask prompts must stay distinct");
+        assert!(snap_before.pending_interactive.iter().all(|i| i.rev > 0));
+        let counters = host.test_unstuck_counters();
+        host.test_enqueue_unstuck("u-rule", "same question", counters)?;
+        let snap_after_unstuck = host.snapshot();
+        assert_eq!(
+            snap_after_unstuck.pending_interactive.len(),
+            3,
+            "ask item with identical prompt must not block unstuck admission"
+        );
+        // Reverse order: unstuck already queued -> new ask with same prompt MUST still enqueue distinctly!
+        let rev_cid = host.op_enqueue_ask(
+            &Request {
+                op: "enqueue.ask".into(),
+                execution: "ask-srv".into(),
+                notice: Notice {
+                    prompt: "same question".into(),
+                    preserve_prompt: true,
+                    ..Notice::default()
+                },
+                ..Request::default()
+            },
+            "ask",
+        )?;
+        let snap_after_rev = host.snapshot();
+        assert_eq!(snap_after_rev.pending_interactive.len(), 4);
+        assert!(
+            snap_after_rev
+                .pending_interactive
+                .iter()
+                .any(|i| i.id == rev_cid && i.source == "ask" && i.rev > 0)
+        );
+
+        host.close().await;
+
+        // 5. Early supervisor validation in `run_host`: `fresh: true` + invalid supervisor
+        //    MUST fail closed `invalid_supervisor` BEFORE `store.reset()`, leaving prior
+        //    durable `state.json` intact!
+        let saved_before = std::fs::read(cfg.state_dir.join("state.json"))?;
+        assert!(!saved_before.is_empty());
+        let mut bad_fresh = cfg.clone();
+        bad_fresh.fresh = true;
+        bad_fresh.supervisor = Some("bad\nInject".to_owned());
+        let err = match crate::run_host(bad_fresh).await {
+            Ok(_) => return Err("invalid supervisor must fail closed".into()),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), "invalid_supervisor");
+        let saved_after = std::fs::read(cfg.state_dir.join("state.json"))?;
+        assert_eq!(
+            saved_before, saved_after,
+            "invalid supervisor with fresh=true must NOT wipe prior state.json"
+        );
+
+        // 6. Locked host refuses `enqueue.ask` with `{"code":"access_locked"}` and zero state!
+        let mut locked_cfg = HostConfig::for_session(home.path(), "locked-ask")?;
+        locked_cfg.access_mode = WireAccessMode::Locked;
+        crate::detach::create_private_dir_tree(&locked_cfg.state_dir)?;
+        let locked_store = sanctuary_store::SessionStore::open(&locked_cfg.state_dir)?;
+        let locked_host = Host::new(locked_cfg, locked_store, None)?;
+        let locked_resp = super::serve_enqueue_ask(
+            &locked_host,
+            &Request {
+                op: "enqueue.ask".into(),
+                execution: "locked-ask".into(),
+                notice: Notice {
+                    prompt: "hello".into(),
+                    preserve_prompt: true,
+                    ..Notice::default()
+                },
+                ..Request::default()
+            },
+            VerifiedPeer::Unix {
+                uid: euid,
+                pid: Some(i64::from(std::process::id())),
+            },
+            euid,
+        );
+        assert_eq!(
+            sanctuary_wire::to_go_json(&locked_resp)?,
+            r#"{"code":"access_locked"}"#
+        );
+        let _: State = locked_host.snapshot();
+        locked_host.close().await;
+
+        // 7. Framing refusals (`invalid_frame`, `frame_too_large`) emit strictly code-only
+        //    JSON with ZERO `"state"` key, and raw ask validation rejects nonzero epoch BEFORE
+        //    execution validation as well as explicit zero/default unrelated fields!
+        let mut raw_cfg = HostConfig::for_session(home.path(), "raw-framing")?;
+        raw_cfg.mode = WireMode::Interactive;
+        raw_cfg.cmd = Some("/bin/cat".to_owned());
+        raw_cfg.auto_supervisor_hook = false;
+        crate::detach::create_private_dir_tree(&raw_cfg.state_dir)?;
+        let raw_store = sanctuary_store::SessionStore::open(&raw_cfg.state_dir)?;
+        let raw_host = Host::new(raw_cfg, raw_store, None)?;
+        raw_host.start().await?;
+        let send_raw_bytes = |bytes: Vec<u8>| {
+            let host = Arc::clone(&raw_host);
+            let wait_streams = Arc::clone(&wait_streams);
+            let slots = Arc::clone(&slots);
+            async move {
+                use tokio::io::AsyncWriteExt;
+                let (client_io, server_io) = tokio::net::UnixStream::pair()?;
+                let auth_io = AuthenticatedIo::from_test_parts(
+                    Box::new(server_io),
+                    VerifiedPeer::Unix {
+                        uid: euid,
+                        pid: Some(i64::from(std::process::id())),
+                    },
+                );
+                let permit = slots.acquire_owned().await?;
+                let task = tokio::spawn(super::handle_with_euid(
+                    host,
+                    auth_io,
+                    permit,
+                    wait_streams,
+                    euid,
+                ));
+                let (r, mut w) = tokio::io::split(client_io);
+                w.write_all(&bytes).await?;
+                w.flush().await?;
+                let mut br = BufReader::new(r);
+                let frame = ipc::read_frame(&mut br)
+                    .await?
+                    .ok_or("missing response frame")?;
+                task.await?;
+                Ok::<String, Box<dyn std::error::Error>>(
+                    String::from_utf8(frame)?.trim_end_matches('\n').to_owned(),
+                )
+            }
+        };
+        assert_eq!(
+            send_raw_bytes(b"{\"op\":\"enqueue.ask\",\"bogus\":1}\n".to_vec()).await?,
+            r#"{"code":"invalid_frame"}"#
+        );
+        let mut oversized = vec![b'a'; sanctuary_wire::MAX_FRAME_BYTES + 8];
+        oversized.push(b'\n');
+        assert_eq!(send_raw_bytes(oversized).await?, r#"{"code":"frame_too_large"}"#);
+        // Epoch != 0 combined with invalid execution -> `invalid_request` (epoch precedence!).
+        assert_eq!(
+            send_raw_bytes(
+                br#"{"op":"enqueue.ask","execution":"bad seat!","epoch":7,"notice":{"id":"","reference":"","prompt":"hi","preserve_prompt":true}}"#
+                    .iter()
+                    .copied()
+                    .chain(std::iter::once(b'\n'))
+                    .collect()
+            )
+            .await?,
+            r#"{"code":"invalid_request"}"#
+        );
+        // Explicit zero/default unrelated fields (`"urgent":false`, `"wait_stream":false`) rejected!
+        for bad_explicit in [
+            br#"{"op":"enqueue.ask","execution":"raw-framing","notice":{"id":"","reference":"","prompt":"hi","urgent":false}}"#.as_slice(),
+            br#"{"op":"enqueue.ask","execution":"raw-framing","notice":{"id":"","reference":"","prompt":"hi","coalesce_key":""}}"#.as_slice(),
+            br#"{"op":"enqueue.ask","execution":"raw-framing","wait_stream":false,"notice":{"id":"","reference":"","prompt":"hi"}}"#.as_slice(),
+        ] {
+            let mut payload = bad_explicit.to_vec();
+            payload.push(b'\n');
+            assert_eq!(
+                send_raw_bytes(payload).await?,
+                r#"{"code":"invalid_request"}"#,
+                "explicit unrelated default field must fail closed: {}",
+                String::from_utf8_lossy(bad_explicit)
+            );
+        }
+
+        // 8. Cross-origin ID collision (`P1-5`): ordinary enqueue with `--id <existing ask cid>`
+        //    and `urgent=true, interrupt=true` MUST fail closed `request_conflict`, leaving the
+        //    queued ask item untouched in id, prompt, rev, source, urgent, and interrupt!
+        let cid = raw_host.op_enqueue_ask(
+            &Request {
+                op: "enqueue.ask".into(),
+                execution: "raw-framing".into(),
+                notice: Notice {
+                    prompt: "original ask".into(),
+                    preserve_prompt: true,
+                    ..Notice::default()
+                },
+                ..Request::default()
+            },
+            "ask",
+        )?;
+        let before_item = raw_host
+            .snapshot()
+            .pending_interactive
+            .iter()
+            .find(|i| i.id == cid)
+            .cloned()
+            .ok_or("missing admitted ask item")?;
+        let clash_err = match raw_host
+            .op_enqueue(&Request {
+                op: "enqueue".into(),
+                execution: "raw-framing".into(),
+                epoch: raw_host.snapshot().epoch,
+                notice: Notice {
+                    id: cid.clone(),
+                    prompt: "hijack".into(),
+                    urgent: true,
+                    interrupt: true,
+                    ..Notice::default()
+                },
+                ..Request::default()
+            })
+            .await
+        {
+            Ok(_) => return Err("cross-origin ID collision must fail closed".into()),
+            Err(e) => e,
+        };
+        assert_eq!(clash_err.code(), "request_conflict");
+        let after_item = raw_host
+            .snapshot()
+            .pending_interactive
+            .iter()
+            .find(|i| i.id == cid)
+            .cloned()
+            .ok_or("ask item vanished after collision")?;
+        assert_eq!(before_item, after_item);
+        raw_host.close().await;
+
+        // 9. Restart with changed resolved `startup_attachments` + overflowing prospective
+        //    `supervisor_hook` (`P1-2`): construct from normalized startup state, explicitly
+        //    assert that the changed summary IS admissible (`fits_admission_budget` AND
+        //    `acp_startup_fits_dispatch_budget`), commit1 and intermediate identity commit fit,
+        //    and ONLY adding `supervisor_hook` crosses budget -> prior `state.json` (and epoch)
+        //    stays 100% untouched!
+        {
+            let mut att_cfg = HostConfig::for_session(home.path(), "att-overflow")?;
+            att_cfg.mode = WireMode::Interactive;
+            att_cfg.interactive_backend = WireInteractiveBackend::Acp;
+            att_cfg.interactive_delivery = sanctuary_wire::WireInteractiveDelivery::Auto;
+            att_cfg.cmd = Some("/bin/true".to_owned());
+            att_cfg.supervisor = Some("cto".into());
+            att_cfg.auto_supervisor_hook = true;
+            crate::detach::create_private_dir_tree(&att_cfg.state_dir)?;
+            let changed_summary = sanctuary_wire::StartupAttachments {
+                ts: "2026-12-30T00:00:00Z".into(),
+                seat: "att-overflow".into(),
+                overall_status: "ok".into(),
+                attachments: vec![sanctuary_wire::StartupAttachmentResult {
+                    slot: "comms".into(),
+                    provider: "mock".into(),
+                    status: "ok".into(),
+                    ..Default::default()
+                }]
+                .into(),
+            };
+            let seed = State {
+                version: 1,
+                execution: "att-overflow".into(),
+                adapter: "json-fixture".into(),
+                selection: att_cfg.selection.clone(),
+                supervisor: "cto".into(),
+                epoch: 3,
+                fence: Some(sanctuary_wire::WireFence::Open),
+                input_state: Some(sanctuary_wire::WireInputState::Idle),
+                access_mode: Some(WireAccessMode::Local),
+                mode: Some(WireMode::Interactive),
+                interactive_backend: Some(WireInteractiveBackend::Acp),
+                interactive_delivery: Some(sanctuary_wire::WireInteractiveDelivery::Auto),
+                item_rev_seq: 1,
+                pending_interactive: vec![sanctuary_wire::InteractiveQueueItem {
+                    id: "q-att-1".into(),
+                    source: "enqueue".into(),
+                    prompt: "pending work".into(),
+                    rev: 1,
+                    ..Default::default()
+                }]
+                .into(),
+                ..State::default()
+            };
+            let (mut norm, supervisor_hook) = {
+                let probe_store = sanctuary_store::SessionStore::open(&att_cfg.state_dir)?;
+                let probe_host = Host::new(att_cfg.clone(), probe_store, Some(seed))?;
+                let snap = probe_host.snapshot();
+                let hook = probe_host
+                    .supervisor_hook()
+                    .ok_or("expected prospective supervisor hook")?;
+                probe_host.close().await;
+                (snap, hook)
+            };
+            let apply_full_identity = |s: &mut State| {
+                s.acp_session_id = "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES);
+                s.runner_pid = 9_999_999;
+                s.runner_started_at = "t".repeat(64);
+            };
+            // Binary-search reminder padding against BOTH single-addition full-identity
+            // projections (`with_att_no_hook` AND `without_att_with_hook`): this strictly
+            // isolates all three cases regardless of relative attachment vs hook byte size:
+            //   1. `with_att + full_identity` (no hook) -> FITS dispatch budget;
+            //   2. `without_att + full_identity + supervisor_hook` -> FITS dispatch budget;
+            //   3. `with_att + full_identity + supervisor_hook` -> OVERFLOWS dispatch budget!
+            let mut lo = 1_000usize;
+            let mut hi = 29_000usize;
+            while lo + 1 < hi {
+                let mid = (lo + hi) / 2;
+                let mut base = norm.clone();
+                base.reminders = vec![
+                    sanctuary_wire::Reminder {
+                        id: "att-pad-1".into(),
+                        prompt: "a".repeat(mid),
+                        every_seconds: 3600,
+                        enabled: false,
+                        generation: 1,
+                        ..Default::default()
+                    },
+                    sanctuary_wire::Reminder {
+                        id: "att-pad-2".into(),
+                        prompt: "b".repeat(mid),
+                        every_seconds: 3600,
+                        enabled: false,
+                        generation: 1,
+                        ..Default::default()
+                    },
+                ]
+                .into();
+                apply_full_identity(&mut base);
+                let mut t_att = base.clone();
+                t_att.startup_attachments = Some(changed_summary.clone());
+                let mut t_hook = base;
+                t_hook.wake_hooks.make_mut().push(supervisor_hook.clone());
+                if Host::acp_startup_fits_dispatch_budget(&t_att)
+                    && Host::acp_startup_fits_dispatch_budget(&t_hook)
+                {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            norm.reminders = vec![
+                sanctuary_wire::Reminder {
+                    id: "att-pad-1".into(),
+                    prompt: "a".repeat(lo),
+                    every_seconds: 3600,
+                    enabled: false,
+                    generation: 1,
+                    ..Default::default()
+                },
+                sanctuary_wire::Reminder {
+                    id: "att-pad-2".into(),
+                    prompt: "b".repeat(lo),
+                    every_seconds: 3600,
+                    enabled: false,
+                    generation: 1,
+                    ..Default::default()
+                },
+            ]
+            .into();
+            // 3-way isolation proof (`P1-2`):
+            // (a) changed summary + full identity WITHOUT hook MUST fit admission + dispatch;
+            let mut with_att_no_hook = norm.clone();
+            with_att_no_hook.startup_attachments = Some(changed_summary.clone());
+            assert!(
+                crate::host::fits_admission_budget(&with_att_no_hook)
+                    && Host::acp_startup_fits_dispatch_budget(&with_att_no_hook),
+                "changed resolved summary MUST be admissible before identity and supervisor hook"
+            );
+            apply_full_identity(&mut with_att_no_hook);
+            assert!(
+                sanctuary_store::serialized_state_len(&with_att_no_hook)
+                    .is_some_and(|n| n <= sanctuary_wire::MAX_FRAME_BYTES)
+                    && Host::acp_startup_fits_dispatch_budget(&with_att_no_hook),
+                "dispatch budget MUST succeed with changed summary + full identity when supervisor hook is absent"
+            );
+            // (b) full identity + supervisor hook WITHOUT changed summary MUST fit dispatch;
+            let mut without_att_with_hook = norm.clone();
+            apply_full_identity(&mut without_att_with_hook);
+            without_att_with_hook
+                .wake_hooks
+                .make_mut()
+                .push(supervisor_hook.clone());
+            assert!(
+                sanctuary_store::serialized_state_len(&without_att_with_hook)
+                    .is_some_and(|n| n <= sanctuary_wire::MAX_FRAME_BYTES)
+                    && Host::acp_startup_fits_dispatch_budget(&without_att_with_hook),
+                "dispatch budget MUST succeed with full identity + supervisor hook when changed summary is absent"
+            );
+            // (c) changed summary + full identity + supervisor hook together MUST overflow!
+            let mut with_both = with_att_no_hook;
+            with_both.wake_hooks.make_mut().push(supervisor_hook);
+            assert!(
+                !Host::acp_startup_fits_dispatch_budget(&with_both),
+                "dispatch budget MUST fail when BOTH changed summary and supervisor hook are present"
+            );
+            let mut prior = norm;
+            prior.epoch = 3;
+            {
+                let st = sanctuary_store::SessionStore::open(&att_cfg.state_dir)?;
+                st.write(&prior)?;
+            }
+            std::fs::write(
+                att_cfg.seat_dir.join("launch.json"),
+                r#"{"version":"launch-spec/v1","seat":"att-overflow","harness":"codex","attachments":[{"slot":"comms","required":false}]}"#,
+            )?;
+            let fake_resolver = home.path().join("fake-att-resolver.sh");
+            std::fs::write(
+                &fake_resolver,
+                r#"#!/bin/sh
+cat <<'JSON'
+{"protocol":"curator-attachments-resolved/v1","seat":"att-overflow","startup_attachments":{"ts":"2026-12-30T00:00:00Z","seat":"att-overflow","overall_status":"ok","attachments":[{"slot":"comms","provider":"mock","status":"ok"}]},"ingress":[]}
+JSON
+"#,
+            )?;
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake_resolver, std::fs::Permissions::from_mode(0o755))?;
+            let before_bytes = std::fs::read(att_cfg.state_dir.join("state.json"))?;
+            let mut att_restart = att_cfg.clone();
+            att_restart.haligward_bin = Some(fake_resolver.display().to_string());
+            let att_err = match crate::run_host(att_restart).await {
+                Ok(()) => return Err("overflowing restart with changed attachments must fail".into()),
+                Err(e) => e,
+            };
+            assert_eq!(att_err.code(), "state_capacity_exceeded");
+            let after_bytes = std::fs::read(att_cfg.state_dir.join("state.json"))?;
+            assert_eq!(
+                before_bytes, after_bytes,
+                "changed resolved startup_attachments MUST NOT mutate state.json or bump epoch before capacity preflight"
+            );
+        }
+
+        // 10. Shutdown-aware permit acquisition under saturated Unix + authenticated TLS 1.3
+        //     admission (`P2-1`): synchronize deterministically on occupied permits and BOTH
+        //     waiting branches, trigger shutdown WHILE all 32 holders remain occupied, verify
+        //     both waiters abort with exact EOF / `UnexpectedEof` BEFORE releasing holders,
+        //     then release holders and assert bounded settlement (< 2s << 10s io_timeout).
+        {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            use std::time::{Duration, Instant};
+            use tokio::io::AsyncReadExt;
+            use tokio::net::{TcpListener, UnixListener, UnixStream};
+
+            async fn wait_until<F: Fn() -> bool>(
+                limit: Duration,
+                desc: &str,
+                pred: F,
+            ) -> Result<(), Box<dyn std::error::Error>> {
+                let dl = Instant::now() + limit;
+                while Instant::now() < dl {
+                    if pred() {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Err(format!("timed out waiting for {desc}").into())
+            }
+
+            let mut sat_cfg = HostConfig::for_session(home.path(), "sat-shutdown")?;
+            sat_cfg.mode = WireMode::Interactive;
+            sat_cfg.cmd = Some("/bin/cat".to_owned());
+            sat_cfg.io_timeout = Duration::from_secs(10);
+            sat_cfg.auto_supervisor_hook = false;
+            crate::detach::create_private_dir_tree(&sat_cfg.state_dir)?;
+            let sat_store = sanctuary_store::SessionStore::open(&sat_cfg.state_dir)?;
+            let sat_host = Host::new(sat_cfg.clone(), sat_store, None)?;
+            sat_host.start().await?;
+            let unix_listener = UnixListener::bind(&sat_cfg.host_socket)?;
+            let tcp_listener = TcpListener::bind("127.0.0.1:0").await?;
+            let tcp_addr = tcp_listener.local_addr()?;
+            let tls_home = home.path().join("tls-sat");
+            crate::detach::create_private_dir_tree(&tls_home)?;
+            let client_id = tls_home.join("client.key");
+            let client_pub = crate::tls::generate_identity_file(&client_id)?;
+            std::fs::write(tls_home.join("authorized_keys"), format!("{client_pub}\n"))?;
+            let server_tls = crate::tls::server_config(&tls_home)?;
+            let server_pin = crate::tls::parse_server_key(&crate::tls::format_authorized_key(
+                &server_tls.public,
+                "",
+            ))?;
+            let slots = Arc::new(Semaphore::new(MAX_CONCURRENT_RPC));
+            let tls_admission = Arc::new(super::StreamTracker::default());
+            let probes = super::AcceptLoopProbes {
+                tls_waiting_permit: Arc::new(AtomicUsize::new(0)),
+                unix_waiting_permit: Arc::new(AtomicUsize::new(0)),
+            };
+            let loop_task = tokio::spawn(super::accept_loop_inner(
+                Arc::clone(&sat_host),
+                unix_listener,
+                ipc::ListenAcl::Private,
+                Some((tcp_listener, server_tls)),
+                Arc::clone(&slots),
+                Arc::clone(&tls_admission),
+                Some(probes.clone()),
+            ));
+            // 1. Saturate all 32 RPC permits and synchronize until 0 permits remain.
+            let mut held_unix = Vec::new();
+            for _ in 0..MAX_CONCURRENT_RPC {
+                held_unix.push(UnixStream::connect(&sat_cfg.host_socket).await?);
+            }
+            wait_until(Duration::from_secs(2), "all 32 RPC permits occupied", || {
+                slots.available_permits() == 0
+            })
+            .await?;
+
+            // 2. Connect a REAL authenticated TLS 1.3 client and wait deterministically until
+            //    mutual TLS authentication completes AND the server task enters `slots.acquire_owned()`.
+            let mut waiting_tls = crate::tls::connect(
+                &tcp_addr.to_string(),
+                &client_id,
+                &server_pin,
+                Duration::from_secs(3),
+            )
+            .await?;
+            wait_until(
+                Duration::from_secs(2),
+                "authenticated TLS task blocked on slots.acquire_owned()",
+                || probes.tls_waiting_permit.load(Ordering::Acquire) == 1,
+            )
+            .await?;
+
+            // 3. Connect 1 extra Unix client and wait deterministically until `accept_loop`
+            //    accepts it and enters Unix `slots.acquire_owned()`.
+            let mut waiting_unix = UnixStream::connect(&sat_cfg.host_socket).await?;
+            wait_until(
+                Duration::from_secs(2),
+                "Unix accept branch blocked on slots.acquire_owned()",
+                || probes.unix_waiting_permit.load(Ordering::Acquire) == 1,
+            )
+            .await?;
+
+            // 4. Trigger shutdown WHILE ALL 32 HOLDERS REMAIN OCCUPIED! Both waiting branches
+            //    MUST abort immediately on shutdown (zero race with permit release) and deliver
+            //    exact clean EOF / TLS `UnexpectedEof` before `held_unix` is dropped.
+            assert_eq!(slots.available_permits(), 0);
+            sat_host.trigger_shutdown();
+            wait_until(
+                Duration::from_secs(1),
+                "TLS admission waiter aborted on shutdown while permits held",
+                || {
+                    probes.tls_waiting_permit.load(Ordering::Acquire) == 0
+                        && tls_admission.active_count() == 0
+                },
+            )
+            .await?;
+            wait_until(
+                Duration::from_secs(1),
+                "Unix admission waiter aborted on shutdown while permits held",
+                || probes.unix_waiting_permit.load(Ordering::Acquire) == 0,
+            )
+            .await?;
+            let mut buf = [0u8; 16];
+            assert_eq!(
+                tokio::time::timeout(Duration::from_secs(1), waiting_unix.read(&mut buf)).await??,
+                0,
+                "waiting Unix client must observe clean EOF while holders remain occupied"
+            );
+            let tls_read =
+                tokio::time::timeout(Duration::from_secs(1), waiting_tls.read(&mut buf)).await?;
+            match tls_read {
+                Ok(0) => {}
+                Err(ref e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {}
+                other => {
+                    return Err(format!(
+                        "waiting authenticated TLS client must observe EOF or UnexpectedEof (never auth/protocol error), got: {other:?}"
+                    )
+                    .into());
+                }
+            }
+            assert_eq!(
+                slots.available_permits(),
+                0,
+                "all 32 holders must still occupy permits when both waiting branches aborted"
+            );
+
+            // 5. Release the 32 active holders -> `accept_loop` MUST settle in << 10s io_timeout!
+            let t_sd = Instant::now();
+            drop(held_unix);
+            tokio::time::timeout(Duration::from_secs(2), loop_task)
+                .await
+                .map_err(|_| "accept_loop hung under saturated Unix + authenticated TLS admission")??;
+            assert!(
+                t_sd.elapsed() < Duration::from_secs(2),
+                "shutdown settlement exceeded bound: {:?}",
+                t_sd.elapsed()
+            );
+            sat_host.close().await;
         }
         Ok(())
     }

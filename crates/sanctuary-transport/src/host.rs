@@ -38,7 +38,8 @@ use sanctuary_store::{MediaSpool, SessionStore, StoreError, serialized_state_len
 use sanctuary_wire::{
     AcpAttachmentSummary, AcpInflightTurn, GO_ZERO_TIME, GoBytes, GoSlice,
     GoalControl, GoalSpec, GoalStatus, GoalStep, IngressEvent, IngressStatus,
-    InteractiveQueueItem, InternalNoticeOrigin, MAX_ACP_IMAGE_BYTES, MAX_FRAME_BYTES, MAX_RECORDS,
+    InteractiveQueueItem, InternalNoticeOrigin, MAX_ACP_IMAGE_BYTES, MAX_FRAME_BYTES,
+    MAX_NOTICE_PAYLOAD, MAX_RECORDS,
     ModelSwitchControl, Notice, PendingPtySubmit, PendingPtySubmitItem, PendingSubmitPhase,
     QueueStarvationFinding, Record, Reminder, Request, Response, RunnerRequest, RunnerResponse,
     Selection, StartupAttachments, State, UnstuckEvent, WaitDelivery, WakeEvent, WakeHook,
@@ -362,7 +363,7 @@ pub(crate) struct Inner {
 /// capture: a workload start/stop/switch, attached-user input or a newer
 /// child OSC 7501 report invalidates it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct UnstuckCounters {
+pub(crate) struct UnstuckCounters {
     workload_epoch: u64,
     attach_input_seq: u64,
     program_status_seq: u64,
@@ -1449,7 +1450,7 @@ fn compact_applied_to_fit(state: &mut State) -> bool {
     fits_admission_budget(state)
 }
 
-fn fits_admission_budget(state: &State) -> bool {
+pub(crate) fn fits_admission_budget(state: &State) -> bool {
     serialized_state_len(state).is_some_and(|n| n <= MAX_ADMISSION_STATE_BYTES)
 }
 
@@ -2660,7 +2661,9 @@ pub(crate) fn coalesce_items(items: &[InteractiveQueueItem]) -> String {
     let mut parts = Vec::new();
     for item in items {
         let flat = flatten(&item.prompt);
-        if !flat.is_empty() && seen.insert(flat.clone()) {
+        if !flat.is_empty()
+            && (sanctuary_wire::is_ask_source(&item.source) || seen.insert(flat.clone()))
+        {
             parts.push(flat);
         }
     }
@@ -4110,6 +4113,21 @@ impl Host {
     }
 
     #[cfg(test)]
+    pub(crate) fn test_unstuck_counters(&self) -> UnstuckCounters {
+        self.lock().unstuck_counters()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_enqueue_unstuck(
+        &self,
+        rule_id: &str,
+        payload: &str,
+        counters: UnstuckCounters,
+    ) -> Result<(), TransportError> {
+        self.enqueue_unstuck_interactive(rule_id, payload, counters)
+    }
+
+    #[cfg(test)]
     pub(crate) fn test_set_flush_acp_media_read_barrier(
         &self,
         entered_tx: std::sync::mpsc::SyncSender<()>,
@@ -4516,7 +4534,7 @@ impl Host {
     /// unconditionally enforces `MAX_PENDING_ITEMS`, array-inclusive
     /// `MAX_PENDING_BYTES`, and `MAX_ADMISSION_STATE_BYTES` BEFORE successor
     /// projection or early returns (`HS-ACP-013`).
-    fn acp_startup_fits_dispatch_budget(state: &State) -> bool {
+    pub(crate) fn acp_startup_fits_dispatch_budget(state: &State) -> bool {
         if state_has_acp_media(state)
             && (state.pending_interactive.len() > MAX_PENDING_ITEMS
                 || interactive_queue_accounting_bytes(&state.pending_interactive)
@@ -4910,6 +4928,13 @@ impl Host {
         if !matches!(cfg.adapter.as_str(), "json-fixture" | "line-fixture") {
             return Err(coded("unsupported_adapter"));
         }
+        let validated_supervisor = match cfg.supervisor.as_deref() {
+            None | Some("") => String::new(),
+            Some(raw) => {
+                sanctuary_wire::validate_supervisor(&cfg.execution, raw).map_err(coded)?;
+                raw.to_owned()
+            }
+        };
         let mut state = match prior {
             Some(mut prior) => {
                 if prior.execution != cfg.execution {
@@ -4985,6 +5010,7 @@ impl Host {
         }
         feats.auto_supervisor_hook = cfg.auto_supervisor_hook && feats.auto_supervisor_hook;
         state.features = Some(feats);
+        state.supervisor = validated_supervisor;
         state.mode = Some(cfg.mode);
         if cfg.mode == WireMode::Interactive {
             state.interactive_backend = Some(cfg.interactive_backend);
@@ -5256,6 +5282,21 @@ impl Host {
         }
     }
 
+    /// Stages resolved `startup_attachments` in memory BEFORE `Host::start()`
+    /// runs its capacity preflight (`HS-RSHELL-021`), ensuring a startup
+    /// capacity refusal leaves prior durable `state.json` (and its prior epoch)
+    /// 100% untouched.
+    pub(crate) fn stage_resolved_startup_attachments(&self, summary: StartupAttachments) {
+        if self.cfg.startup_attachments.is_some() {
+            return;
+        }
+        let Ok(summary) = startup_attachments::checked(summary) else {
+            return;
+        };
+        let stamp = startup_attachments::log_stamp(self.cfg.seat_dir());
+        lock(&self.startup_log).pending_boot = Some((stamp, summary));
+    }
+
     /// Persists resolved `startup_attachments` into `state.json` immediately on
     /// boot unless `--startup-attachments` was explicitly supplied on CLI.
     pub(crate) fn apply_resolved_startup_attachments(&self, summary: StartupAttachments) {
@@ -5318,13 +5359,205 @@ impl Host {
         self.tls_host_public_key.get().cloned()
     }
 
+    /// Shared startup guard reconciliation invoked identically by
+    /// `preflight_startup_capacity` and the final `CommitKind::Startup` commit
+    /// (`HS-RSHELL-021`) so capacity preview cannot diverge from actual commit.
+    fn reconcile_startup_state(
+        s: &mut State,
+        healthy: bool,
+        explicit_input: Option<WireInputState>,
+    ) -> Result<u32, TransportError> {
+        let mut g = guard_of(s);
+        let unknown_headless = unknown_in_flight(s);
+        let unknown_total = unknown_headless
+            .saturating_add(u32::from(s.acp_inflight.is_some()))
+            .saturating_add(u32::from(!s.acp_media_quarantined_reason.is_empty()));
+        if unknown_total > 0 {
+            g = core::mark_fence_unknown(g);
+            if s.acp_inflight.is_some()
+                && g.input_state != InputState::SecurityStop
+                && let Ok(next) = core::set_input_state(g, InputState::Unknown)
+            {
+                g = next;
+            }
+        } else if let Ok(next) = core::reconcile_fence(g, healthy, 0) {
+            g = next;
+        }
+        if let Ok(next) = core::reconcile_input_state(g, healthy, unknown_total) {
+            g = next;
+        }
+        if let Some(target) = explicit_input {
+            if target == WireInputState::SecurityStop {
+                g = core::trigger_security_stop(g);
+            } else if unknown_total == 0 {
+                // HS-ACP-005: suppress synthetic `Idle` override for ALL
+                // fixture adapters when `unknown_total > 0` so a recovery
+                // host boots cleanly with `input_state = Unknown`.
+                g = core::set_input_state(g, target.into()).map_err(core_err)?;
+            }
+        }
+        apply_guard(s, g);
+        Ok(unknown_total)
+    }
+
+    /// Preflights worst-case startup durable growth (`epoch`, `supervisor`,
+    /// staged `startup_attachments`, prospective `supervisor_hook`, platform
+    /// runner/native tokens 64/64/32 B, independent ACP intermediate identity
+    /// commit with worst-case 6x-escaped 256-byte SID, shared reconciliation,
+    /// goal-notice suppression, and sequential carry-forward compaction)
+    /// BEFORE the first `CommitKind::Startup` write so an overflowing restart
+    /// leaves prior persisted `state.json` and its prior epoch 100% untouched
+    /// (`HS-RSHELL-021`).
+    fn preflight_startup_capacity(&self) -> Result<(), TransportError> {
+        let supervisor_hook = self.supervisor_hook();
+        let staged_summary = lock(&self.startup_log)
+            .pending_boot
+            .as_ref()
+            .map(|(_, s)| s.clone());
+        let inner = self.lock();
+        let mut preview_base = inner.state.clone();
+        let mode = preview_base.mode.unwrap_or_default();
+        let backend = preview_base.interactive_backend.unwrap_or_default();
+        let is_acp = mode == WireMode::Interactive && backend == WireInteractiveBackend::Acp;
+        if let Some(summary) = staged_summary {
+            let mut trial = preview_base.clone();
+            trial.startup_attachments = Some(summary);
+            let ok_budget = fits_admission_budget(&trial)
+                && (!is_acp || Self::acp_startup_fits_dispatch_budget(&trial));
+            if ok_budget {
+                preview_base = trial;
+            }
+        }
+
+        // 1. First `CommitKind::Startup` commit (incremented epoch + supervisor + staged summary).
+        let mut commit1 = preview_base;
+        let _ = compact_applied_to_fit(&mut commit1);
+        if serialized_state_len(&commit1).is_none_or(|n| n > MAX_FRAME_BYTES) {
+            return Err(StoreError::StateCapacityExceeded.into());
+        }
+
+        // 2. Intermediate runner/backend identity commit carrying forward compacted `commit1`
+        //    with locked-plan worst-case maxima (64 B runner_instance, 64 B runner_started_at,
+        //    32 B native_session; independent ACP intermediate identity commit with worst-case
+        //    6x-escaped 256-byte SID even on empty restored queues or sole protected inflight item!).
+        let mut mid = commit1;
+        match mode {
+            WireMode::Headless => {
+                if mid.runner_instance.len() < 64 {
+                    mid.runner_instance = "r".repeat(64);
+                }
+                mid.runner_pid = mid.runner_pid.max(9_999_999);
+                if mid.runner_started_at.len() < 64 {
+                    mid.runner_started_at = "t".repeat(64);
+                }
+            }
+            WireMode::Interactive => match backend {
+                WireInteractiveBackend::Native => {
+                    mid.runner_pid = mid.runner_pid.max(9_999_999);
+                    if mid.runner_started_at.len() < 64 {
+                        mid.runner_started_at = "t".repeat(64);
+                    }
+                    if mid.native_session.len() < 32 {
+                        mid.native_session = "n".repeat(32);
+                    }
+                }
+                WireInteractiveBackend::Tmux => {
+                    mid.runner_pid = mid.runner_pid.max(9_999_999);
+                    if mid.runner_started_at.len() < 64 {
+                        mid.runner_started_at = "t".repeat(64);
+                    }
+                }
+                WireInteractiveBackend::Acp => {
+                    if !mid.frozen {
+                        let worst_sid = "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES);
+                        if mid.acp_session_id.is_empty()
+                            || self.cfg.fresh_acp_session
+                            || go_json_encoded_len(&mid.acp_session_id)
+                                < go_json_encoded_len(&worst_sid)
+                        {
+                            mid.acp_session_id = worst_sid;
+                        }
+                        mid.runner_pid = mid.runner_pid.max(9_999_999);
+                        if mid.runner_started_at.len() < 64 {
+                            mid.runner_started_at = "t".repeat(64);
+                        }
+                    }
+                }
+            },
+        }
+        let _ = compact_applied_to_fit(&mut mid);
+        if serialized_state_len(&mid).is_none_or(|n| n > MAX_FRAME_BYTES) {
+            return Err(StoreError::StateCapacityExceeded.into());
+        }
+
+        // 3. Final `CommitKind::Startup` commit carrying forward compacted `mid` and invoking
+        //    the EXACT shared `reconcile_startup_state` across reachable health outcomes.
+        let health_cases: &[bool] = if mode == WireMode::Headless {
+            &[true, false]
+        } else {
+            &[true]
+        };
+        for &healthy in health_cases {
+            let mut fin = mid.clone();
+            let _ = suppress_obsolete_goal_notices(&inner, &mut fin)?;
+            // Preflight requires capacity for every reachable successful
+            // reconciliation outcome; preserve actual reconciliation errors
+            // (e.g. unhealthy runner + explicit `Idle`) for the real observed
+            // runner health in `Host::start`.
+            if Self::reconcile_startup_state(&mut fin, healthy, self.cfg.input_state).is_err() {
+                continue;
+            }
+            if let Some(ref hook) = supervisor_hook
+                && !fin.wake_hooks.iter().any(|h| h.id == hook.id)
+            {
+                fin.wake_hooks.make_mut().push(hook.clone());
+            }
+            let _ = compact_applied_to_fit(&mut fin);
+            if serialized_state_len(&fin).is_none_or(|n| n > MAX_FRAME_BYTES) {
+                return Err(StoreError::StateCapacityExceeded.into());
+            }
+            if is_acp
+                && (!fin.pending_interactive.is_empty() || state_has_acp_media(&fin))
+                && !Self::acp_startup_fits_dispatch_budget(&fin)
+            {
+                return Err(StoreError::StateCapacityExceeded.into());
+            }
+        }
+        Ok(())
+    }
+
     /// Starts the runner (headless) or interactive backend, claims the
     /// runner at the new epoch, reconciles input/fence and persists.
     pub(crate) async fn start(&self) -> Result<(), TransportError> {
-        // Persist the incremented epoch before claiming any surviving runner
-        // so a crash between claim and startup reconciliation cannot leave the
-        // runner one epoch ahead of disk (Go `Open` parity).
-        self.commit_transition(CommitKind::Startup, |_, _| Ok(()), |_, _| {})?;
+        self.preflight_startup_capacity()?;
+        let staged_boot = lock(&self.startup_log).pending_boot.clone();
+        // Persist the incremented epoch (plus any fitting staged startup
+        // attachment summary) before claiming any surviving runner so a crash
+        // between claim and startup reconciliation cannot leave the runner one
+        // epoch ahead of disk (Go `Open` parity).
+        let applied_boot = self.commit_transition(
+            CommitKind::Startup,
+            |_, s| {
+                if let Some((_, ref summary)) = staged_boot {
+                    let is_acp = s.mode == Some(WireMode::Interactive)
+                        && s.interactive_backend == Some(WireInteractiveBackend::Acp);
+                    let previous = s.startup_attachments.replace(summary.clone());
+                    let ok_budget = fits_admission_budget(s)
+                        && (!is_acp || Self::acp_startup_fits_dispatch_budget(s));
+                    if ok_budget {
+                        return Ok(true);
+                    }
+                    s.startup_attachments = previous;
+                }
+                Ok(false)
+            },
+            |_, _| {},
+        )?;
+        if applied_boot && let Some((stamp, _)) = staged_boot {
+            let mut log = lock(&self.startup_log);
+            log.stamp = stamp;
+            log.pending_boot = None;
+        }
         let (mode, backend, start_frozen) = {
             let s = &self.lock().state;
             (
@@ -5354,36 +5587,7 @@ impl Host {
                 // interactive notices before serving any RPCs (`HS-RSHELL-020`),
                 // strictly preserving in-flight `Unknown` records.
                 let _ = suppress_obsolete_goal_notices(inner, s)?;
-                let mut g = guard_of(s);
-                let unknown_headless = unknown_in_flight(s);
-                let unknown_total = unknown_headless
-                    .saturating_add(u32::from(s.acp_inflight.is_some()))
-                    .saturating_add(u32::from(!s.acp_media_quarantined_reason.is_empty()));
-                if unknown_total > 0 {
-                    g = core::mark_fence_unknown(g);
-                    if s.acp_inflight.is_some()
-                        && g.input_state != InputState::SecurityStop
-                        && let Ok(next) = core::set_input_state(g, InputState::Unknown)
-                    {
-                        g = next;
-                    }
-                } else if let Ok(next) = core::reconcile_fence(g, healthy, 0) {
-                    g = next;
-                }
-                if let Ok(next) = core::reconcile_input_state(g, healthy, unknown_total) {
-                    g = next;
-                }
-                if let Some(target) = explicit_input {
-                    if target == WireInputState::SecurityStop {
-                        g = core::trigger_security_stop(g);
-                    } else if unknown_total == 0 {
-                        // HS-ACP-005: suppress synthetic `Idle` override for ALL
-                        // fixture adapters when `unknown_total > 0` so a recovery
-                        // host boots cleanly with `input_state = Unknown`.
-                        g = core::set_input_state(g, target.into()).map_err(core_err)?;
-                    }
-                }
-                apply_guard(s, g);
+                let unknown_total = Self::reconcile_startup_state(s, healthy, explicit_input)?;
                 if let Some(hook) = supervisor_hook
                     && !s.wake_hooks.iter().any(|h| h.id == hook.id)
                 {
@@ -5436,9 +5640,9 @@ impl Host {
         Ok(())
     }
 
-    fn supervisor_hook(&self) -> Option<WakeHook> {
-        let supervisor = self.cfg.supervisor.as_deref()?.trim();
-        if supervisor.is_empty() || !self.cfg.auto_supervisor_hook {
+    pub(crate) fn supervisor_hook(&self) -> Option<WakeHook> {
+        let supervisor = self.cfg.supervisor.as_deref().filter(|s| !s.is_empty())?;
+        if !self.cfg.auto_supervisor_hook {
             return None;
         }
         Some(WakeHook {
@@ -7149,10 +7353,12 @@ impl Host {
                 check_not_stopped(s)?;
                 let mut item = item.clone();
                 if coalesce_key.is_empty() {
+                    let is_ask = sanctuary_wire::is_ask_source(source);
                     if s.pending_interactive.iter().any(|e| {
                         e.id == item.id
                             && (!e.coalesce_key.is_empty()
                                 || !e.attachments.is_empty()
+                                || (sanctuary_wire::is_ask_source(&e.source) != is_ask)
                                 || (explicit_id.is_some()
                                     && (e.internal_origin != item.internal_origin
                                         || is_acp_protected_item(
@@ -7198,9 +7404,16 @@ impl Host {
                                     // non-conflicting incoming notices allocate an independent successor.
                                     return false;
                                 }
+                                if is_ask || sanctuary_wire::is_ask_source(&e.source) {
+                                    // HS-RSHELL-021: ask items never deduplicate or merge
+                                    // flags/content by ID or prompt; cross-origin ID collisions
+                                    // fail closed with `request_conflict` above.
+                                    return false;
+                                }
                                 e.id == item.id
                                     || (is_reminder && e.source == source)
-                                    || (e.prompt == prompt && (!is_ingress || e.source == source))
+                                    || (e.prompt == prompt
+                                        && (!is_ingress || e.source == source))
                             }
                         }
                     });
@@ -7806,7 +8019,10 @@ impl Host {
                 }
                 let q = s.pending_interactive.make_mut();
                 q.retain(|e| e.source != source);
-                let binding = if !q.iter().any(|e| e.prompt == item.prompt) {
+                let binding = if !q
+                    .iter()
+                    .any(|e| !sanctuary_wire::is_ask_source(&e.source) && e.prompt == item.prompt)
+                {
                     let rev = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
                     s.item_rev_seq = rev;
                     let mut item = item.clone();
@@ -8740,6 +8956,7 @@ impl Host {
         enum Phase1Outcome {
             None,
             AllEmpty(Vec<String>),
+            DeferredCapacity { pending: usize },
             Claimed(Box<Phase1Claimed>),
         }
 
@@ -8783,26 +9000,70 @@ impl Host {
                 {
                     return Ok(Phase1Outcome::None);
                 }
-                let mut deliverable_items = Vec::new();
+                let mut deliverable_pairs: Vec<(InteractiveQueueItem, String)> = Vec::new();
                 let mut empty_sanitized_ids = Vec::new();
-                let mut seen_parts = HashSet::new();
-                let mut sanitized_parts = Vec::new();
                 for item in eligible_items {
                     let clean = flatten(&crate::pty::sanitize_pty_paste_text(&item.prompt));
                     if clean.is_empty() {
                         empty_sanitized_ids.push(item.id);
                     } else {
-                        if seen_parts.insert(clean.clone()) {
-                            sanitized_parts.push(clean);
-                        }
-                        deliverable_items.push(item);
+                        deliverable_pairs.push((item, clean));
                     }
                 }
-                if deliverable_items.is_empty() {
+                if deliverable_pairs.is_empty() {
                     return Ok(Phase1Outcome::AllEmpty(empty_sanitized_ids));
                 }
                 let token = inner.claim_token_next.checked_add(1)
                     .ok_or_else(|| coded("sequence_exhausted"))?;
+                prune_stale_pending_submits(s);
+                let created_at = util::now_rfc3339();
+                // Bound the Phase-1 PTY batch prefix (`>= 1` item) so the
+                // durable `PendingPtySubmit` marker fits strictly inside
+                // `MAX_FRAME_BYTES` even when 64 ask items are queued (`HS-RSHELL-021`).
+                let mut batch_len = deliverable_pairs.len();
+                let maybe_submit = loop {
+                    let candidate_submit = PendingPtySubmit {
+                        token,
+                        items: deliverable_pairs[..batch_len]
+                            .iter()
+                            .map(|(i, _)| PendingPtySubmitItem {
+                                id: i.id.clone(),
+                                rev: inner.item_revs.get(&i.id).copied().unwrap_or(i.rev),
+                                created_at: i.created_at.clone(),
+                                prompt_digest: item_content_digest(i),
+                            })
+                            .collect(),
+                        created_at: created_at.clone(),
+                        phase: PendingSubmitPhase::Pasted,
+                    };
+                    s.pending_pty_submits.push(candidate_submit);
+                    let fits = serialized_state_len(s).is_some_and(|n| n <= MAX_FRAME_BYTES);
+                    let popped = s.pending_pty_submits.pop();
+                    if fits {
+                        break popped;
+                    }
+                    if batch_len == 1 {
+                        break None;
+                    }
+                    batch_len = (batch_len / 2).max(1);
+                };
+                let Some(pending_submit) = maybe_submit else {
+                    return Ok(Phase1Outcome::DeferredCapacity {
+                        pending: s.pending_interactive.len(),
+                    });
+                };
+                deliverable_pairs.truncate(batch_len);
+                let mut seen_parts = HashSet::new();
+                let mut sanitized_parts = Vec::new();
+                let mut deliverable_items = Vec::with_capacity(deliverable_pairs.len());
+                for (item, clean) in deliverable_pairs {
+                    if sanctuary_wire::is_ask_source(&item.source)
+                        || seen_parts.insert(clean.clone())
+                    {
+                        sanitized_parts.push(clean);
+                    }
+                    deliverable_items.push(item);
+                }
                 let claimed_revs: Vec<(String, u64)> = deliverable_items
                     .iter()
                     .map(|i| {
@@ -8810,21 +9071,6 @@ impl Host {
                         (i.id.clone(), rev)
                     })
                     .collect();
-                let pending_submit = PendingPtySubmit {
-                    token,
-                    items: deliverable_items
-                        .iter()
-                        .map(|i| PendingPtySubmitItem {
-                            id: i.id.clone(),
-                            rev: inner.item_revs.get(&i.id).copied().unwrap_or(i.rev),
-                            created_at: i.created_at.clone(),
-                            prompt_digest: item_content_digest(i),
-                        })
-                        .collect(),
-                    created_at: util::now_rfc3339(),
-                    phase: PendingSubmitPhase::Pasted,
-                };
-                prune_stale_pending_submits(s);
                 s.pending_pty_submits.push(pending_submit);
                 let workload_epoch = inner.workload_epoch;
                 let attach_input_seq = inner.attach_input_seq;
@@ -8849,6 +9095,9 @@ impl Host {
                         inner.uncertain_items.insert(id.clone());
                     }
                     inner.last_delivery_error = Some("empty_sanitized_payload".to_owned());
+                }
+                Phase1Outcome::DeferredCapacity { .. } => {
+                    inner.last_delivery_error = Some("state_capacity_exceeded".to_owned());
                 }
                 Phase1Outcome::Claimed(c) => {
                     inner.claim_token_next = inner.claim_token_next.max(c.token.0);
@@ -8876,6 +9125,12 @@ impl Host {
                 self.append_host_log(&format!(
                     "tier2 event=empty_sanitized_payload_preserved count={}",
                     ids.len()
+                ));
+                return Ok(false);
+            }
+            Ok(Phase1Outcome::DeferredCapacity { pending }) => {
+                self.append_host_log(&format!(
+                    "tier2 event=pty_phase1_deferred reason=state_capacity_exceeded pending={pending}"
                 ));
                 return Ok(false);
             }
@@ -9942,6 +10197,203 @@ impl Host {
 
     pub(crate) async fn op_enqueue(&self, req: &Request) -> Result<Vec<i64>, TransportError> {
         self.op_enqueue_with_source(req, "enqueue").await
+    }
+
+    /// Restricted ack-only question admission (`ControlOp::EnqueueAsk`,
+    /// `HS-RSHELL-021`): mints a CSPRNG opaque `ask-<32hex>` correlation ID,
+    /// runs `check_input_guard`, and atomically decides interactive vs headless
+    /// routing + admission inside ONE single `commit_admission_then` transaction
+    /// with zero `<Esc>`/`SIGINT` preemption and zero prompt-dedupe absorption.
+    pub(crate) fn op_enqueue_ask(
+        &self,
+        req: &Request,
+        source: &str,
+    ) -> Result<String, TransportError> {
+        use ring::rand::{SecureRandom, SystemRandom};
+
+        if req.epoch != 0
+            || !req.notice.id.is_empty()
+            || !req.notice.reference.is_empty()
+            || req.notice.urgent
+            || req.notice.interrupt
+            || !req.notice.coalesce_key.is_empty()
+            || req.notice.coalesced_count != 0
+            || req.offset != 0
+            || req.goal.is_some()
+            || req.hook.is_some()
+            || !req.hook_id.is_empty()
+            || req.reminder.is_some()
+            || !req.reminder_id.is_empty()
+            || req.model_ctrl.is_some()
+            || !req.mode.is_empty()
+            || !req.interactive_backend.is_empty()
+            || !req.self_token.is_empty()
+            || !req.reason.is_empty()
+            || req.wait_timeout_ms != 0
+            || req.wait_stream
+            || req.wait_max_items.is_some()
+            || !req.consumer_id.is_empty()
+            || !req.expected_session_id.is_empty()
+            || !req.delivery_id.is_empty()
+            || !req.item_id.is_empty()
+            || req.item_rev != 0
+            || req.attach_rows != 0
+            || req.attach_cols != 0
+            || req.attach_acp_v2
+            || req.require_stop_target_check
+        {
+            return Err(coded("invalid_request"));
+        }
+        if sanctuary_wire::ExecutionId::parse(&req.execution).is_err() {
+            return Err(coded("invalid_execution"));
+        }
+        if req.notice.prompt.len() > MAX_NOTICE_PAYLOAD {
+            return Err(coded("payload_too_large"));
+        }
+        if req.notice.prompt.contains('\0') {
+            return Err(coded("invalid_notice"));
+        }
+        if req.notice.prompt.trim().is_empty() {
+            return Err(coded("empty_prompt"));
+        }
+        if req.execution != self.cfg.execution {
+            return Err(coded("execution_mismatch"));
+        }
+        if !sanctuary_wire::validate_ask_source(source) {
+            return Err(coded("invalid_request"));
+        }
+        let mut entropy = [0u8; 16];
+        SystemRandom::new()
+            .fill(&mut entropy)
+            .map_err(|_| coded("host_unavailable"))?;
+        let correlation_id = format!("ask-{}", hex::encode(entropy));
+        let prompt = req.notice.prompt.clone();
+        self.check_input_guard(source, &prompt)?;
+
+        let canonical_notice = Notice {
+            id: correlation_id.clone(),
+            reference: String::new(),
+            prompt: prompt.clone(),
+            urgent: false,
+            interrupt: false,
+            coalesce_key: String::new(),
+            coalesced_count: 0,
+            preserve_prompt: true,
+        };
+        validate_notice(&canonical_notice).map_err(|_| coded("invalid_notice"))?;
+
+        let adapter = self.cfg.adapter.clone();
+        let now_mono = Instant::now();
+        let now_rfc3339 = util::now_rfc3339();
+        enum AskAdmitted {
+            Interactive { id: String, rev: u64 },
+            Headless,
+        }
+        let admitted = self.commit_admission_then(
+            |inner, s| {
+                if self.is_shutting_down() {
+                    return Err(coded("host_unavailable"));
+                }
+                self.check_external(s, features(s).external_prompt)?;
+                let g = guard_of(s);
+                core::check_not_security_stopped(g).map_err(core_err)?;
+                core::check_not_stop_requested(g).map_err(core_err)?;
+                let route_interactive = s.mode == Some(WireMode::Interactive)
+                    || inner.interactive.is_some()
+                    || !inner.waiters.is_empty();
+                if route_interactive {
+                    if s.pending_interactive
+                        .iter()
+                        .any(|e| e.id == correlation_id)
+                    {
+                        return Err(coded("request_conflict"));
+                    }
+                    let rev = Inner::checked_next_item_rev(s.item_rev_seq, inner.item_rev_next)?;
+                    s.item_rev_seq = rev;
+                    let item = InteractiveQueueItem {
+                        id: correlation_id.clone(),
+                        source: source.to_owned(),
+                        prompt: prompt.clone(),
+                        created_at: now_rfc3339.clone(),
+                        urgent: false,
+                        interrupt: false,
+                        first_pending_at: now_rfc3339.clone(),
+                        rev,
+                        coalesce_key: String::new(),
+                        coalesced_count: 0,
+                        internal_origin: None,
+                        attachments: Vec::new(),
+                    };
+                    let q = s.pending_interactive.make_mut();
+                    q.push(item);
+                    let bytes = interactive_queue_accounting_bytes(q);
+                    if q.len() > MAX_PENDING_ITEMS || bytes > MAX_PENDING_BYTES {
+                        return Err(coded("queue_capacity_exceeded"));
+                    }
+                    prune_stale_pending_submits(s);
+                    Ok(AskAdmitted::Interactive {
+                        id: correlation_id.clone(),
+                        rev,
+                    })
+                } else {
+                    encode_adapter(&adapter, &canonical_notice, &s.selection)?;
+                    let digest =
+                        digest_notice_mode(&s.notice_mode, &canonical_notice, &s.selection);
+                    if s.records
+                        .iter()
+                        .any(|r| r.notice.id == canonical_notice.id)
+                    {
+                        return Err(coded("request_conflict"));
+                    }
+                    let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
+                    let records = s.records.make_mut();
+                    for _ in 0..outcome.evicted_applied {
+                        if records.first().map(|r| r.state) == Some(WireRecordState::Applied) {
+                            records.remove(0);
+                        } else {
+                            return Err(coded("queue_capacity_exceeded"));
+                        }
+                    }
+                    records.push(Record {
+                        notice: canonical_notice.clone(),
+                        digest,
+                        sequence: outcome.assigned_sequence,
+                        state: WireRecordState::Queued,
+                        ask_source: source.to_owned(),
+                        ..Record::default()
+                    });
+                    s.sequence = outcome.state.sequence;
+                    Ok(AskAdmitted::Headless)
+                }
+            },
+            |inner, outcome| {
+                if let AskAdmitted::Interactive { id, rev } = outcome {
+                    inner.item_rev_next = inner.item_rev_next.max(*rev);
+                    inner.item_revs.insert(id.clone(), *rev);
+                    inner
+                        .first_pending_origin
+                        .insert(id.clone(), (now_mono, 0));
+                    if inner.burst_first_at.is_none() {
+                        inner.burst_first_at = Some(now_mono);
+                    }
+                    inner.burst_last_at = Some(now_mono);
+                    inner.prune_tracking();
+                }
+            },
+        )?;
+        match admitted {
+            AskAdmitted::Interactive { .. } => {
+                self.notify_waiters();
+                self.wake.notify_one();
+                if self.is_acp_backend() {
+                    self.push_acp_status_snapshot(None);
+                }
+            }
+            AskAdmitted::Headless => {
+                self.wake.notify_one();
+            }
+        }
+        Ok(correlation_id)
     }
 
     async fn op_enqueue_with_source(
@@ -26878,6 +27330,465 @@ mod tests {
             );
             h_reval.close().await;
         }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir312_native_pty_phase1_bounds_batch_headroom_for_64_asks()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::Builder::new().prefix("pty-ask64-").tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(home.path(), "pty-ask64")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Native;
+        cfg.interactive_delivery = WireInteractiveDelivery::Auto;
+        // Controlled no-echo prompt-restoring child emitting authoritative OSC 7501 idle
+        // after each submitted batch so subsequent prefix flushes establish readiness cleanly.
+        cfg.cmd = Some(
+            "/bin/sh -c 'stty -echo 2>/dev/null || true; printf \"> \\033]7501;state=idle:app=test\\033\\\\\"; while IFS= read -r _; do printf \"\\033[2J\\033[H> \\033]7501;state=idle:app=test\\033\\\\\"; done'"
+                .to_owned(),
+        );
+        cfg.burst_coalesce_idle = Duration::from_millis(1);
+        cfg.burst_coalesce_max = Duration::from_millis(1);
+        crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg.clone(), store, None)?;
+        host.start().await?;
+
+        // 1. Admit EXACTLY 64 short distinct ask items (`<< MAX_PENDING_BYTES`), then pad
+        //    valid durable `reminders` near `MAX_ADMISSION_STATE_BYTES` so a full 64-item
+        //    `PendingPtySubmit` provably exceeds `MAX_FRAME_BYTES`!
+        for idx in 0..MAX_PENDING_ITEMS {
+            host.op_enqueue_ask(
+                &Request {
+                    op: "enqueue.ask".into(),
+                    execution: "pty-ask64".into(),
+                    notice: Notice {
+                        prompt: format!("ask-q-{idx:02}"),
+                        preserve_prompt: true,
+                        ..Notice::default()
+                    },
+                    ..Request::default()
+                },
+                "ask",
+            )?;
+        }
+        assert_eq!(host.snapshot().pending_interactive.len(), MAX_PENDING_ITEMS);
+
+        let cur_len = serialized_state_len(&host.snapshot()).ok_or("cur_len")?;
+        let target_pad = MAX_ADMISSION_STATE_BYTES
+            .saturating_sub(cur_len)
+            .saturating_sub(512);
+        let pad_half = target_pad / 2;
+        host.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                s.reminders = GoSlice::from(vec![
+                    Reminder {
+                        id: "pad-r1".into(),
+                        prompt: "r".repeat(pad_half),
+                        every_seconds: 3600,
+                        enabled: false,
+                        generation: 1,
+                        ..Reminder::default()
+                    },
+                    Reminder {
+                        id: "pad-r2".into(),
+                        prompt: "r".repeat(pad_half),
+                        every_seconds: 3600,
+                        enabled: false,
+                        generation: 1,
+                        ..Reminder::default()
+                    },
+                ]);
+                Ok(())
+            },
+            |_, _| {},
+        )?;
+
+        // Prove non-vacuously that a full 64-item PendingPtySubmit exceeds MAX_FRAME_BYTES!
+        let mut full_preview = host.snapshot();
+        full_preview.pending_pty_submits.push(PendingPtySubmit {
+            token: 1,
+            items: full_preview
+                .pending_interactive
+                .iter()
+                .map(|i| PendingPtySubmitItem {
+                    id: i.id.clone(),
+                    rev: i.rev,
+                    created_at: i.created_at.clone(),
+                    prompt_digest: item_content_digest(i),
+                })
+                .collect(),
+            created_at: util::now_rfc3339(),
+            phase: PendingSubmitPhase::Pasted,
+        });
+        let full_len = serialized_state_len(&full_preview).ok_or("full_len")?;
+        assert!(
+            full_len > MAX_FRAME_BYTES,
+            "full 64-item PendingPtySubmit ({full_len} B) must exceed MAX_FRAME_BYTES ({MAX_FRAME_BYTES} B)"
+        );
+
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        // First flush MUST commit a STRICT PROPER PREFIX (`1 <= delivered < 64`)!
+        let mut first_remaining = MAX_PENDING_ITEMS;
+        for _ in 0..20 {
+            if host.flush_interactive().await? {
+                first_remaining = host.snapshot().pending_interactive.len();
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(
+            first_remaining > 0 && first_remaining < MAX_PENDING_ITEMS,
+            "first Phase-1 flush must deliver a proper prefix of 64 asks, remaining={first_remaining}"
+        );
+
+        // Subsequent flushes MUST drain ALL remaining asks cleanly to 0!
+        for _ in 0..60 {
+            if host.snapshot().pending_interactive.is_empty() {
+                break;
+            }
+            let _ = host.flush_interactive().await?;
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        assert!(
+            host.snapshot().pending_interactive.is_empty(),
+            "all 64 asks must settle across bounded prefixes, still {}",
+            host.snapshot().pending_interactive.len()
+        );
+        host.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir312_native_pty_phase1_single_item_overflow_defers_with_log()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // Isolated structured deferral regression (`P2-1`): when post-admission mandatory
+        // growth leaves zero room for even a 1-item `PendingPtySubmit`, `flush_interactive`
+        // returns `Ok(false)`, retains the queued ask, sets `last_delivery_error`, and logs
+        // `tier2 event=pty_phase1_deferred reason=state_capacity_exceeded pending=1`.
+        let home = tempfile::Builder::new().prefix("pty-defer1-").tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(home.path(), "pty-defer1")?;
+        cfg.mode = WireMode::Interactive;
+        cfg.interactive_backend = WireInteractiveBackend::Native;
+        cfg.interactive_delivery = WireInteractiveDelivery::Auto;
+        cfg.cmd = Some(
+            "/bin/sh -c 'stty -echo 2>/dev/null || true; printf \"> \\033]7501;state=idle:app=test\\033\\\\\"; exec /bin/cat >/dev/null'"
+                .to_owned(),
+        );
+        cfg.burst_coalesce_idle = Duration::from_millis(1);
+        cfg.burst_coalesce_max = Duration::from_millis(1);
+        crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg, store, None)?;
+        host.start().await?;
+
+        host.op_enqueue_ask(
+            &Request {
+                op: "enqueue.ask".into(),
+                execution: "pty-defer1".into(),
+                notice: Notice {
+                    prompt: "ask-overflow-1".into(),
+                    preserve_prompt: true,
+                    ..Notice::default()
+                },
+                ..Request::default()
+            },
+            "ask",
+        )?;
+        let base_len = serialized_state_len(&host.snapshot()).ok_or("base_len")?;
+        let pad_total = MAX_FRAME_BYTES.saturating_sub(base_len).saturating_sub(380);
+        let pad_half = pad_total / 2;
+        host.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                s.reminders = GoSlice::from(vec![
+                    Reminder {
+                        id: "ov-1".into(),
+                        prompt: "a".repeat(pad_half),
+                        every_seconds: 3600,
+                        enabled: false,
+                        generation: 1,
+                        ..Reminder::default()
+                    },
+                    Reminder {
+                        id: "ov-2".into(),
+                        prompt: "b".repeat(pad_half),
+                        every_seconds: 3600,
+                        enabled: false,
+                        generation: 1,
+                        ..Reminder::default()
+                    },
+                ]);
+                Ok(())
+            },
+            |_, _| {},
+        )?;
+        let after_pad = serialized_state_len(&host.snapshot()).ok_or("after_pad")?;
+        let rem_gap = MAX_FRAME_BYTES.saturating_sub(after_pad).saturating_sub(40);
+        host.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                s.reminders.make_mut()[0].prompt.push_str(&"z".repeat(rem_gap));
+                Ok(())
+            },
+            |_, _| {},
+        )?;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let deferred = host.flush_interactive().await?;
+        assert!(!deferred, "1-item overflow must defer without error");
+        assert_eq!(host.snapshot().pending_interactive.len(), 1);
+        assert_eq!(
+            host.lock().last_delivery_error.as_deref(),
+            Some("state_capacity_exceeded")
+        );
+        let hlog = std::fs::read_to_string(host.host_log_path())?;
+        assert!(
+            hlog.contains("tier2 event=pty_phase1_deferred reason=state_capacity_exceeded pending=1"),
+            "expected structured deferral log in host.log: {hlog}"
+        );
+        host.close().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir312_acp_empty_queue_intermediate_identity_and_frozen_boundary_preflight()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = tempfile::Builder::new().prefix("acp-preflight-").tempdir_in("/tmp")?;
+
+        // Helper: pad two disabled reminders on a normalized state so its serialized size
+        // equals `target_bytes` (or within 1 byte when odd) AFTER `Host::new` increments epoch.
+        let pad_reminders_to = |base: &State, target_bytes: usize| -> Result<State, Box<dyn std::error::Error>> {
+            let mut st = base.clone();
+            st.reminders = GoSlice::from(vec![
+                Reminder {
+                    id: "pad-a".into(),
+                    prompt: "a".to_owned(),
+                    every_seconds: 3600,
+                    enabled: false,
+                    generation: 1,
+                    ..Reminder::default()
+                },
+                Reminder {
+                    id: "pad-b".into(),
+                    prompt: "b".to_owned(),
+                    every_seconds: 3600,
+                    enabled: false,
+                    generation: 1,
+                    ..Reminder::default()
+                },
+            ]);
+            let base_sz = serialized_state_len(&st).ok_or("base_sz")?;
+            let add = target_bytes.checked_sub(base_sz).ok_or("target_bytes too small")?;
+            let left = add / 2;
+            let right = add - left;
+            st.reminders.make_mut()[0].prompt = "a".repeat(1 + left);
+            st.reminders.make_mut()[1].prompt = "b".repeat(1 + right);
+            assert_eq!(serialized_state_len(&st), Some(target_bytes));
+            Ok(st)
+        };
+
+        // 1. Empty-queue non-frozen ACP intermediate identity boundary (`P1-4`):
+        //    derive the exact normalized snapshot from a real `Host::new`, pad reminders
+        //    to exact `65,000 B` (`<= 65,536 B` for commit1), and verify that projecting
+        //    the worst-case 6x-escaped 256-byte SID (`1,536 B`) + 64 B start token alone
+        //    crosses `MAX_FRAME_BYTES` -> `Host::start()` refuses BEFORE writing disk!
+        {
+            let mut acp_cfg = HostConfig::for_session(home.path(), "acp-empty-cap")?;
+            acp_cfg.mode = WireMode::Interactive;
+            acp_cfg.interactive_backend = WireInteractiveBackend::Acp;
+            acp_cfg.interactive_delivery = WireInteractiveDelivery::Auto;
+            acp_cfg.cmd = Some("/bin/true".to_owned());
+            acp_cfg.auto_supervisor_hook = false;
+            crate::detach::create_private_dir_tree(&acp_cfg.state_dir)?;
+            let seed = State {
+                version: 1,
+                execution: "acp-empty-cap".into(),
+                adapter: "json-fixture".into(),
+                selection: acp_cfg.selection.clone(),
+                epoch: 2,
+                fence: Some(WireFence::Open),
+                input_state: Some(WireInputState::Idle),
+                access_mode: Some(WireAccessMode::Local),
+                mode: Some(WireMode::Interactive),
+                interactive_backend: Some(WireInteractiveBackend::Acp),
+                interactive_delivery: Some(WireInteractiveDelivery::Auto),
+                ..State::default()
+            };
+            let norm = {
+                let probe_store = SessionStore::open(&acp_cfg.state_dir)?;
+                let probe_host = Host::new(acp_cfg.clone(), probe_store, Some(seed))?;
+                let snap = probe_host.snapshot();
+                probe_host.close().await;
+                snap
+            };
+            let padded_commit1 = pad_reminders_to(&norm, 65_000)?;
+            assert_eq!(serialized_state_len(&padded_commit1), Some(65_000));
+            let mut mid_preview = padded_commit1.clone();
+            mid_preview.acp_session_id = "&".repeat(sanctuary_wire::MAX_ACP_SESSION_ID_BYTES);
+            mid_preview.runner_pid = 9_999_999;
+            mid_preview.runner_started_at = "t".repeat(64);
+            assert!(
+                serialized_state_len(&mid_preview).is_some_and(|n| n > MAX_FRAME_BYTES),
+                "escaped-SID intermediate commit alone must exceed MAX_FRAME_BYTES"
+            );
+            let mut prior = padded_commit1;
+            prior.epoch = 2;
+            {
+                let st = SessionStore::open(&acp_cfg.state_dir)?;
+                st.write(&prior)?;
+            }
+            let acp_before = std::fs::read(acp_cfg.state_dir.join("state.json"))?;
+            let acp_store = SessionStore::open(&acp_cfg.state_dir)?;
+            let acp_host = Host::new(acp_cfg.clone(), acp_store, Some(prior))?;
+            assert_eq!(
+                serialized_state_len(&acp_host.snapshot()),
+                Some(65_000),
+                "normalized commit1 must fit strictly below MAX_FRAME_BYTES"
+            );
+            let acp_err = match acp_host.start().await {
+                Ok(()) => return Err("empty-queue ACP must fail intermediate SID preflight".into()),
+                Err(e) => e,
+            };
+            assert_eq!(acp_err.code(), "state_capacity_exceeded");
+            acp_host.close().await;
+            assert_eq!(
+                std::fs::read(acp_cfg.state_dir.join("state.json"))?,
+                acp_before,
+                "ACP empty-queue preflight refusal must leave prior state.json and epoch untouched"
+            );
+        }
+
+        // 2. Frozen ACP exact 65,533 B -> explicit `input_state=approval` (+4 B = 65,537 B)
+        //    reconciliation boundary (`P1-3`): shared `reconcile_startup_state` refuses BEFORE
+        //    the first `CommitKind::Startup` write!
+        {
+            let mut frz_cfg = HostConfig::for_session(home.path(), "acp-frozen-exact")?;
+            frz_cfg.mode = WireMode::Interactive;
+            frz_cfg.interactive_backend = WireInteractiveBackend::Acp;
+            frz_cfg.interactive_delivery = WireInteractiveDelivery::Auto;
+            frz_cfg.input_state = Some(WireInputState::Approval);
+            frz_cfg.cmd = Some("/bin/true".to_owned());
+            frz_cfg.auto_supervisor_hook = false;
+            crate::detach::create_private_dir_tree(&frz_cfg.state_dir)?;
+            let seed = State {
+                version: 1,
+                execution: "acp-frozen-exact".into(),
+                adapter: "json-fixture".into(),
+                selection: frz_cfg.selection.clone(),
+                epoch: 2,
+                frozen: true,
+                fence: Some(WireFence::Held),
+                input_state: Some(WireInputState::Idle),
+                access_mode: Some(WireAccessMode::Local),
+                mode: Some(WireMode::Interactive),
+                interactive_backend: Some(WireInteractiveBackend::Acp),
+                interactive_delivery: Some(WireInteractiveDelivery::Auto),
+                ..State::default()
+            };
+            let norm = {
+                let probe_store = SessionStore::open(&frz_cfg.state_dir)?;
+                let probe_host = Host::new(frz_cfg.clone(), probe_store, Some(seed))?;
+                let snap = probe_host.snapshot();
+                probe_host.close().await;
+                snap
+            };
+            let padded_commit1 = pad_reminders_to(&norm, MAX_FRAME_BYTES - 3)?;
+            let mut prior = padded_commit1;
+            prior.epoch = 2;
+            {
+                let st = SessionStore::open(&frz_cfg.state_dir)?;
+                st.write(&prior)?;
+            }
+            let frz_before = std::fs::read(frz_cfg.state_dir.join("state.json"))?;
+            let frz_store = SessionStore::open(&frz_cfg.state_dir)?;
+            let frz_host = Host::new(frz_cfg.clone(), frz_store, Some(prior))?;
+            assert_eq!(serialized_state_len(&frz_host.snapshot()), Some(MAX_FRAME_BYTES - 3));
+            let frz_err = match frz_host.start().await {
+                Ok(()) => return Err("frozen ACP 65,533 B + approval (+4 B) must fail preflight".into()),
+                Err(e) => e,
+            };
+            assert_eq!(frz_err.code(), "state_capacity_exceeded");
+            frz_host.close().await;
+            assert_eq!(
+                std::fs::read(frz_cfg.state_dir.join("state.json"))?,
+                frz_before,
+                "frozen ACP reconciliation preflight refusal must preserve prior state.json and epoch"
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir312_fresh_headless_default_idle_startup_and_unhealthy_reconciliation() -> TestResult
+    {
+        use sanctuary_wire::RunnerPlan;
+
+        let home = tempfile::tempdir()?;
+
+        // 1. Fresh headless startup with default CLI fixture input (`Some(WireInputState::Idle)`):
+        //    hypothetical `healthy=false` reconciliation failure in preflight MUST NOT abort
+        //    startup before live runner health is observed.
+        let mut ok_cfg = HostConfig::for_session(home.path(), "hl-fresh-ok")?;
+        ok_cfg.mode = WireMode::Headless;
+        ok_cfg.input_state = Some(WireInputState::Idle);
+        ok_cfg.spawn_runner = false;
+        ok_cfg.auto_supervisor_hook = false;
+        crate::detach::create_private_dir_tree(&ok_cfg.state_dir)?;
+        let ok_runner = RunnerServer::start(RunnerConfig {
+            socket: ok_cfg.runner_socket.clone(),
+            execution: ok_cfg.execution.clone(),
+            plan: None,
+            io_timeout: ok_cfg.io_timeout,
+            stop_signal: ok_cfg.stop_signal.clone(),
+        })
+        .await?;
+        let ok_store = SessionStore::open(&ok_cfg.state_dir)?;
+        let ok_host = Host::new(ok_cfg, ok_store, None)?;
+        ok_host.start().await?;
+        let snap = ok_host.snapshot();
+        assert_eq!(snap.fence, Some(WireFence::Open));
+        assert_eq!(snap.input_state, Some(WireInputState::Idle));
+        ok_host.close().await;
+        ok_runner.shutdown().await;
+
+        // 2. Negative control: when the observed headless runner actually exited (`healthy=false`),
+        //    fresh startup with explicit `Idle` MUST still return the exact `reconciliation_required`
+        //    error during real startup reconciliation.
+        let mut bad_cfg = HostConfig::for_session(home.path(), "hl-fresh-unhealthy")?;
+        bad_cfg.mode = WireMode::Headless;
+        bad_cfg.input_state = Some(WireInputState::Idle);
+        bad_cfg.spawn_runner = false;
+        bad_cfg.auto_supervisor_hook = false;
+        crate::detach::create_private_dir_tree(&bad_cfg.state_dir)?;
+        let bad_runner = RunnerServer::start(RunnerConfig {
+            socket: bad_cfg.runner_socket.clone(),
+            execution: bad_cfg.execution.clone(),
+            plan: Some(RunnerPlan {
+                binary: "/bin/sh".into(),
+                args: vec!["-c".into(), "exit 1".into()].into(),
+                cwd: home.path().display().to_string(),
+                env: GoSlice::default(),
+            }),
+            io_timeout: bad_cfg.io_timeout,
+            stop_signal: bad_cfg.stop_signal.clone(),
+        })
+        .await?;
+        let mut exited_rx = bad_runner.exited();
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(3),
+            crate::util::until_true(&mut exited_rx),
+        )
+        .await;
+        let bad_store = SessionStore::open(&bad_cfg.state_dir)?;
+        let bad_host = Host::new(bad_cfg, bad_store, None)?;
+        let err = match bad_host.start().await {
+            Ok(()) => return Err("unhealthy headless runner with explicit Idle must fail".into()),
+            Err(e) => e,
+        };
+        assert_eq!(err.code(), "reconciliation_required");
+        bad_host.close().await;
+        bad_runner.shutdown().await;
         Ok(())
     }
 }

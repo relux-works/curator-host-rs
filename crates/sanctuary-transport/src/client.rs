@@ -7,10 +7,14 @@ use crate::{
     util::coded,
 };
 use sanctuary_wire::{
-    AttachFrame, MAX_FRAME_BYTES, Request, Response, State, WaitAck, WaitDelivery,
+    AskResponse, AttachFrame, ControlOp, MAX_FRAME_BYTES, Request, Response, State, WaitAck,
+    WaitDelivery,
 };
-use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
+use std::{path::Path, time::Duration};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf},
+    time::Instant,
+};
 
 /// Fallback per-operation I/O timeout when a caller passes `Duration::ZERO`.
 const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -151,6 +155,13 @@ pub(crate) async fn raw_request(
     timeout: Duration,
     line: &[u8],
 ) -> Result<Response, TransportError> {
+    // Reject `enqueue.ask` through generic `Response` APIs so callers can never
+    // silently drop `correlation_id` or synthesize a default `State` (`HS-RSHELL-021`).
+    if let Ok(req) = ipc::decode_request(line)
+        && req.parsed_op() == Some(ControlOp::EnqueueAsk)
+    {
+        return Err(coded("invalid_request"));
+    }
     let timeout = effective_io_timeout(timeout);
     let mut io = connect(endpoint, timeout).await?;
     write_line(&mut io, line, timeout).await?;
@@ -176,6 +187,9 @@ pub(crate) async fn request_same_uid(
     timeout: Duration,
     req: &Request,
 ) -> Result<Response, TransportError> {
+    if req.parsed_op() == Some(ControlOp::EnqueueAsk) {
+        return Err(coded("invalid_request"));
+    }
     let timeout = effective_io_timeout(timeout);
     let mut io = connect_same_uid(endpoint, timeout).await?;
     let line = sanctuary_wire::to_go_json(req)?;
@@ -189,8 +203,225 @@ pub(crate) async fn request(
     timeout: Duration,
     req: &Request,
 ) -> Result<Response, TransportError> {
+    if req.parsed_op() == Some(ControlOp::EnqueueAsk) {
+        return Err(coded("invalid_request"));
+    }
     let line = sanctuary_wire::to_go_json(req)?;
     raw_request(endpoint, timeout, line.as_bytes()).await
+}
+
+async fn connect_with_deadline(
+    endpoint: &ControlEndpoint,
+    deadline: Instant,
+) -> Result<BoxIo, TransportError> {
+    match endpoint {
+        ControlEndpoint::Unix(path) => {
+            Ok(Box::new(ipc::connect_unix_with_deadline(path, deadline).await?))
+        }
+        ControlEndpoint::Tls {
+            addr,
+            identity_path,
+            server_keys,
+        } => Ok(Box::new(
+            crate::tls::connect_with_deadline(addr, identity_path, server_keys, deadline).await?,
+        )),
+    }
+}
+
+async fn ask_on_stream(
+    mut io: BoxIo,
+    raw_line: &[u8],
+    deadline: Instant,
+) -> Result<AskResponse, TransportError> {
+    if deadline <= Instant::now() {
+        return Err(coded("host_request_unknown"));
+    }
+    let write_fut = async {
+        io.write_all(raw_line).await?;
+        io.write_all(b"\n").await?;
+        io.flush().await
+    };
+    match tokio::time::timeout_at(deadline, write_fut).await {
+        Ok(Ok(())) => {}
+        Ok(Err(_)) | Err(_) => return Err(coded("host_request_unknown")),
+    }
+    if deadline <= Instant::now() {
+        return Err(coded("host_response_unknown"));
+    }
+    let mut reader = BufReader::with_capacity(MAX_FRAME_BYTES, io);
+    let frame = match tokio::time::timeout_at(deadline, ipc::read_frame(&mut reader)).await {
+        Ok(Ok(Some(frame))) => frame,
+        Ok(Ok(None)) => return Err(coded("host_response_unknown")),
+        Ok(Err(e)) if e.code() == "frame_too_large" => return Err(e),
+        Ok(Err(_)) | Err(_) => return Err(coded("host_response_unknown")),
+    };
+    sanctuary_wire::decode_ask_response(&frame).map_err(coded)
+}
+
+fn validate_raw_ask_frame(line: &[u8]) -> Result<&[u8], TransportError> {
+    let trimmed = line.strip_suffix(b"\n").unwrap_or(line);
+    if trimmed.contains(&b'\n') {
+        return Err(coded("invalid_frame"));
+    }
+    if trimmed.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err(coded("frame_too_large"));
+    }
+    let req = ipc::decode_request(trimmed)?;
+    if req.parsed_op() != Some(ControlOp::EnqueueAsk) {
+        return Err(coded("invalid_request"));
+    }
+    Ok(trimmed)
+}
+
+/// Sends a typed `enqueue.ask` request over an explicit Unix or pinned TLS
+/// endpoint under ONE absolute deadline with zero `status` pre-flight and
+/// strict object-only `AskResponse` decoding (`HS-RSHELL-021`).
+pub(crate) async fn ask(
+    endpoint: &ControlEndpoint,
+    timeout: Duration,
+    req: &Request,
+) -> Result<AskResponse, TransportError> {
+    let deadline = Instant::now() + effective_io_timeout(timeout);
+    ask_with_deadline(endpoint, deadline, req).await
+}
+
+pub(crate) async fn ask_with_deadline(
+    endpoint: &ControlEndpoint,
+    deadline: Instant,
+    req: &Request,
+) -> Result<AskResponse, TransportError> {
+    if req.parsed_op() != Some(ControlOp::EnqueueAsk) {
+        return Err(coded("invalid_request"));
+    }
+    let line = sanctuary_wire::to_go_json(req)?;
+    if line.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err(coded("frame_too_large"));
+    }
+    let io = connect_with_deadline(endpoint, deadline).await?;
+    ask_on_stream(io, line.as_bytes(), deadline).await
+}
+
+/// Sends a raw validated `enqueue.ask` NDJSON frame over an explicit endpoint,
+/// enforcing duplicate-key rejection on the original bytes and strict
+/// `AskResponse` decoding (`HS-RSHELL-021`).
+pub(crate) async fn raw_ask_request(
+    endpoint: &ControlEndpoint,
+    timeout: Duration,
+    line: &[u8],
+) -> Result<AskResponse, TransportError> {
+    let deadline = Instant::now() + effective_io_timeout(timeout);
+    raw_ask_request_with_deadline(endpoint, deadline, line).await
+}
+
+pub(crate) async fn raw_ask_request_with_deadline(
+    endpoint: &ControlEndpoint,
+    deadline: Instant,
+    line: &[u8],
+) -> Result<AskResponse, TransportError> {
+    let validated = validate_raw_ask_frame(line)?;
+    let io = connect_with_deadline(endpoint, deadline).await?;
+    ask_on_stream(io, validated, deadline).await
+}
+
+async fn resolve_ask_candidates_with_deadline(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    deadline: Instant,
+) -> Result<Vec<std::path::PathBuf>, TransportError> {
+    if deadline <= Instant::now() {
+        return Err(coded("host_unavailable"));
+    }
+    let home = home_dir.map(Path::to_path_buf);
+    let exec = execution.to_owned();
+    match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            if explicit_home {
+                Ok(vec![
+                    sanctuary_store::resolve_session_paths(
+                        home.as_deref(),
+                        &exec,
+                        None,
+                        None,
+                        None,
+                    )?
+                    .host_socket,
+                ])
+            } else {
+                sanctuary_store::candidate_host_sockets(home.as_deref(), &exec)
+            }
+        }),
+    )
+    .await
+    {
+        Ok(Ok(Ok(candidates))) => Ok(candidates),
+        Ok(Ok(Err(e))) => Err(e.into()),
+        Ok(Err(_)) | Err(_) => Err(coded("host_unavailable")),
+    }
+}
+
+/// Resolves the first live candidate Unix socket WITHOUT calling `status` and
+/// executes `enqueue.ask` on that exact connected, peer-verified stream under
+/// ONE shared absolute deadline covering discovery, dial, write, and read
+/// (`HS-RSHELL-021`).
+pub(crate) async fn ask_host_candidates(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    req: &Request,
+    timeout: Duration,
+) -> Result<AskResponse, TransportError> {
+    let deadline = Instant::now() + effective_io_timeout(timeout);
+    ask_host_candidates_with_deadline(home_dir, execution, explicit_home, req, deadline).await
+}
+
+pub(crate) async fn ask_host_candidates_with_deadline(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    req: &Request,
+    deadline: Instant,
+) -> Result<AskResponse, TransportError> {
+    if req.parsed_op() != Some(ControlOp::EnqueueAsk) {
+        return Err(coded("invalid_request"));
+    }
+    let line = sanctuary_wire::to_go_json(req)?;
+    if line.len().saturating_add(1) > MAX_FRAME_BYTES {
+        return Err(coded("frame_too_large"));
+    }
+    let candidates =
+        resolve_ask_candidates_with_deadline(home_dir, execution, explicit_home, deadline).await?;
+    let (_, stream) = ipc::connect_unix_candidates_no_status(&candidates, deadline).await?;
+    ask_on_stream(Box::new(stream), line.as_bytes(), deadline).await
+}
+
+/// Resolves the first live candidate Unix socket WITHOUT calling `status` and
+/// sends a raw validated `enqueue.ask` NDJSON frame under ONE shared absolute
+/// deadline (`HS-RSHELL-021`).
+pub(crate) async fn raw_ask_host_candidates(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    line: &[u8],
+    timeout: Duration,
+) -> Result<AskResponse, TransportError> {
+    let deadline = Instant::now() + effective_io_timeout(timeout);
+    raw_ask_host_candidates_with_deadline(home_dir, execution, explicit_home, line, deadline).await
+}
+
+pub(crate) async fn raw_ask_host_candidates_with_deadline(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    line: &[u8],
+    deadline: Instant,
+) -> Result<AskResponse, TransportError> {
+    let validated = validate_raw_ask_frame(line)?;
+    let candidates =
+        resolve_ask_candidates_with_deadline(home_dir, execution, explicit_home, deadline).await?;
+    let (_, stream) = ipc::connect_unix_candidates_no_status(&candidates, deadline).await?;
+    ask_on_stream(Box::new(stream), validated, deadline).await
 }
 
 /// Two-phase Tier-1 wait: receive a `WaitDelivery`, ACK it, expect `acked`.

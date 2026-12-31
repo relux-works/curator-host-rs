@@ -63,7 +63,8 @@ wire_enum!(WakeEvent, Quiescent, {
     InterventionNeeded => "intervention_needed" | "supervisor_required"
 });
 wire_enum!(ControlOp, Status, {
-    Status => "status", Observe => "observe", Enqueue => "enqueue", Hold => "hold",
+    Status => "status", Observe => "observe", Enqueue => "enqueue",
+    EnqueueAsk => "enqueue.ask", Hold => "hold",
     Release => "release", Stop => "stop", GoalSet => "goal.set", GoalClear => "goal.clear",
     GoalStatus => "goal.status", GoalAdvance => "goal.advance",
     GoalPause => "goal.pause", GoalResume => "goal.resume", SwitchMode => "switch_mode",

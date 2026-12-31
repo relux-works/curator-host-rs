@@ -44,7 +44,7 @@ fn run() -> Result<bool> {
             &dir,
             "CONF-007",
             "CONF-007-rust-shell-interop.json",
-            12,
+            13,
             "SHELL",
         )?
         .vectors;

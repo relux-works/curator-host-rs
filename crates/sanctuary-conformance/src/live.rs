@@ -465,6 +465,7 @@ pub fn run_vector(id: &str, rust: Option<&Path>, go: Option<&Path>) -> Result<St
         "SHELL-V10" => vectors::interop(rust, go).map(str::to_owned),
         "SHELL-V11" => vectors::keyed_coalesce(rust).map(|()| String::new()),
         "SHELL-V12" => vectors::goal_pause_resume(rust).map(|()| String::new()),
+        "SHELL-V13" => vectors::supervisor_guide_and_ask(rust).map(|()| String::new()),
         _ => bail!("unknown live vector {id}"),
     }
 }

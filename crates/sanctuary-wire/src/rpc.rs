@@ -259,6 +259,265 @@ pub struct Response {
     pub tls_host_public_key: Option<String>,
 }
 
+/// Validates a host-generated opaque `enqueue.ask` correlation ID
+/// (`^ask-[0-9a-f]{32}$`, 36 ASCII bytes, `HS-RSHELL-021`).
+#[must_use]
+pub fn validate_ask_correlation_id(id: &str) -> bool {
+    let Some(hex_part) = id.strip_prefix("ask-") else {
+        return false;
+    };
+    hex_part.len() == 32
+        && hex_part
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// True when `source` originates from `ControlOp::EnqueueAsk` (`"ask"` or
+/// `"ask:<principal>"`). Used to preserve multiplicity across queue, PTY,
+/// wait-combined, and unstuck deduplication boundaries (`HS-RSHELL-021`).
+#[must_use]
+pub fn is_ask_source(source: &str) -> bool {
+    source == "ask" || source.starts_with("ask:")
+}
+
+/// Strict validator for persisted ask-origin attribution (`"ask"` or
+/// `"ask:<valid_seat_name>"`).
+#[must_use]
+pub fn validate_ask_source(source: &str) -> bool {
+    source == "ask"
+        || source
+            .strip_prefix("ask:")
+            .is_some_and(crate::valid_seat_name)
+}
+
+/// Closed set of server-emitted wire refusal codes for `ControlOp::EnqueueAsk`
+/// (`HS-RSHELL-021`, `REG-001`). Never emits free-form error details or rule IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AskRefusalCode {
+    AskUnauthorized,
+    PeerRefused,
+    AccessLocked,
+    ExecutionMismatch,
+    InvalidRequest,
+    InvalidExecution,
+    EmptyPrompt,
+    PayloadTooLarge,
+    InvalidNotice,
+    InvalidFrame,
+    FrameTooLarge,
+    InputGuardBlocked,
+    SecurityStopped,
+    SessionStopped,
+    QueueCapacityExceeded,
+    StateCapacityExceeded,
+    AdapterInputRefused,
+    RequestConflict,
+    SequenceExhausted,
+    StateUpdateUnknown,
+    HostUnavailable,
+}
+
+impl AskRefusalCode {
+    pub const ALL: &'static [Self] = &[
+        Self::AskUnauthorized,
+        Self::PeerRefused,
+        Self::AccessLocked,
+        Self::ExecutionMismatch,
+        Self::InvalidRequest,
+        Self::InvalidExecution,
+        Self::EmptyPrompt,
+        Self::PayloadTooLarge,
+        Self::InvalidNotice,
+        Self::InvalidFrame,
+        Self::FrameTooLarge,
+        Self::InputGuardBlocked,
+        Self::SecurityStopped,
+        Self::SessionStopped,
+        Self::QueueCapacityExceeded,
+        Self::StateCapacityExceeded,
+        Self::AdapterInputRefused,
+        Self::RequestConflict,
+        Self::SequenceExhausted,
+        Self::StateUpdateUnknown,
+        Self::HostUnavailable,
+    ];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::AskUnauthorized => "ask_unauthorized",
+            Self::PeerRefused => "peer_refused",
+            Self::AccessLocked => "access_locked",
+            Self::ExecutionMismatch => "execution_mismatch",
+            Self::InvalidRequest => "invalid_request",
+            Self::InvalidExecution => "invalid_execution",
+            Self::EmptyPrompt => "empty_prompt",
+            Self::PayloadTooLarge => "payload_too_large",
+            Self::InvalidNotice => "invalid_notice",
+            Self::InvalidFrame => "invalid_frame",
+            Self::FrameTooLarge => "frame_too_large",
+            Self::InputGuardBlocked => "input_guard_blocked",
+            Self::SecurityStopped => "security_stopped",
+            Self::SessionStopped => "session_stopped",
+            Self::QueueCapacityExceeded => "queue_capacity_exceeded",
+            Self::StateCapacityExceeded => "state_capacity_exceeded",
+            Self::AdapterInputRefused => "adapter_input_refused",
+            Self::RequestConflict => "request_conflict",
+            Self::SequenceExhausted => "sequence_exhausted",
+            Self::StateUpdateUnknown => "state_update_unknown",
+            Self::HostUnavailable => "host_unavailable",
+        }
+    }
+
+    #[must_use]
+    pub fn parse_wire(code: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.as_str() == code)
+    }
+}
+
+/// Restricted ack-only response returned by `ControlOp::EnqueueAsk`
+/// (`HS-RSHELL-021`). Carries strictly `{code, correlation_id}` on success and
+/// `{code}` on refusal — NEVER target `State`, records, hooks, goals, or
+/// pending metadata.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AskResponse {
+    pub code: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub correlation_id: String,
+}
+
+impl AskResponse {
+    pub fn ok(correlation_id: String) -> Result<Self, &'static str> {
+        if !validate_ask_correlation_id(&correlation_id) {
+            return Err("host_response_unknown");
+        }
+        Ok(Self {
+            code: "ok".to_owned(),
+            correlation_id,
+        })
+    }
+
+    #[must_use]
+    pub fn refused(code: AskRefusalCode) -> Self {
+        Self {
+            code: code.as_str().to_owned(),
+            correlation_id: String::new(),
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.code == "ok" {
+            if validate_ask_correlation_id(&self.correlation_id) {
+                Ok(())
+            } else {
+                Err("host_response_unknown")
+            }
+        } else if AskRefusalCode::parse_wire(&self.code).is_some()
+            && self.correlation_id.is_empty()
+        {
+            Ok(())
+        } else {
+            Err("host_response_unknown")
+        }
+    }
+}
+
+const PERMITTED_ASK_TOP_KEYS: &[&str] = &["op", "execution", "epoch", "notice"];
+const PERMITTED_ASK_NOTICE_KEYS: &[&str] = &["id", "reference", "prompt", "preserve_prompt"];
+
+/// Validates the raw JSON object of an inbound `enqueue.ask` request BEFORE
+/// serde defaulting so explicit zero/default-valued unrelated fields (e.g.
+/// `"urgent":false`, `"coalesce_key":""`, `"wait_stream":false`, `"goal":null`)
+/// and nonzero `epoch` fail closed with `"invalid_request"` (`HS-RSHELL-021`).
+pub fn validate_raw_ask_json(raw: &[u8]) -> Result<(), &'static str> {
+    crate::reject_duplicate_json_keys(raw).map_err(|_| "invalid_frame")?;
+    let value: serde_json::Value = serde_json::from_slice(raw).map_err(|_| "invalid_frame")?;
+    let serde_json::Value::Object(map) = value else {
+        return Err("invalid_frame");
+    };
+    if map.get("op").and_then(serde_json::Value::as_str) != Some("enqueue.ask") {
+        return Err("invalid_request");
+    }
+    if let Some(epoch) = map.get("epoch")
+        && epoch.as_u64() != Some(0)
+    {
+        return Err("invalid_request");
+    }
+    if !map
+        .keys()
+        .all(|k| PERMITTED_ASK_TOP_KEYS.contains(&k.as_str()))
+    {
+        return Err("invalid_request");
+    }
+    if let Some(notice) = map.get("notice") {
+        let serde_json::Value::Object(nmap) = notice else {
+            return Err("invalid_frame");
+        };
+        if !nmap
+            .keys()
+            .all(|k| PERMITTED_ASK_NOTICE_KEYS.contains(&k.as_str()))
+        {
+            return Err("invalid_request");
+        }
+    }
+    Ok(())
+}
+
+/// Strictly decodes an `enqueue.ask` response line from wire bytes:
+/// - Rejects duplicate JSON keys and non-object JSON values (arrays/scalars).
+/// - Requires exact key set `{"code","correlation_id"}` on `"ok"` with valid
+///   `^ask-[0-9a-f]{32}$`.
+/// - Requires exact key set `{"code"}` on refusals with a closed
+///   [`AskRefusalCode`] (rejects explicit empty/null `correlation_id`).
+/// - Maps documented down-rev `Response` envelopes with
+///   `code == "unsupported_operation"` and a JSON object `"state"` (forbidding
+///   `correlation_id` and unknown keys) to `Err("ask_unsupported")` without
+///   echoing `"state"`.
+pub fn decode_ask_response(raw: &[u8]) -> Result<AskResponse, &'static str> {
+    const DOWNREV_RESPONSE_KEYS: &[&str] = &[
+        "code",
+        "state",
+        "runner",
+        "wait_delivery",
+        "interrupted_pids",
+        "tls_host_public_key",
+    ];
+    crate::reject_duplicate_json_keys(raw).map_err(|_| "host_response_unknown")?;
+    let value: serde_json::Value =
+        serde_json::from_slice(raw).map_err(|_| "host_response_unknown")?;
+    let serde_json::Value::Object(map) = value else {
+        return Err("host_response_unknown");
+    };
+    let Some(serde_json::Value::String(code)) = map.get("code") else {
+        return Err("host_response_unknown");
+    };
+    if code == "ok" {
+        if map.len() != 2 {
+            return Err("host_response_unknown");
+        }
+        let Some(serde_json::Value::String(cid)) = map.get("correlation_id") else {
+            return Err("host_response_unknown");
+        };
+        return AskResponse::ok(cid.clone());
+    }
+    if map.len() == 1 && AskRefusalCode::parse_wire(code).is_some() {
+        return Ok(AskResponse {
+            code: code.clone(),
+            correlation_id: String::new(),
+        });
+    }
+    if code == "unsupported_operation"
+        && map.get("state").is_some_and(serde_json::Value::is_object)
+        && map
+            .keys()
+            .all(|key| DOWNREV_RESPONSE_KEYS.contains(&key.as_str()))
+    {
+        return Err("ask_unsupported");
+    }
+    Err("host_response_unknown")
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WaitDelivery {

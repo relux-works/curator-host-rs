@@ -1594,7 +1594,52 @@ pub(crate) async fn connect(
     server_keys: &PinnedServerKeys,
     timeout: std::time::Duration,
 ) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, TransportError> {
-    let config = client_config(identity_path, server_keys)?;
+    connect_with_deadline(
+        addr,
+        identity_path,
+        server_keys,
+        tokio::time::Instant::now() + timeout,
+    )
+    .await
+}
+
+/// Dials a remote host over TLS 1.3 against one absolute deadline covering
+/// identity/config preparation, TCP connect, and TLS 1.3 handshake (`HS-RSHELL-021`).
+pub(crate) async fn connect_with_deadline(
+    addr: &str,
+    identity_path: &Path,
+    server_keys: &PinnedServerKeys,
+    deadline: tokio::time::Instant,
+) -> Result<tokio_rustls::client::TlsStream<tokio::net::TcpStream>, TransportError> {
+    if deadline <= tokio::time::Instant::now() {
+        return Err(TransportError::coded(
+            "remote_host_unavailable",
+            "tls connect timeout",
+        ));
+    }
+    let id_path = identity_path.to_path_buf();
+    let keys = server_keys.clone();
+    let config = match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || client_config(&id_path, &keys)),
+    )
+    .await
+    {
+        Ok(Ok(Ok(cfg))) => cfg,
+        Ok(Ok(Err(e))) => return Err(e),
+        Ok(Err(_)) | Err(_) => {
+            return Err(TransportError::coded(
+                "remote_host_unavailable",
+                "tls connect timeout",
+            ));
+        }
+    };
+    if deadline <= tokio::time::Instant::now() {
+        return Err(TransportError::coded(
+            "remote_host_unavailable",
+            "tls connect timeout",
+        ));
+    }
     let connector = tokio_rustls::TlsConnector::from(config);
     let fut = async {
         let tcp = tokio::net::TcpStream::connect(addr).await?;
@@ -1602,7 +1647,7 @@ pub(crate) async fn connect(
         let stream = connector.connect(name, tcp).await?;
         Ok::<_, TransportError>(stream)
     };
-    match tokio::time::timeout(timeout, fut).await {
+    match tokio::time::timeout_at(deadline, fut).await {
         Ok(Ok(stream)) => Ok(stream),
         Ok(Err(e)) => Err(handshake_refusal(&e)
             .unwrap_or_else(|| TransportError::coded("remote_host_unavailable", e.to_string()))),

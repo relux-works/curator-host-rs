@@ -3,7 +3,7 @@
   "suite_id": "CONF-007",
   "governing_spec": "SPEC-011",
   "runner_tool": "TOOL-005",
-  "description": "Thin Rust shell, Go-compat state.json/digest parity, 33-op UDS & TLS 1.3 transport, keyed coalesce-to-latest + ExclusiveConsumer, explicit GoalChain supervision pause/resume, zero FD-leak --detach, soak (>200 seq), and live cross-process / legacy state.json handoff vectors.",
+  "description": "Thin Rust shell, Go-compat state.json/digest parity, 34-op UDS & TLS 1.3 transport, keyed coalesce-to-latest + ExclusiveConsumer, explicit GoalChain supervision pause/resume, supervisor awareness & restricted ack-only enqueue.ask, zero FD-leak --detach, soak (>200 seq), and live cross-process / legacy state.json handoff vectors.",
   "vectors": [
     {
       "id": "SHELL-V01",
@@ -80,14 +80,21 @@
       "rule": "HS-RSHELL-016",
       "kind": "positive",
       "category": "keyed_coalesce_and_exclusive_consumer",
-      "description": "33-op live binary contract: keyed coalesce-to-latest preserving headless sequence, negative keyed ingress refusals, wait_max_items=1, and same-UID consumer.{acquire,reconcile,complete,release}."
+      "description": "34-op live binary contract: keyed coalesce-to-latest preserving headless sequence, negative keyed ingress refusals, wait_max_items=1, and same-UID consumer.{acquire,reconcile,complete,release}."
     },
     {
       "id": "SHELL-V12",
       "rule": "HS-RSHELL-020",
       "kind": "positive",
       "category": "goal_pause_resume_supervision",
-      "description": "33-op live binary contract: explicit goal.pause/goal.resume preserving step/predicate/generation/budget, zero nudges while paused, non-resuming send, restart persistence, fresh idle grace on resume, unchanged exhausted refusal, and F-05 self-token boundary."
+      "description": "34-op live binary contract: explicit goal.pause/goal.resume preserving step/predicate/generation/budget, zero nudges while paused, non-resuming send, restart persistence, fresh idle grace on resume, unchanged exhausted refusal, and F-05 self-token boundary."
+    },
+    {
+      "id": "SHELL-V13",
+      "rule": "HS-RSHELL-021",
+      "kind": "positive",
+      "category": "supervisor_guide_and_restricted_ask",
+      "description": "34-op live binary contract: launch-config-only supervisor display in guide (## Fleet Surroundings) immune to WakeHook mutation/clearing, omitted when unset, and restricted ack-only enqueue.ask (--ask) returning strictly {code, correlation_id} with zero target state disclosure, zero status preflight, nonzero-epoch refusal, and fail-closed flag/locked/down-rev guards."
     }
   ]
 }

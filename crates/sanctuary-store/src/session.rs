@@ -1216,6 +1216,8 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
                     .count()
                     != 1
         })
+        || (!state.supervisor.is_empty()
+            && sanctuary_wire::validate_supervisor(&state.execution, &state.supervisor).is_err())
         || state.records.len() > MAX_RECORDS
     {
         return Err(StoreError::StateCorrupt);
@@ -1287,10 +1289,28 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
                     .internal_origin
                     .as_ref()
                     .is_some_and(|origin| origin.is_valid() && !origin.invalidated));
+        let ask_source_valid = if record.ask_source.is_empty() {
+            true
+        } else {
+            sanctuary_wire::validate_ask_source(&record.ask_source)
+                && sanctuary_wire::validate_ask_correlation_id(&record.notice.id)
+                && !record.notice.prompt.trim().is_empty()
+                && record.notice.reference.is_empty()
+                && !record.notice.urgent
+                && !record.notice.interrupt
+                && record.notice.coalesce_key.is_empty()
+                && record.notice.coalesced_count == 0
+                && record.notice.preserve_prompt
+                && !record.effective_urgent
+                && !record.effective_interrupt
+                && record.internal_origin.is_none()
+                && !record.suppressed
+        };
         if sanctuary_wire::validate_stored_notice(&record.notice).is_err()
             || !effective_flags_valid
             || !origin_valid
             || !suppressed_valid
+            || !ask_source_valid
             || !seen.insert(&record.notice.id)
             || record.sequence == 0
             || (previous != 0 && previous.checked_add(1) != Some(record.sequence))
@@ -1320,6 +1340,23 @@ pub fn validate_state(state: &State) -> Result<(), StoreError> {
                 return Err(StoreError::StateCorrupt);
             }
         } else if sanctuary_wire::CoalesceKey::parse(&item.coalesce_key).is_err() {
+            return Err(StoreError::StateCorrupt);
+        }
+        if sanctuary_wire::is_ask_source(&item.source)
+            && (!sanctuary_wire::validate_ask_source(&item.source)
+                || !sanctuary_wire::validate_ask_correlation_id(&item.id)
+                || item.prompt.len() > sanctuary_wire::MAX_NOTICE_PAYLOAD
+                || item.prompt.contains('\0')
+                || item.prompt.trim().is_empty()
+                || item.urgent
+                || item.interrupt
+                || !item.coalesce_key.is_empty()
+                || item.coalesced_count != 0
+                || item.internal_origin.is_some()
+                || !item.attachments.is_empty()
+                || item.rev == 0
+                || item.rev > state.item_rev_seq)
+        {
             return Err(StoreError::StateCorrupt);
         }
         if !item.attachments.is_empty() {

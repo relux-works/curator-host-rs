@@ -2453,6 +2453,11 @@ pub(crate) fn render_guide(state: Option<&State>, home: &Path, execution: &str) 
             ));
         }
     }
+    let seat = if s.execution.is_empty() { execution } else { &s.execution };
+    if let Some(surroundings) = sanctuary_wire::format_fleet_surroundings(seat, &s.supervisor) {
+        b.push('\n');
+        b.push_str(&surroundings);
+    }
     b.push_str("\n## Delivery\n\n");
     b.push_str("- Tier 1: `curator-host wait` receives queued prompts out-of-band over `host.sock` and must ACK them.\n");
     if s.interactive_delivery == Some(sanctuary_wire::WireInteractiveDelivery::WaitOnly) {

@@ -370,7 +370,7 @@ fn hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed()
     let mut seen_vectors = std::collections::BTreeSet::new();
     let mut saw_live_summary = false;
     let mut saw_v10_mode = false;
-    let expected_total = sanctuary_conformance::core_vectors::VECTOR_COUNT + 12;
+    let expected_total = sanctuary_conformance::core_vectors::VECTOR_COUNT + 13;
     let expected_summary =
         format!("SUMMARY [backend=live] passed={expected_total} failed=0 skipped=0");
     for line in stdout.lines() {
@@ -415,7 +415,7 @@ fn hs_rshell_009_isolated_tmp_live_interop_and_missing_binary_fail_closed()
         let id = format!("CORE-V{idx:02}");
         assert!(seen_vectors.contains(&id), "missing {id}: {stdout}");
     }
-    for idx in 1..=12 {
+    for idx in 1..=13 {
         let id = format!("SHELL-V{idx:02}");
         assert!(seen_vectors.contains(&id), "missing {id}: {stdout}");
     }

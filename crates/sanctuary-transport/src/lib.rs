@@ -247,12 +247,45 @@ impl ControlClient {
         self.timeout
     }
 
+    #[must_use]
+    pub fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     pub async fn request(&self, req: &Request) -> Result<Response, TransportError> {
         client::request(&self.endpoint, self.timeout, req).await
     }
 
     pub async fn raw_request(&self, json_line: &[u8]) -> Result<Response, TransportError> {
         client::raw_request(&self.endpoint, self.timeout, json_line).await
+    }
+
+    pub async fn ask(&self, req: &Request) -> Result<sanctuary_wire::AskResponse, TransportError> {
+        client::ask(&self.endpoint, self.timeout, req).await
+    }
+
+    pub async fn ask_with_deadline(
+        &self,
+        deadline: tokio::time::Instant,
+        req: &Request,
+    ) -> Result<sanctuary_wire::AskResponse, TransportError> {
+        client::ask_with_deadline(&self.endpoint, deadline, req).await
+    }
+
+    pub async fn raw_ask_request(
+        &self,
+        json_line: &[u8],
+    ) -> Result<sanctuary_wire::AskResponse, TransportError> {
+        client::raw_ask_request(&self.endpoint, self.timeout, json_line).await
+    }
+
+    pub async fn raw_ask_request_with_deadline(
+        &self,
+        deadline: tokio::time::Instant,
+        json_line: &[u8],
+    ) -> Result<sanctuary_wire::AskResponse, TransportError> {
+        client::raw_ask_request_with_deadline(&self.endpoint, deadline, json_line).await
     }
 
     pub async fn wait(&self, execution: &str, timeout: Duration) -> Result<WaitResult, TransportError> {
@@ -619,6 +652,54 @@ pub struct UpSeatResult {
 
 pub async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, TransportError> {
     ops::run_up(opts).await
+}
+
+pub async fn ask_host_candidates(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    req: &Request,
+    timeout: Duration,
+) -> Result<sanctuary_wire::AskResponse, TransportError> {
+    client::ask_host_candidates(home_dir, execution, explicit_home, req, timeout).await
+}
+
+pub async fn ask_host_candidates_with_deadline(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    req: &Request,
+    deadline: tokio::time::Instant,
+) -> Result<sanctuary_wire::AskResponse, TransportError> {
+    client::ask_host_candidates_with_deadline(home_dir, execution, explicit_home, req, deadline)
+        .await
+}
+
+pub async fn raw_ask_host_candidates(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    json_line: &[u8],
+    timeout: Duration,
+) -> Result<sanctuary_wire::AskResponse, TransportError> {
+    client::raw_ask_host_candidates(home_dir, execution, explicit_home, json_line, timeout).await
+}
+
+pub async fn raw_ask_host_candidates_with_deadline(
+    home_dir: Option<&Path>,
+    execution: &str,
+    explicit_home: bool,
+    json_line: &[u8],
+    deadline: tokio::time::Instant,
+) -> Result<sanctuary_wire::AskResponse, TransportError> {
+    client::raw_ask_host_candidates_with_deadline(
+        home_dir,
+        execution,
+        explicit_home,
+        json_line,
+        deadline,
+    )
+    .await
 }
 
 pub fn render_guide(state: Option<&State>, home_dir: &Path, execution: &str) -> String {

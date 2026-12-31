@@ -317,11 +317,26 @@ impl VerifiedPeer {
             _ => None,
         }
     }
+
+    /// True when the peer is either a same-UID local Unix client (`uid == host_euid`)
+    /// or an authenticated mutual-TLS 1.3 client (`authorized_keys`). Cross-UID
+    /// Unix peers return `false` (`HS-RSHELL-021` Stage-0 fail-closed boundary).
+    pub(crate) fn is_same_uid_or_tls(self, host_euid: u32) -> bool {
+        match self {
+            Self::Unix { uid, .. } => uid == host_euid,
+            Self::Tls { .. } => true,
+        }
+    }
 }
 
 impl AuthenticatedIo {
     pub(crate) fn into_parts(self) -> (BoxIo, VerifiedPeer) {
         (self.io, self.peer)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_test_parts(io: BoxIo, peer: VerifiedPeer) -> Self {
+        Self { io, peer }
     }
 
     pub(crate) async fn accept_tls(
@@ -446,6 +461,54 @@ pub(crate) fn verify_client_peer_same_uid(stream: &UnixStream) -> Result<(), Tra
     Ok(())
 }
 
+/// Deadline-bounded client anti-squatting check (`HS-RSHELL-021`): same-UID
+/// fast-paths in nanoseconds via `peer_cred()`; cross-UID metadata and group
+/// lookups execute inside `spawn_blocking` bounded by `deadline`.
+pub(crate) async fn verify_client_peer_with_deadline(
+    path: &Path,
+    stream: &UnixStream,
+    deadline: tokio::time::Instant,
+) -> Result<(), TransportError> {
+    if deadline <= tokio::time::Instant::now() {
+        return Err(TransportError::coded("host_unavailable", "connect timeout"));
+    }
+    let refused = || coded("host_peer_refused");
+    let cred = stream.peer_cred().map_err(|_| refused())?;
+    let peer_uid = cred.uid();
+    let peer_gid = cred.gid();
+    let self_uid = getuid().as_raw();
+    if peer_uid == self_uid {
+        return Ok(());
+    }
+    let path_owned = path.to_path_buf();
+    match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || {
+            let info = fs::symlink_metadata(&path_owned).map_err(|_| refused())?;
+            let parent = path_owned.parent().ok_or_else(refused)?;
+            let parent_info = fs::symlink_metadata(parent).map_err(|_| refused())?;
+            authorize_client_peer_meta(
+                self_uid,
+                peer_uid,
+                peer_gid,
+                info.file_type().is_socket(),
+                info.permissions().mode(),
+                info.uid(),
+                info.gid(),
+                parent_info.is_dir(),
+                parent_info.permissions().mode(),
+                self_in_group,
+                uid_in_group,
+            )
+        }),
+    )
+    .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(_)) | Err(_) => Err(TransportError::coded("host_unavailable", "connect timeout")),
+    }
+}
+
 /// Dials a host socket and applies the anti-squatting check.
 pub(crate) async fn connect_unix(path: &Path, timeout: Duration) -> Result<UnixStream, TransportError> {
     let socket = SocketPath::parse(path)?;
@@ -457,6 +520,113 @@ pub(crate) async fn connect_unix(path: &Path, timeout: Duration) -> Result<UnixS
     };
     verify_client_peer(path, &stream)?;
     Ok(stream)
+}
+
+/// Dials a host socket against an absolute deadline (never defaulting an
+/// exhausted remainder to a fresh 5s window) and applies anti-squatting checks.
+pub(crate) async fn connect_unix_with_deadline(
+    path: &Path,
+    deadline: tokio::time::Instant,
+) -> Result<UnixStream, TransportError> {
+    if deadline <= tokio::time::Instant::now() {
+        return Err(TransportError::coded("host_unavailable", "connect timeout"));
+    }
+    let socket = SocketPath::parse(path)?;
+    let sock_path = socket.as_path().to_path_buf();
+    let meta_path = sock_path.clone();
+    let info = match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || fs::symlink_metadata(&meta_path)),
+    )
+    .await
+    {
+        Ok(Ok(Ok(info))) => info,
+        Ok(Ok(Err(e))) if e.kind() == ErrorKind::NotFound => {
+            return Err(TransportError::coded(
+                "host_unavailable",
+                "host socket does not exist",
+            ));
+        }
+        Ok(Ok(Err(e))) => return Err(e.into()),
+        Ok(Err(_)) | Err(_) => {
+            return Err(TransportError::coded("host_unavailable", "connect timeout"));
+        }
+    };
+    if !info.file_type().is_socket() {
+        return Err(TransportError::coded(
+            "invalid_socket_path",
+            "socket path is occupied by a non-socket file",
+        ));
+    }
+    if deadline <= tokio::time::Instant::now() {
+        return Err(TransportError::coded("host_unavailable", "connect timeout"));
+    }
+    let stream = match tokio::time::timeout_at(deadline, UnixStream::connect(&sock_path)).await {
+        Ok(Ok(stream)) => stream,
+        Ok(Err(e)) => return Err(TransportError::coded("host_unavailable", e.to_string())),
+        Err(_) => return Err(TransportError::coded("host_unavailable", "connect timeout")),
+    };
+    verify_client_peer_with_deadline(&sock_path, &stream, deadline).await?;
+    Ok(stream)
+}
+
+/// Connects to the first live, anti-squatting-verified Unix socket candidate
+/// WITHOUT sending any `status` RPC (`HS-RSHELL-021`). Skips only confirmed
+/// absent (`ENOENT`) or stale (`ECONNREFUSED`) candidates; fails closed
+/// immediately on non-socket paths, permission errors, deadline exhaustion, or
+/// peer-verification refusal (`host_peer_refused`).
+pub(crate) async fn connect_unix_candidates_no_status(
+    candidates: &[std::path::PathBuf],
+    deadline: tokio::time::Instant,
+) -> Result<(std::path::PathBuf, UnixStream), TransportError> {
+    let mut unavailable: Vec<(std::path::PathBuf, SocketProbe)> = Vec::new();
+    for candidate in candidates {
+        if deadline <= tokio::time::Instant::now() {
+            return Err(TransportError::coded("host_unavailable", "connect timeout"));
+        }
+        let meta_path = candidate.clone();
+        let info = match tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || fs::symlink_metadata(&meta_path)),
+        )
+        .await
+        {
+            Ok(Ok(Ok(info))) => info,
+            Ok(Ok(Err(e))) if e.kind() == ErrorKind::NotFound => {
+                unavailable.push((candidate.clone(), SocketProbe::Absent));
+                continue;
+            }
+            Ok(Ok(Err(e))) => return Err(e.into()),
+            Ok(Err(_)) | Err(_) => {
+                return Err(TransportError::coded("host_unavailable", "connect timeout"));
+            }
+        };
+        let socket = SocketPath::parse(candidate)?;
+        let path = socket.as_path();
+        if !info.file_type().is_socket() {
+            return Err(TransportError::coded(
+                "invalid_socket_path",
+                "socket path is occupied by a non-socket file",
+            ));
+        }
+        if deadline <= tokio::time::Instant::now() {
+            return Err(TransportError::coded("host_unavailable", "connect timeout"));
+        }
+        let stream = match tokio::time::timeout_at(deadline, UnixStream::connect(path)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(e))
+                if e.kind() == ErrorKind::ConnectionRefused || e.kind() == ErrorKind::NotFound =>
+            {
+                unavailable.push((candidate.clone(), SocketProbe::Stale));
+                continue;
+            }
+            Ok(Err(e)) => return Err(TransportError::coded("host_unavailable", e.to_string())),
+            Err(_) => return Err(TransportError::coded("host_unavailable", "connect timeout")),
+        };
+        verify_client_peer_with_deadline(path, &stream, deadline).await?;
+        return Ok((candidate.clone(), stream));
+    }
+    Err(format_unavailable_candidates(&unavailable))
 }
 
 /// Dials a local host socket requiring strict same-UID peer identity.

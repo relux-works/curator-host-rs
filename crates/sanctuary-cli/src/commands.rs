@@ -15,8 +15,13 @@ use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+
+#[cfg(test)]
+static TEST_ASK_PREP_DELAY_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 const COMMON: &str = "home execution session socket timeout";
 const REMOTE: &str = "home execution session socket timeout remote identity server-key known-hosts";
@@ -83,6 +88,34 @@ pub(crate) fn client(f: &Flags, duration: Duration) -> Result<ControlClient> {
         }
     };
     store::validate_socket_path(&socket).map_err(|e| CliError::args(e.to_string()))?;
+    Ok(ControlClient::unix(socket, duration))
+}
+pub(crate) fn client_for_ask(f: &Flags, duration: Duration) -> Result<ControlClient> {
+    #[cfg(test)]
+    {
+        let delay_ms = TEST_ASK_PREP_DELAY_MS.load(Ordering::Acquire);
+        if delay_ms > 0 {
+            std::thread::sleep(Duration::from_millis(delay_ms));
+        }
+    }
+    if let Some(remote) = f.optional("remote") {
+        let identity = f
+            .optional("identity")
+            .ok_or_else(|| CliError::args("identity_required"))?;
+        let source = transport::ServerPinSource {
+            server_key: f.get("server-key").map(str::to_owned),
+            known_hosts: f.get("known-hosts").map(PathBuf::from),
+            home: home(f),
+        };
+        let pins = transport::resolve_server_pins(&source, &remote)
+            .map_err(|e| CliError::args(e.code()))?;
+        return Ok(ControlClient::tls(remote, identity, pins, duration));
+    }
+    let socket = f
+        .optional("socket")
+        .map(PathBuf::from)
+        .ok_or_else(|| CliError::args("invalid_request"))?;
+    store::validate_socket_path(&socket).map_err(|e| CliError::args(e.as_code()))?;
     Ok(ControlClient::unix(socket, duration))
 }
 fn response_exit(response: &Response) -> u8 {
@@ -160,6 +193,14 @@ fn parse(args: &[String], strings: &str, booleans: &str) -> Result<Flags> {
     Ok(flags)
 }
 pub async fn run(args: &[String]) -> Result<u8> {
+    let bounded = AtomicBool::new(false);
+    run_with_teardown_flag(args, &bounded).await
+}
+
+pub(crate) async fn run_with_teardown_flag(
+    args: &[String],
+    bounded_teardown: &AtomicBool,
+) -> Result<u8> {
     let (command, args) = subcommand(args)?;
     let default_exec = crate::help::default_execution_label();
     if let Some(usage) = crate::help::try_command_help(command, args, &default_exec) {
@@ -198,12 +239,11 @@ pub async fn run(args: &[String]) -> Result<u8> {
         "drain" => drain(args).await,
         "exec-loop" => exec_loop_cmd(args).await,
         "request" => {
-            let f = parse(args, "socket timeout", "")?;
+            let f = parse(args, "home socket timeout", "")?;
             let timeout = timeout(&f, "0", false)?;
             if timeout > Duration::from_secs(60) {
                 return Err(CliError::args("invalid_timeout"));
             }
-            let client = client(&f, timeout)?;
             let mut raw = Vec::new();
             std::io::stdin()
                 .take(MAX_FRAME_BYTES as u64 + 1)
@@ -211,8 +251,47 @@ pub async fn run(args: &[String]) -> Result<u8> {
             if raw.len() > MAX_FRAME_BYTES {
                 return Err(CliError::args("frame_too_large"));
             }
-            let _: Request =
+            reject_duplicate_json_keys(&raw).map_err(|_| CliError::args("invalid_frame"))?;
+            let req: Request =
                 serde_json::from_slice(&raw).map_err(|_| CliError::args("invalid_frame"))?;
+            if req.parsed_op() == Some(ControlOp::EnqueueAsk) {
+                bounded_teardown.store(true, Ordering::Release);
+                let deadline = tokio::time::Instant::now() + timeout;
+                let response = if f.optional("socket").is_some() {
+                    let f_clone = f.clone();
+                    let client = match tokio::time::timeout_at(
+                        deadline,
+                        tokio::task::spawn_blocking(move || client_for_ask(&f_clone, timeout)),
+                    )
+                    .await
+                    {
+                        Ok(Ok(Ok(c))) => c,
+                        Ok(Ok(Err(e))) => return Err(e),
+                        Ok(Err(_)) | Err(_) => return Err(CliError::runtime("host_unavailable")),
+                    };
+                    client
+                        .raw_ask_request_with_deadline(deadline, &raw)
+                        .await
+                        .map_err(|e| CliError::runtime(e.code()))?
+                } else {
+                    if ExecutionId::parse(&req.execution).is_err() {
+                        return Err(CliError::args("invalid_execution"));
+                    }
+                    let resolved_home = resolve_home_with_deadline(&f, deadline).await?;
+                    transport::raw_ask_host_candidates_with_deadline(
+                        Some(&resolved_home),
+                        &req.execution,
+                        f.has("home"),
+                        &raw,
+                        deadline,
+                    )
+                    .await
+                    .map_err(|e| CliError::runtime(e.code()))?
+                };
+                emit(&response)?;
+                return Ok(u8::from(response.code != "ok"));
+            }
+            let client = client(&f, timeout)?;
             let response = client.raw_request(&raw).await?;
             emit(&response)?;
             Ok(response_exit(&response))
@@ -241,7 +320,9 @@ pub async fn run(args: &[String]) -> Result<u8> {
         }
         "freeze" | "unfreeze" => freeze(command, args).await,
         "status" | "observe" | "enqueue" | "send" | "hold" | "release" | "stop"
-        | "switch-mode" | "goal" | "hooks" | "reminders" | "model" => rpc(command, args).await,
+        | "switch-mode" | "goal" | "hooks" | "reminders" | "model" => {
+            rpc(command, args, bounded_teardown).await
+        }
         "version" | "--version" | "-version" | "-V" => {
             println!("curator-host {}", env!("CARGO_PKG_VERSION"));
             Ok(0)
@@ -471,6 +552,10 @@ pub(crate) fn render_guide(state: Option<&State>, execution: &str) -> String {
     }
     if access == WireAccessMode::Locked {
         text.push_str("External attach, prompts, and goals are locked; use the injected self-token for authorized self goals.\n");
+    }
+    if let Some(surroundings) = format_fleet_surroundings(execution, &s.supervisor) {
+        text.push('\n');
+        text.push_str(&surroundings);
     }
     text.push_str("\nCommands: start serve up list doctor guide status inspect features wait drain exec-loop enqueue send observe hold release stop request rules goal hooks reminders model freeze unfreeze switch-mode attach tls-fingerprint version\nRemote: --remote HOST:PORT --identity KEY pins the host key via --server-key KEY|FILE or known_hosts (`tls-fingerprint` prints it).\nGoal: set --objective TEXT [--step 'objective::check-command'], status, advance/complete, pause [--reason TEXT], resume, clear.\nHooks: add/subscribe-supervisor, list, remove --id ID, clear. Default events: intervention_needed,goal_stalled,goal_completed.\nReminders: add --prompt TEXT (--every 30m | --after 1h | --on goal_step), list, remove, clear.\nFeatures: list, get KEY, set KEY VALUE. Attach detach chord: ctrl-] d; send the prefix twice for a literal byte.\n");
     if let Some(goal) = &s.goal {
@@ -1113,7 +1198,7 @@ pub(crate) fn rpc_request_with_stdin(
         ("observe", _) => ("offset", "", "observe"),
         ("enqueue" | "send", _) => (
             "id ref prompt coalesce-key",
-            "urgent interrupt prompt-stdin",
+            "ask urgent interrupt prompt-stdin",
             "enqueue",
         ),
         ("hold", _) => ("", "", "hold"),
@@ -1168,57 +1253,107 @@ pub(crate) fn rpc_request_with_stdin(
     }
     match op {
         "enqueue" => {
-            let coalesce_key = f.string("coalesce-key");
-            let keyed = !coalesce_key.is_empty();
-            if keyed {
-                CoalesceKey::parse(&coalesce_key).map_err(CliError::args)?;
-                if f.optional("id").is_some() {
-                    return Err(CliError::args("conflicting_id_and_coalesce_key"));
+            if f.boolean("ask", false) {
+                if f.has("urgent")
+                    || f.has("interrupt")
+                    || f.has("coalesce-key")
+                    || f.has("id")
+                    || f.has("ref")
+                {
+                    return Err(CliError::args("invalid_request"));
                 }
+                // `--ask` requires explicit `--execution` (or canonical `--session`
+                // alias) and NEVER defaults to caller's `$CURATOR_HOST_EXECUTION`.
+                let target = if f.has("execution") {
+                    f.string("execution")
+                } else {
+                    String::new()
+                };
+                if target.is_empty() {
+                    return Err(CliError::args("invalid_request"));
+                }
+                ExecutionId::parse(&target).map_err(CliError::args)?;
+                let prompt = if f.boolean("prompt-stdin", false) {
+                    if f.has("prompt") {
+                        return Err(CliError::args("conflicting_prompt_input"));
+                    }
+                    read_prompt_stdin(stdin)?
+                } else {
+                    if !f.has("prompt") {
+                        return Err(CliError::args("empty_prompt"));
+                    }
+                    let raw = f.string("prompt");
+                    if raw.len() > MAX_NOTICE_PAYLOAD {
+                        return Err(CliError::args("payload_too_large"));
+                    }
+                    if raw.contains('\0') {
+                        return Err(CliError::args("invalid_notice"));
+                    }
+                    if raw.trim().is_empty() {
+                        return Err(CliError::args("empty_prompt"));
+                    }
+                    raw
+                };
+                req.op = "enqueue.ask".into();
+                req.execution = target;
+                req.notice = Notice {
+                    prompt,
+                    preserve_prompt: true,
+                    ..Default::default()
+                };
+            } else {
+                let coalesce_key = f.string("coalesce-key");
+                let keyed = !coalesce_key.is_empty();
+                if keyed {
+                    CoalesceKey::parse(&coalesce_key).map_err(CliError::args)?;
+                    if f.optional("id").is_some() {
+                        return Err(CliError::args("conflicting_id_and_coalesce_key"));
+                    }
+                }
+                let prompt_stdin = f.boolean("prompt-stdin", false);
+                let (prompt, reference, preserve_prompt) = if prompt_stdin {
+                    if f.has("prompt") || f.has("ref") {
+                        return Err(CliError::args("conflicting_prompt_input"));
+                    }
+                    (read_prompt_stdin(stdin)?, String::new(), true)
+                } else {
+                    let prompt = f.string("prompt");
+                    let reference = f.string("ref");
+                    if keyed && !prompt.is_empty() && !reference.is_empty() {
+                        return Err(CliError::args("conflicting_prompt_input"));
+                    }
+                    (prompt, reference, false)
+                };
+                let id = if keyed {
+                    String::new()
+                } else {
+                    f.optional("id").unwrap_or_else(|| {
+                        format!(
+                            "msg-{}",
+                            SystemTime::now()
+                                .duration_since(UNIX_EPOCH)
+                                .unwrap_or_default()
+                                .as_nanos()
+                        )
+                    })
+                };
+                let interrupt = f.boolean("interrupt", false);
+                let urgent = if keyed {
+                    f.boolean("urgent", false)
+                } else {
+                    f.boolean("urgent", false) || interrupt
+                };
+                req.notice = Notice {
+                    id,
+                    reference,
+                    prompt,
+                    urgent,
+                    interrupt,
+                    coalesce_key,
+                    coalesced_count: 0,
+                    preserve_prompt,
+                };
             }
-            let prompt_stdin = f.boolean("prompt-stdin", false);
-            let (prompt, reference, preserve_prompt) = if prompt_stdin {
-                if f.has("prompt") || f.has("ref") {
-                    return Err(CliError::args("conflicting_prompt_input"));
-                }
-                (read_prompt_stdin(stdin)?, String::new(), true)
-            } else {
-                let prompt = f.string("prompt");
-                let reference = f.string("ref");
-                if keyed && !prompt.is_empty() && !reference.is_empty() {
-                    return Err(CliError::args("conflicting_prompt_input"));
-                }
-                (prompt, reference, false)
-            };
-            let id = if keyed {
-                String::new()
-            } else {
-                f.optional("id").unwrap_or_else(|| {
-                    format!(
-                        "msg-{}",
-                        SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_nanos()
-                    )
-                })
-            };
-            let interrupt = f.boolean("interrupt", false);
-            let urgent = if keyed {
-                f.boolean("urgent", false)
-            } else {
-                f.boolean("urgent", false) || interrupt
-            };
-            req.notice = Notice {
-                id,
-                reference,
-                prompt,
-                urgent,
-                interrupt,
-                coalesce_key,
-                coalesced_count: 0,
-                preserve_prompt,
-            };
         }
         "observe" => {
             req.offset = f.number("offset", 0)?;
@@ -1326,11 +1461,82 @@ pub(crate) fn rpc_request_with_stdin(
     }
     Ok((f, req))
 }
-async fn rpc(command: &str, args: &[String]) -> Result<u8> {
+async fn resolve_home_with_deadline(
+    f: &Flags,
+    deadline: tokio::time::Instant,
+) -> Result<PathBuf> {
+    if let Some(explicit) = f.optional("home") {
+        if deadline <= tokio::time::Instant::now() {
+            return Err(CliError::runtime("host_unavailable"));
+        }
+        return Ok(PathBuf::from(explicit));
+    }
+    if deadline <= tokio::time::Instant::now() {
+        return Err(CliError::runtime("host_unavailable"));
+    }
+    match tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(store::default_home_dir),
+    )
+    .await
+    {
+        Ok(Ok(dir)) => Ok(dir),
+        Ok(Err(_)) | Err(_) => Err(CliError::runtime("host_unavailable")),
+    }
+}
+
+async fn rpc_ask(f: &Flags, req: &Request, timeout: Duration) -> Result<u8> {
+    // Restricted ack-only path (`HS-RSHELL-021`): NEVER invokes `status` or
+    // `probe_host_socket`, NEVER falls back to privileged `enqueue`, propagates
+    // ONE absolute `deadline` across home resolution, pin/socket preparation,
+    // candidate discovery, peer verification, dial, handshake, write, and read,
+    // and emits strictly `{code, correlation_id}` or code-only stderr on failure.
+    let deadline = tokio::time::Instant::now() + timeout;
+    let response = if f.optional("remote").is_some() || f.optional("socket").is_some() {
+        let f_clone = f.clone();
+        let timeout_code = if f.optional("remote").is_some() {
+            "remote_host_unavailable"
+        } else {
+            "host_unavailable"
+        };
+        let client = match tokio::time::timeout_at(
+            deadline,
+            tokio::task::spawn_blocking(move || client_for_ask(&f_clone, timeout)),
+        )
+        .await
+        {
+            Ok(Ok(Ok(c))) => c,
+            Ok(Ok(Err(e))) => return Err(e),
+            Ok(Err(_)) | Err(_) => return Err(CliError::runtime(timeout_code)),
+        };
+        client
+            .ask_with_deadline(deadline, req)
+            .await
+            .map_err(|e| CliError::runtime(e.code()))?
+    } else {
+        let resolved_home = resolve_home_with_deadline(f, deadline).await?;
+        transport::ask_host_candidates_with_deadline(
+            Some(&resolved_home),
+            &req.execution,
+            f.has("home"),
+            req,
+            deadline,
+        )
+        .await
+        .map_err(|e| CliError::runtime(e.code()))?
+    };
+    emit(&response)?;
+    Ok(u8::from(response.code != "ok"))
+}
+async fn rpc(command: &str, args: &[String], bounded_teardown: &AtomicBool) -> Result<u8> {
     let (f, mut req) = rpc_request(command, args)?;
     let timeout = timeout(&f, "5s", false)?;
     if timeout > Duration::from_secs(60) {
         return Err(CliError::args("invalid_timeout"));
+    }
+    if req.op == "enqueue.ask" {
+        bounded_teardown.store(true, Ordering::Release);
+        return rpc_ask(&f, &req, timeout).await;
     }
     let (client, cached_status) = resolve_client_and_status(&f, timeout).await?;
     if !matches!(req.op.as_str(), "status" | "observe") {

@@ -189,6 +189,10 @@ pub struct Record {
     pub internal_origin: Option<InternalNoticeOrigin>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub suppressed: bool,
+    /// Authenticated origin for `enqueue.ask` headless records (`"ask"`).
+    /// Omitted when empty; never included in Go `Notice` digest (`HS-RSHELL-021`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ask_source: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -328,6 +332,10 @@ pub struct State {
     pub coalesced_total: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclusive_consumer: Option<ExclusiveConsumer>,
+    /// Effective launch-configured supervisor seat name (`HS-RSHELL-021`).
+    /// Omitted when unset for byte-exact backward compatibility.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub supervisor: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

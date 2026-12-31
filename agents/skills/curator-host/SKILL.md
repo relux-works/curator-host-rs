@@ -17,7 +17,8 @@ Every session dynamically describes its active access policy (`locked`, `local`,
 curator-host guide
 ```
 
-- Always run `curator-host guide` at session start and follow its output strictly:
+- Always run `curator-host guide` at session start (and after context compaction) and follow its output strictly:
+  - When a seat has an authorized supervisor configured in launch config, `guide` prints a `## Fleet Surroundings` block naming `Me`, `Supervisor`, and direct escalation guidance (`curator-host enqueue --ask --execution <supervisor> --prompt-stdin`). Ask your supervisor directly when blocked on architecture, blockers, or cross-team seams.
   - If **Agent Self-Goals** are `ENABLED`, use `curator-host goal set --step "<step1>" --step "<step2>"`, `curator-host goal pause [--reason "<text>"]` / `goal resume`, and `curator-host goal advance` (or `complete`) to drive multi-step work to completion.
   - `curator-host goal status`, `goal advance`, `goal complete`, `goal pause`, and `goal resume` return compact goal JSON (`code`, `execution`, `goal`) omitting session `records`; use `status` or `inspect` for the full state envelope.
   - `goal pause` explicitly suspends automatic goal nudges while preserving the active step, predicate, generation, and remaining nudge budget across restarts and `freeze`/`unfreeze`. Arbitrary `send` never auto-resumes a paused goal, and `goal resume` starts a fresh idle grace period. `exhausted` chains remain terminal (`goal_not_active`).
@@ -30,6 +31,7 @@ curator-host wait --execution <id> --timeout 30m --format json [--stream]
 curator-host drain --execution <id> --format json
 curator-host exec-loop --execution <id> --state-dir <dir> [--turn-timeout 90s] -- <cmd> [args...]
 curator-host send --execution <id> (--prompt "<text>" | --prompt-stdin) [--coalesce-key <key>] [--urgent] [--interrupt]
+curator-host enqueue --ask --execution <target> (--prompt "<text>" | --prompt-stdin)
 curator-host switch-mode --execution <id> --mode interactive [--interactive-backend native|tmux]
 curator-host attach --execution <id> [--detach-key "ctrl-] d"]
 curator-host rules list | add | test
@@ -37,6 +39,7 @@ curator-host rules list | add | test
 
 - **Tier 1 Reactive Wait & Drain (`wait` / `drain` / `exec-loop`)**: Receives notices out-of-band over `host.sock` with two-phase atomic ACK (`0` delivered, `124` timeout, `1` host error, `2` invalid arguments). Use `exec-loop` on `interactive_delivery=wait_only` sessions for stateless single-item durable execution (`inflight-notice.json`, `exclusive_consumer` lease, bounded retries, dead-letter escalation).
 - **Tier 2 Atomic Paste**: When `interactive_delivery=auto` and no `wait` subscriber is connected, interactive delivery uses the empty-input draft guard (deferred during attached human input cooldown) before bracketed paste.
+- **Restricted Ack-Only Ask (`enqueue --ask`)**: Enqueues a non-preempting question to an explicit `--execution <target>` without querying `status`, returning strictly `{"code":"ok","correlation_id":"ask-..."}` (zero target state; forbids `--urgent`/`--interrupt`/`--id`/`--coalesce-key`/`--ref`, fails closed on cross-UID/down-rev peers with no fallback).
 - **Coalesce-to-Latest & Preemption**: Pass `--coalesce-key <key>` (without `--id`) to replace queued items under the same key in place while preserving queue ordering and counters; `--prompt-stdin` reads bounded payloads safely; `--urgent` prioritizes a notice and `--interrupt` preempts active turns.
 
 ## 3. Supervised Workers, WakeHooks & Reminders

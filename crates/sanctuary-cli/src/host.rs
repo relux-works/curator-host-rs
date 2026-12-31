@@ -1,8 +1,7 @@
 use crate::{
-    CliError, EXECUTION_ENV, Result,
+    CliError, Result,
     args::Flags,
     commands::{emit, enum_flag, home, provider},
-    first_env,
     terminal::DetachFilter,
 };
 use sanctuary_store as store;
@@ -196,10 +195,16 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         reasoning: f.value("reasoning", "default").into(),
     };
     validate_selection(&selection).map_err(|e| CliError::args(e.to_string()))?;
-    let supervisor = f
-        .get("supervisor")
-        .map(str::to_owned)
-        .unwrap_or_else(|| first_env(EXECUTION_ENV));
+    // Derive `supervisor` strictly from explicit launch configuration (`--supervisor`);
+    // empty/omitted means absent, and ambient `EXECUTION_ENV` carries zero authority
+    // (`HS-RSHELL-021`).
+    let supervisor = match f.get("supervisor") {
+        None | Some("") => None,
+        Some(raw) => {
+            sanctuary_wire::validate_supervisor(&execution, raw).map_err(CliError::args)?;
+            Some(raw.to_owned())
+        }
+    };
     let runtime_provider = if needs_provider_bridge(f) {
         Some(std::env::current_exe()?.to_string_lossy().into_owned())
     } else {
@@ -264,7 +269,7 @@ pub(crate) fn config(command: &str, f: &Flags, plan: Option<RunnerPlan>) -> Resu
         poll_interval,
         stop_signal: stop_signal.into(),
         workspace,
-        supervisor: (!supervisor.is_empty()).then_some(supervisor),
+        supervisor,
         supervisor_socket: f.optional("supervisor-socket").map(PathBuf::from),
         auto_supervisor_hook: f.boolean("auto-supervisor-hook", true),
         fresh: f.boolean("fresh", false),

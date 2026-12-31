@@ -1,6 +1,6 @@
-<!-- axiloom-spec-sync: key=CONF-009 type=conformance state=accepted rev_no=16 rev_id=rev_2z5trfll7762xm4bhzdqbm4jsu -->
+<!-- axiloom-spec-sync: key=CONF-009 type=conformance state=accepted rev_no=17 rev_id=rev_igqlw2xn3b4zwsifv4gqhdh36a -->
 
-> **Key:** `CONF-009` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r16` (`rev_2z5trfll7762xm4bhzdqbm4jsu`)
+> **Key:** `CONF-009` · **Type:** `conformance` · **State:** `accepted` · **Support:** `supported` · **Revision:** `r17` (`rev_igqlw2xn3b4zwsifv4gqhdh36a`)
 > **Grounded On:** [SPEC-013](./SPEC-013.md)
 
 # CONF-009: Zero-Cognition ACP Interactive Backend & Split-Input Attach TUI Conformance Suite (`SPEC-013`)

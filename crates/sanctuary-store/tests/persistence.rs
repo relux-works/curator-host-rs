@@ -1578,3 +1578,146 @@ fn pre_rename_failure_cleans_pending_and_custody_interlock_survives_drop() -> Te
     code(SessionStore::open(&state_dir), "acp_cleanup_failed");
     Ok(())
 }
+
+#[test]
+fn validate_state_enforces_supervisor_and_record_ask_source() -> TestResult {
+    let mut valid = fixture();
+    assert!(valid.supervisor.is_empty());
+    validate_state(&valid)?;
+
+    valid.supervisor = "cto".into();
+    validate_state(&valid)?;
+
+    for bad_sup in ["test", " cto", "cto\nInject", "cto\x1b[31m", "a..b", "-cto"] {
+        let mut bad = fixture();
+        bad.supervisor = bad_sup.into();
+        code(validate_state(&bad), "state_corrupt");
+    }
+
+    let mut ask_rec_state = fixture();
+    let notice = Notice {
+        id: "ask-0123456789abcdef0123456789abcdef".into(),
+        reference: String::new(),
+        prompt: "need review".into(),
+        preserve_prompt: true,
+        ..Notice::default()
+    };
+    let digest = sanctuary_wire::digest_notice_mode("", &notice, &ask_rec_state.selection);
+    ask_rec_state.sequence = 1;
+    ask_rec_state.records = vec![Record {
+        notice,
+        digest,
+        sequence: 1,
+        state: WireRecordState::Queued,
+        ask_source: "ask".into(),
+        ..Record::default()
+    }]
+    .into();
+    validate_state(&ask_rec_state)?;
+
+    ask_rec_state.records.make_mut()[0].ask_source = "ask:guest-a".into();
+    validate_state(&ask_rec_state)?;
+
+    for bad_src in ["enqueue", "ask:", "ask:bad\nname", "ask:.."] {
+        ask_rec_state.records.make_mut()[0].ask_source = bad_src.into();
+        code(validate_state(&ask_rec_state), "state_corrupt");
+    }
+
+    // Headless ask record MUST bind canonical correlation ID, preserve_prompt=true,
+    // empty reference/coalesce_key, non-urgent/non-interrupt, no internal_origin, !suppressed.
+    let valid_ask_rec = {
+        let mut s = fixture();
+        let n = Notice {
+            id: "ask-0123456789abcdef0123456789abcdef".into(),
+            reference: String::new(),
+            prompt: "canonical headless ask".into(),
+            preserve_prompt: true,
+            ..Notice::default()
+        };
+        let d = sanctuary_wire::digest_notice_mode("", &n, &s.selection);
+        s.sequence = 1;
+        s.records = vec![Record {
+            notice: n,
+            digest: d,
+            sequence: 1,
+            state: WireRecordState::Queued,
+            ask_source: "ask".into(),
+            ..Record::default()
+        }]
+        .into();
+        s
+    };
+    validate_state(&valid_ask_rec)?;
+    // Bad correlation ID with ask_source -> StateCorrupt.
+    {
+        let mut bad = valid_ask_rec.clone();
+        bad.records.make_mut()[0].notice.id = "not-ask-id".into();
+        let r = &mut bad.records.make_mut()[0];
+        r.digest = sanctuary_wire::digest_notice_mode("", &r.notice, &bad.selection);
+        code(validate_state(&bad), "state_corrupt");
+    }
+    // Urgent flag or missing preserve_prompt or non-empty reference on ask record -> StateCorrupt.
+    {
+        let mut bad = valid_ask_rec.clone();
+        bad.records.make_mut()[0].notice.urgent = true;
+        let r = &mut bad.records.make_mut()[0];
+        r.digest = sanctuary_wire::digest_notice_mode("", &r.notice, &bad.selection);
+        code(validate_state(&bad), "state_corrupt");
+    }
+    {
+        let mut bad = valid_ask_rec.clone();
+        bad.records.make_mut()[0].notice.preserve_prompt = false;
+        let r = &mut bad.records.make_mut()[0];
+        r.digest = sanctuary_wire::digest_notice_mode("", &r.notice, &bad.selection);
+        code(validate_state(&bad), "state_corrupt");
+    }
+    {
+        let mut bad = valid_ask_rec.clone();
+        bad.records.make_mut()[0].notice.reference = "ref".into();
+        let r = &mut bad.records.make_mut()[0];
+        r.digest = sanctuary_wire::digest_notice_mode("", &r.notice, &bad.selection);
+        code(validate_state(&bad), "state_corrupt");
+    }
+    // Whitespace-only prompt on attributed headless ask record -> StateCorrupt.
+    {
+        let mut bad = valid_ask_rec.clone();
+        bad.records.make_mut()[0].notice.prompt = "   \t\n ".into();
+        let r = &mut bad.records.make_mut()[0];
+        r.digest = sanctuary_wire::digest_notice_mode("", &r.notice, &bad.selection);
+        code(validate_state(&bad), "state_corrupt");
+    }
+
+    // Interactive ask items MUST enforce validate_ask_source, canonical correlation ID,
+    // non-urgent/non-interrupt, zero coalesce/origin/attachments, and 0 < rev <= item_rev_seq.
+    let valid_interactive_ask = {
+        let mut s = fixture();
+        s.item_rev_seq = 5;
+        s.pending_interactive = vec![InteractiveQueueItem {
+            id: "ask-0123456789abcdef0123456789abcdef".into(),
+            source: "ask".into(),
+            prompt: "interactive ask".into(),
+            rev: 5,
+            ..InteractiveQueueItem::default()
+        }]
+        .into();
+        s
+    };
+    validate_state(&valid_interactive_ask)?;
+    for mutator in [
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].source = "ask:".into())
+            as Box<dyn Fn(&mut State)>,
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].source = "ask:bad\n!".into()),
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].id = "iq-1".into()),
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].urgent = true),
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].interrupt = true),
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].coalesce_key = "k".into()),
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].rev = 0),
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].rev = 6),
+        Box::new(|s: &mut State| s.pending_interactive.make_mut()[0].prompt = "   ".into()),
+    ] {
+        let mut bad = valid_interactive_ask.clone();
+        mutator(&mut bad);
+        code(validate_state(&bad), "state_corrupt");
+    }
+    Ok(())
+}

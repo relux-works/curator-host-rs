@@ -1155,3 +1155,230 @@ fn dir176_compact_goal_response_fallback_guide_and_help_dispatch() {
     assert!(try_command_help("send", &argv(&["--prompt", "--help"]), "live-seat").is_none());
     assert!(try_command_help("exec-loop", &argv(&["--state-dir", "/tmp/x", "--", "bin", "--help"]), "live-seat").is_none());
 }
+
+#[test]
+fn dir312_cli_render_guide_supervisor_and_enqueue_ask_parsing() -> Result<()> {
+    // 1. commands::render_guide includes ## Fleet Surroundings ONLY for valid configured supervisor.
+    let mut st = State {
+        execution: "worker-lead".into(),
+        supervisor: "cto".into(),
+        ..State::default()
+    };
+    let g_sup = render_guide(Some(&st), "worker-lead");
+    assert!(g_sup.contains("## Fleet Surroundings"), "{g_sup}");
+    assert!(g_sup.contains("- **Me**: `worker-lead`"), "{g_sup}");
+    assert!(g_sup.contains("- **Supervisor**: `cto`"), "{g_sup}");
+    assert!(g_sup.contains("curator-host enqueue --ask --execution cto --prompt-stdin"));
+
+    st.supervisor.clear();
+    let g_unsup = render_guide(Some(&st), "worker-lead");
+    assert!(!g_unsup.contains("## Fleet Surroundings"), "{g_unsup}");
+    assert!(!render_guide(None, "worker-lead").contains("## Fleet Surroundings"));
+
+    st.supervisor = "cto\nInject".into();
+    assert!(!render_guide(Some(&st), "worker-lead").contains("## Fleet Surroundings"));
+
+    // 2. host::config derives supervisor strictly from explicit --supervisor (empty = absent;
+    //    invalid/self/whitespace/control rejected; ambient env ignored).
+    let tmp = tmp()?;
+    let h = tmp.path().to_string_lossy();
+    let base = |extra: &[&str]| -> Result<transport::HostConfig> {
+        let mut a = vec![
+            "--home".to_owned(),
+            h.to_string(),
+            "--execution=worker-1".to_owned(),
+            "--adapter=json-fixture".to_owned(),
+        ];
+        a.extend(extra.iter().map(|s| (*s).to_owned()));
+        host::config("start", &host::flags(&a)?, None)
+    };
+    assert_eq!(base(&[])?.supervisor, None);
+    assert_eq!(base(&["--supervisor="])?.supervisor, None);
+    assert_eq!(base(&["--supervisor=cto"])?.supervisor.as_deref(), Some("cto"));
+    for bad in [
+        "--supervisor=worker-1",
+        "--supervisor= cto",
+        "--supervisor=cto\nInject",
+        "--supervisor=cto\x1b[31m",
+        "--supervisor=-bad",
+        "--supervisor=a..b",
+    ] {
+        let err = match base(&[bad]) {
+            Ok(_) => return Err(CliError::runtime(format!("must reject {bad}"))),
+            Err(e) => e,
+        };
+        assert_eq!(err.exit, 2);
+        assert!(err.message.contains("invalid_supervisor"), "{bad}: {}", err.message);
+    }
+
+    // 3. enqueue --ask / send --ask parsing contracts.
+    let mut empty = std::io::Cursor::new(b"" as &[u8]);
+    let (_, req_prompt) = rpc_request_with_stdin(
+        "enqueue",
+        &argv(&["--ask", "--execution=cto", "--prompt=need decision"]),
+        &mut empty,
+    )?;
+    assert_eq!(req_prompt.op, "enqueue.ask");
+    assert_eq!(req_prompt.execution, "cto");
+    assert_eq!(req_prompt.epoch, 0);
+    assert_eq!(req_prompt.notice.prompt, "need decision");
+    assert!(req_prompt.notice.preserve_prompt);
+    assert!(req_prompt.notice.id.is_empty());
+
+    // `--session` alias maps to `execution`, and `send --ask --prompt-stdin` works identically.
+    let mut stdin_buf = std::io::Cursor::new(b"  multiline\nquestion  \n" as &[u8]);
+    let (_, req_stdin) = rpc_request_with_stdin(
+        "send",
+        &argv(&["--ask", "--session=cto", "--prompt-stdin"]),
+        &mut stdin_buf,
+    )?;
+    assert_eq!(req_stdin.op, "enqueue.ask");
+    assert_eq!(req_stdin.execution, "cto");
+    assert_eq!(req_stdin.notice.prompt, "  multiline\nquestion  ");
+    assert!(req_stdin.notice.preserve_prompt);
+
+    // Negative controls: missing --execution, forbidden privilege flags (even `=false`!),
+    // conflicting prompt inputs, empty prompt.
+    for (bad_args, want_code) in [
+        (&["--ask", "--prompt=hi"][..], "invalid_request"),
+        (&["--ask", "--execution=", "--prompt=hi"][..], "invalid_request"),
+        (&["--ask", "--execution=cto", "--prompt=hi", "--urgent"][..], "invalid_request"),
+        (&["--ask", "--execution=cto", "--prompt=hi", "--urgent=false"][..], "invalid_request"),
+        (&["--ask", "--execution=cto", "--prompt=hi", "--interrupt"][..], "invalid_request"),
+        (&["--ask", "--execution=cto", "--prompt=hi", "--id=x"][..], "invalid_request"),
+        (&["--ask", "--execution=cto", "--prompt=hi", "--coalesce-key=k"][..], "invalid_request"),
+        (&["--ask", "--execution=cto", "--prompt=hi", "--ref=r"][..], "invalid_request"),
+        (&["--ask", "--execution=cto"][..], "empty_prompt"),
+        (&["--ask", "--execution=cto", "--prompt=   "][..], "empty_prompt"),
+        (&["--ask", "--execution=cto", "--prompt=hi", "--prompt-stdin"][..], "conflicting_prompt_input"),
+    ] {
+        let mut rdr = std::io::Cursor::new(b"stdin text" as &[u8]);
+        let err = match rpc_request_with_stdin("enqueue", &argv(bad_args), &mut rdr) {
+            Ok(_) => return Err(CliError::runtime(format!("must reject {bad_args:?}"))),
+            Err(e) => e,
+        };
+        assert_eq!(err.exit, 2);
+        assert!(
+            err.message.contains(want_code),
+            "args={bad_args:?}: want {want_code}, got {}",
+            err.message
+        );
+    }
+
+    // Help mentions `--ask` on `enqueue` and `--home` / required `--timeout` on `request`.
+    let help = crate::help::try_command_help("enqueue", &argv(&["--help"]), "lead")
+        .ok_or_else(|| CliError::runtime("missing enqueue help"))?;
+    assert!(help.contains("--ask"), "{help}");
+    let req_help = crate::help::try_command_help("request", &argv(&["--help"]), "lead")
+        .ok_or_else(|| CliError::runtime("missing request help"))?;
+    assert!(req_help.contains("--home") && req_help.contains("enqueue.ask"), "{req_help}");
+    assert!(req_help.contains("--timeout 5s") && !req_help.contains("[--timeout"), "{req_help}");
+
+    // Value-aware parsed dispatch + bounded runtime teardown (`P1-3` / `P1-8`):
+    // `enqueue --prompt -- --ask --execution cto` consumes `--` as the prompt value and STILL
+    // parses `--ask`, setting `bounded_teardown` inside `commands::run_with_teardown_flag` so
+    // `run_in_runtime` bounds `shutdown_timeout` even when blocking preparation stalls for 4s.
+    let mut empty_stdin = std::io::Cursor::new(b"" as &[u8]);
+    let (_, dash_req) = rpc_request_with_stdin(
+        "enqueue",
+        &argv(&["--prompt", "--", "--ask", "--execution", "cto", "--timeout", "150ms"]),
+        &mut empty_stdin,
+    )?;
+    assert_eq!(dash_req.op, "enqueue.ask");
+    assert_eq!(dash_req.notice.prompt, "--");
+
+    // Negative control: non-ask `enqueue --prompt --` does NOT mark bounded teardown.
+    let tmp = tempfile::Builder::new()
+        .prefix("ask-td-")
+        .tempdir_in("/tmp")
+        .map_err(|e| CliError::runtime(e.to_string()))?;
+    let missing_sock = tmp.path().join("nonexistent.sock");
+    let missing_sock_str = missing_sock.to_string_lossy().into_owned();
+    {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| CliError::runtime(e.to_string()))?;
+        let bounded = AtomicBool::new(false);
+        let res = rt.block_on(run_with_teardown_flag(
+            &argv(&[
+                "enqueue",
+                "--prompt",
+                "--",
+                "--socket",
+                &missing_sock_str,
+                "--execution",
+                "cto",
+                "--timeout",
+                "100ms",
+            ]),
+            &bounded,
+        ));
+        assert!(res.is_err());
+        assert!(
+            !bounded.load(Ordering::Acquire),
+            "non-ask enqueue must not set bounded_teardown"
+        );
+    }
+
+    // Positive control: deterministic 4s blocking preparation delay inside `client_for_ask`
+    // invoked via `crate::run_in_runtime` (the exact `main.rs` entrypoint!) with
+    // `enqueue --prompt -- --ask ... --timeout 150ms` AND `send --prompt -- -ask=true ...`
+    // MUST time out as `host_unavailable` and complete runtime teardown in < 1s (NOT 4s!).
+    static PREP_DELAY_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    struct ResetPrepDelay;
+    impl Drop for ResetPrepDelay {
+        fn drop(&mut self) {
+            TEST_ASK_PREP_DELAY_MS.store(0, Ordering::Release);
+        }
+    }
+    let _prep_lock = PREP_DELAY_LOCK
+        .lock()
+        .map_err(|_| CliError::runtime("prep delay lock poisoned"))?;
+    let _reset = ResetPrepDelay;
+    TEST_ASK_PREP_DELAY_MS.store(4_000, Ordering::Release);
+    for cmd_args in [
+        argv(&[
+            "enqueue",
+            "--prompt",
+            "--",
+            "--ask",
+            "--socket",
+            &missing_sock_str,
+            "--execution",
+            "cto",
+            "--timeout",
+            "150ms",
+        ]),
+        argv(&[
+            "send",
+            "--prompt",
+            "--",
+            "-ask=true",
+            "--socket",
+            &missing_sock_str,
+            "--execution",
+            "cto",
+            "--timeout",
+            "150ms",
+        ]),
+    ] {
+        let t0 = std::time::Instant::now();
+        let err = match crate::run_in_runtime(&cmd_args) {
+            Ok(code) => {
+                return Err(CliError::runtime(format!(
+                    "expected delayed prep timeout, got exit {code}"
+                )));
+            }
+            Err(e) => e,
+        };
+        assert_eq!(err.exit, 1);
+        assert_eq!(err.message, "host_unavailable");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(1),
+            "run_in_runtime must bound teardown on {cmd_args:?} (elapsed {:?})",
+            t0.elapsed()
+        );
+    }
+    Ok(())
+}

@@ -17,6 +17,23 @@ pub mod terminal;
 pub mod ui_theme;
 pub use commands::{run, up_utf8_error};
 
+/// Executes `run` inside a multi-threaded Tokio runtime, deriving bounded
+/// teardown (`shutdown_timeout`) directly from parsed dispatch (`rpc_ask` /
+/// `request` `enqueue.ask`) so an abandoned blocking preparation task past
+/// deadline cannot stall process exit (`HS-RSHELL-021`) while never diverging
+/// from value-aware CLI argument parsing.
+pub fn run_in_runtime(args: &[String]) -> Result<u8> {
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let bounded_teardown = std::sync::atomic::AtomicBool::new(false);
+    let outcome = runtime.block_on(commands::run_with_teardown_flag(args, &bounded_teardown));
+    if bounded_teardown.load(std::sync::atomic::Ordering::Acquire) {
+        runtime.shutdown_timeout(std::time::Duration::from_millis(50));
+    }
+    outcome
+}
+
 #[derive(Debug)]
 pub struct CliError {
     pub exit: u8,

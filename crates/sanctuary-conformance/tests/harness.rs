@@ -28,7 +28,7 @@ fn full_live_shell_interop() -> anyhow::Result<()> {
         Some(s) if s.is_empty() => anyhow::bail!("SANCTUARY_GO_BIN must not be empty"),
         Some(s) => Some(PathBuf::from(s)),
     };
-    for n in 3..=12 {
+    for n in 3..=13 {
         let _ = sanctuary_conformance::live::run_vector(
             &format!("SHELL-V{n:02}"),
             Some(std::path::Path::new(&rust)),
@@ -50,7 +50,7 @@ fn skips_fail_unless_allowed_and_identical_binaries_fail() -> Result<(), Box<dyn
     };
     let skipped = invoke(&["--suite=shell"])?;
     assert!(!skipped.status.success());
-    assert!(String::from_utf8_lossy(&skipped.stdout).contains("skipped=10"));
+    assert!(String::from_utf8_lossy(&skipped.stdout).contains("skipped=11"));
     assert!(invoke(&["--suite=shell", "--allow-skip"])?.status.success());
     let a = root.path().join("a");
     let b = root.path().join("b");

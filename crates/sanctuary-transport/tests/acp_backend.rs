@@ -1662,11 +1662,17 @@ async fn acp_v04_v05_protected_collisions_unstuck_isolation_mixed_unknown_and_fr
 /// CONF-009 Gate-2 hardening: 3-attempt/60s restart budget exhaustion (`starts == 4`),
 /// cancel grace timer expiry (`5s`), freeze-paused cancel grace timer (`SIGSTOP` > `5s` ->
 /// `SIGCONT` -> clean cancellation!), and post-restart generation-bound cancel isolation.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn acp_v06_v07_restart_budget_exhaustion_cancel_timeout_and_freeze_pause() -> TestResult {
     let home = tmp_home()?;
     let script = write_mock_acp(home.path(), "mock_acp.py")?;
+    Box::pin(acp_v06_v07_part_1_to_4(&home, &script)).await?;
+    Box::pin(acp_v06_v07_part_5(&home, &script)).await?;
+    Box::pin(acp_v06_v07_part_6_to_8(&home, &script)).await?;
+    Ok(())
+}
 
+async fn acp_v06_v07_part_1_to_4(home: &tempfile::TempDir, script: &Path) -> TestResult {
     // 1. Restart budget exhaustion: 1 initial start + 3 failed restart attempts (`200ms+1s+3s`)
     //    -> host triggers clean shutdown before a 4th restart attempt (`starts == 4`).
     let cap_counter = home.path().join("cap_starts.txt");
@@ -1812,7 +1818,10 @@ async fn acp_v06_v07_restart_budget_exhaustion_cancel_timeout_and_freeze_pause()
         reopened.acp_inflight.as_ref().map(|t| t.item_id.as_str()),
         Some("mid-shut-1")
     );
+    Ok(())
+}
 
+async fn acp_v06_v07_part_5(home: &tempfile::TempDir, script: &Path) -> TestResult {
     // 5. Post-restart PROVEN reused `rpc_id` equality + live guard parity (`empty_prompt`,
     //    live `session_frozen` prompt+cancel refusal mid-attach, `access_locked`) +
     //    ACTUAL protected `reminder:` AND `goal` revisions while `acp_inflight` (`P1-14`)!
@@ -2209,7 +2218,10 @@ async fn acp_v06_v07_restart_budget_exhaustion_cancel_timeout_and_freeze_pause()
     .await?;
     assert_eq!(st_mid.input_state, Some(WireInputState::Unknown));
     stop_and_join(r_reuse).await?;
+    Ok(())
+}
 
+async fn acp_v06_v07_part_6_to_8(home: &tempfile::TempDir, script: &Path) -> TestResult {
     // 6. Freeze during restart handshake (`P0-2`): unpublished restart candidate MUST be
     //    terminated and reaped BEFORE `freeze` returns `ok` (`!pid_is_alive(cand_pid)`)!
     let frz_cand_pid_file = home.path().join("freeze-cand.pid");

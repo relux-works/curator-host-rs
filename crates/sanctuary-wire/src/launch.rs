@@ -6,7 +6,7 @@
 //! could be mistaken for an option (leading `-`) or corrupt a terminal or log
 //! line (ASCII control characters).
 
-use crate::{GoSlice, LaunchSpec, RuntimeSnapshot};
+use crate::{ExecutionId, GoSlice, LaunchSpec, RuntimeSnapshot};
 use std::collections::BTreeSet;
 
 pub const LAUNCH_SPEC_VERSION: &str = "launch-spec/v1";
@@ -54,6 +54,43 @@ pub fn valid_seat_name(name: &str) -> bool {
             .iter()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
         && !name.contains("..")
+}
+
+/// Validates a non-empty configured supervisor seat name for `execution`:
+/// MUST satisfy [`valid_seat_name`] on the raw string (zero whitespace,
+/// control/ANSI/Markdown/shell metacharacters, leading `-`, or `..`) AND MUST
+/// NOT equal `execution` (no self-supervision, `HS-RSHELL-021`).
+pub fn validate_supervisor(execution: &str, supervisor: &str) -> Result<(), &'static str> {
+    if !valid_seat_name(supervisor) || supervisor == execution {
+        return Err("invalid_supervisor");
+    }
+    Ok(())
+}
+
+/// Maximum byte budget for the rendered `## Fleet Surroundings` block
+/// (including surrounding `\n\n` separators). Fixed template = 214 bytes;
+/// max `ExecutionId` (128 B) + `2 *` max `supervisor` (128 B) = 470 B (472 B
+/// with separators), strictly `<= 512` B (`HS-RSHELL-021`).
+pub const MAX_FLEET_SURROUNDINGS_BYTES: usize = 512;
+
+/// Formats the compact, injection-safe `## Fleet Surroundings` section for
+/// `curator-host guide`. Returns `None` (0 bytes emitted) whenever `supervisor`
+/// is empty or fails defense-in-depth validation against `execution`.
+#[must_use]
+pub fn format_fleet_surroundings(execution: &str, supervisor: &str) -> Option<String> {
+    if supervisor.is_empty()
+        || ExecutionId::parse(execution).is_err()
+        || validate_supervisor(execution, supervisor).is_err()
+    {
+        return None;
+    }
+    let rendered = format!(
+        "## Fleet Surroundings\n\n\
+         - **Me**: `{execution}`\n\
+         - **Supervisor**: `{supervisor}`\n\
+         - Ask directly via `curator-host enqueue --ask --execution {supervisor} --prompt-stdin` when blocked on architecture/blockers/cross-team seams. No founder relay needed.\n"
+    );
+    (rendered.len() + 2 <= MAX_FLEET_SURROUNDINGS_BYTES).then_some(rendered)
 }
 
 /// Canonical harness system ID: `^[a-z0-9][a-z0-9_-]{0,63}$` (lowercase, no
@@ -240,8 +277,10 @@ impl LaunchSpec {
                 "interactive_delivery applies only to interactive seats (mode is headless)",
             ));
         }
-        if !n.supervisor.is_empty() && !valid_seat_name(&n.supervisor) {
-            return Err(invalid(format!("invalid supervisor {:?}", n.supervisor)));
+        if !self.supervisor.is_empty()
+            && validate_supervisor(&n.seat, &self.supervisor).is_err()
+        {
+            return Err(invalid(format!("invalid supervisor {:?}", self.supervisor)));
         }
         if !n.cwd.is_empty() && !n.cwd.starts_with('/') {
             return Err(invalid(format!(

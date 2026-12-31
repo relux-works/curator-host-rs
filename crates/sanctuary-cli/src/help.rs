@@ -100,7 +100,7 @@ fn top_level_value_flags(command: &str) -> Option<&'static str> {
         "guide" => Some(COMMON_FLAGS),
         "wait" | "drain" => Some("home execution session socket timeout format"),
         "exec-loop" => Some("home execution session socket timeout state-dir turn-timeout wait-timeout supervisor supervisor-socket pass-env"),
-        "request" => Some("socket timeout"),
+        "request" => Some("home socket timeout"),
         "inspect" | "status" | "hold" | "release" | "stop" => Some(REMOTE_FLAGS),
         "observe" => Some("home execution session socket timeout remote identity server-key known-hosts offset"),
         "enqueue" | "send" => Some("home execution session socket timeout remote identity server-key known-hosts id ref prompt coalesce-key"),
@@ -167,6 +167,7 @@ pub(crate) fn render_subcommand_help(
         ("enqueue" | "send", None) => format!(
             "Usage: curator-host {command} --execution {execution} (--prompt TEXT | --prompt-stdin | --ref REF) [flags]\n\n\
              Flags:\n  \
+             --ask                 Restricted ack-only question delivery (requires explicit --execution TARGET and --prompt/--prompt-stdin; forbids --urgent/--interrupt/--id/--coalesce-key/--ref; skips target status and returns only {{code, correlation_id}})\n  \
              --prompt TEXT         Prompt payload to enqueue\n  \
              --prompt-stdin        Read prompt payload from stdin (mutually exclusive with --prompt/--ref)\n  \
              --ref REF             External reference payload\n  \
@@ -174,7 +175,7 @@ pub(crate) fn render_subcommand_help(
              --id ID               Explicit idempotency notice ID (unkeyed only)\n  \
              --urgent              Prioritize notice ahead of normal queue items\n  \
              --interrupt           Implies urgent and preempts active interactive turn\n  \
-             --execution NAME      Target session (default: $CURATOR_HOST_EXECUTION)\n"
+             --execution NAME      Target session (default: $CURATOR_HOST_EXECUTION; explicit required for --ask)\n"
         ),
         ("wait", None) => format!(
             "Usage: curator-host wait --execution {execution} [--timeout 30m] [--format json|text] [--stream|--subscribe]\n\n\
@@ -243,7 +244,7 @@ pub(crate) fn render_subcommand_help(
              --fresh-acp-session                      Skip ACP session/load without wiping host state\n  \
              --plan FILE                              Runner plan JSON file (or stdin)\n  \
              --access local|remote|locked             Session access ceiling\n  \
-             --supervisor SEAT                        Supervisor execution for WakeHooks\n  \
+             --supervisor SEAT                        Authorized supervisor seat shown in guide ## Fleet Surroundings and WakeHooks\n  \
              --detach                                 Daemonize host process\n"
         ),
         ("status", None) => format!(
@@ -283,7 +284,7 @@ pub(crate) fn render_subcommand_help(
             "Usage: curator-host {command} (--execution {execution} | --all [--except SEAT,...]) [--reason TEXT] [--include-tmux]\n"
         ),
         ("request", None) => {
-            "Usage: curator-host request --socket PATH [--timeout 5s] < request.json\n".to_owned()
+            "Usage: curator-host request (--socket PATH | [--home DIR] for enqueue.ask) --timeout 5s < request.json\n".to_owned()
         }
         ("tls-fingerprint", None) => {
             "Usage: curator-host tls-fingerprint [--home DIR] [--init]\n".to_owned()

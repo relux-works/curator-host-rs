@@ -2674,3 +2674,515 @@ fn dir239_inspect_unavailable_lists_all_probed_paths_and_headless_start_exports_
     );
     Ok(())
 }
+
+// Claim (DIR-312 / HS-RSHELL-021):
+// 1. Live `curator-host start --supervisor cto` persists `supervisor` strictly
+//    from launch config (never ambient `CURATOR_HOST_EXECUTION` or WakeHooks)
+//    and `curator-host guide` renders `## Fleet Surroundings` with `Me`,
+//    `Supervisor`, and `curator-host enqueue --ask --execution cto --prompt-stdin`.
+// 2. `curator-host enqueue --ask --execution <target> --prompt-stdin` delivers
+//    without calling target `status`, prints strictly `{"code":"ok","correlation_id":"ask-..."}`
+//    with ZERO target state/records/hooks/goals on stdout, rejects missing `--execution`
+//    even when `CURATOR_HOST_EXECUTION` is set, refuses locked targets with
+//    `{"code":"access_locked"}` (zero state), and `curator-host request` preserves
+//    the strict `AskResponse` envelope for `enqueue.ask`.
+#[test]
+fn dir312_supervisor_guide_and_restricted_ask_cli_blackbox() -> Result<(), Box<dyn std::error::Error>> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let tmp = tempfile::Builder::new().prefix("scli-ask-").tempdir_in("/tmp")?;
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&home)?;
+    let bin = env!("CARGO_BIN_EXE_curator-host");
+    let home_str = home.to_string_lossy().into_owned();
+
+    // Start target supervisor `cto` (interactive native wait_only) WITHOUT `--supervisor`
+    // while `CURATOR_HOST_EXECUTION=ambient-leak` is set: `cto` MUST NOT inherit ambient env!
+    let start_cto = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_EXECUTION", "ambient-leak")
+        .args([
+            "start",
+            "--detach",
+            "--home",
+            &home_str,
+            "--execution",
+            "cto",
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--interactive-delivery",
+            "wait_only",
+            "--cmd",
+            "/bin/cat",
+            "--workspace",
+            &tmp.path().to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        start_cto.status.success(),
+        "start cto failed: {}",
+        String::from_utf8_lossy(&start_cto.stderr)
+    );
+
+    // Start child lead `worker-lead` WITH explicit `--supervisor cto`.
+    let start_lead = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "start",
+            "--detach",
+            "--home",
+            &home_str,
+            "--execution",
+            "worker-lead",
+            "--supervisor",
+            "cto",
+            "--auto-supervisor-hook=true",
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--interactive-delivery",
+            "wait_only",
+            "--cmd",
+            "/bin/cat",
+            "--workspace",
+            &tmp.path().to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        start_lead.status.success(),
+        "start worker-lead failed: {}",
+        String::from_utf8_lossy(&start_lead.stderr)
+    );
+
+    // Start a locked seat `locked-seat`.
+    let start_locked = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "start",
+            "--detach",
+            "--home",
+            &home_str,
+            "--execution",
+            "locked-seat",
+            "--access",
+            "locked",
+            "--mode",
+            "interactive",
+            "--interactive-backend",
+            "native",
+            "--interactive-delivery",
+            "wait_only",
+            "--cmd",
+            "/bin/cat",
+            "--workspace",
+            &tmp.path().to_string_lossy(),
+        ])
+        .output()?;
+    assert!(
+        start_locked.status.success(),
+        "start locked-seat failed: {}",
+        String::from_utf8_lossy(&start_locked.stderr)
+    );
+
+    // Unsupervised `cto` guide MUST omit `## Fleet Surroundings` (ambient env ignored!).
+    let cto_guide = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args(["guide", "--home", &home_str, "--execution", "cto"])
+        .output()?;
+    assert!(cto_guide.status.success());
+    let cto_guide_text = String::from_utf8(cto_guide.stdout)?;
+    assert!(!cto_guide_text.contains("## Fleet Surroundings"), "{cto_guide_text}");
+    assert!(!cto_guide_text.contains("ambient-leak"), "{cto_guide_text}");
+
+    // Supervised `worker-lead` guide renders `## Fleet Surroundings` even after `hooks clear`.
+    let clear_hooks = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args(["hooks", "clear", "--home", &home_str, "--execution", "worker-lead"])
+        .output()?;
+    assert!(clear_hooks.status.success());
+    let lead_guide = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args(["guide", "--home", &home_str, "--execution", "worker-lead"])
+        .output()?;
+    assert!(lead_guide.status.success());
+    let lead_guide_text = String::from_utf8(lead_guide.stdout)?;
+    assert!(lead_guide_text.contains("## Fleet Surroundings"), "{lead_guide_text}");
+    assert!(lead_guide_text.contains("- **Me**: `worker-lead`"), "{lead_guide_text}");
+    assert!(lead_guide_text.contains("- **Supervisor**: `cto`"), "{lead_guide_text}");
+    assert!(
+        lead_guide_text.contains("curator-host enqueue --ask --execution cto --prompt-stdin"),
+        "{lead_guide_text}"
+    );
+
+    // `enqueue --ask` via `--prompt-stdin`: strictly `{"code":"ok","correlation_id":"ask-..."}`.
+    let mut ask_child = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_EXECUTION", "worker-lead")
+        .args([
+            "enqueue",
+            "--ask",
+            "--home",
+            &home_str,
+            "--execution",
+            "cto",
+            "--prompt-stdin",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    ask_child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(b"Need architecture adjudication on DIR-312\n")?;
+    let ask_out = ask_child.wait_with_output()?;
+    assert!(
+        ask_out.status.success(),
+        "enqueue --ask failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&ask_out.stdout),
+        String::from_utf8_lossy(&ask_out.stderr)
+    );
+    assert!(ask_out.stderr.is_empty());
+    let ask_stdout = String::from_utf8(ask_out.stdout)?;
+    let ask_val: Value = serde_json::from_str(ask_stdout.trim())?;
+    let ask_obj = ask_val.as_object().ok_or("expected JSON object")?;
+    assert_eq!(ask_obj.len(), 2, "must emit ONLY code + correlation_id: {ask_stdout}");
+    assert_eq!(ask_obj.get("code").and_then(Value::as_str), Some("ok"));
+    let cid = ask_obj
+        .get("correlation_id")
+        .and_then(Value::as_str)
+        .ok_or("missing correlation_id")?;
+    assert!(sanctuary_wire::validate_ask_correlation_id(cid), "{cid}");
+    for forbidden in ["state", "records", "wake_hooks", "goal", "pending_interactive", "epoch"] {
+        assert!(!ask_stdout.contains(forbidden), "leaked {forbidden}: {ask_stdout}");
+    }
+
+    // Missing `--execution` on `--ask` MUST fail exit 2 even when `CURATOR_HOST_EXECUTION` is set!
+    let missing_exec = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_EXECUTION", "worker-lead")
+        .args(["enqueue", "--ask", "--home", &home_str, "--prompt", "hi"])
+        .output()?;
+    assert_eq!(missing_exec.status.code(), Some(2));
+    assert!(missing_exec.stdout.is_empty());
+
+    // Locked target MUST emit strictly `{"code":"access_locked"}` (zero state) and exit 1!
+    let locked_ask = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "enqueue",
+            "--ask",
+            "--home",
+            &home_str,
+            "--execution",
+            "locked-seat",
+            "--prompt",
+            "blocked",
+        ])
+        .output()?;
+    assert_eq!(locked_ask.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8(locked_ask.stdout)?.trim(),
+        r#"{"code":"access_locked"}"#
+    );
+    assert!(locked_ask.stderr.is_empty());
+
+    // `curator-host request` preserves strict `AskResponse` for raw `enqueue.ask` frames!
+    let cto_sock = home.join("sessions/cto/host.sock");
+    let mut raw_child = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args(["request", "--socket", &cto_sock.to_string_lossy(), "--timeout", "5s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    raw_child
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(br#"{"op":"enqueue.ask","execution":"cto","notice":{"id":"","reference":"","prompt":"raw ask","preserve_prompt":true}}"#)?;
+    let raw_out = raw_child.wait_with_output()?;
+    assert!(raw_out.status.success());
+    let raw_stdout = String::from_utf8(raw_out.stdout)?;
+    assert!(!raw_stdout.contains("\"state\""), "{raw_stdout}");
+    let raw_decoded = sanctuary_wire::decode_ask_response(raw_stdout.trim().as_bytes())
+        .map_err(|e| format!("raw request decode failed: {e}: {raw_stdout}"))?;
+    assert_eq!(raw_decoded.code, "ok");
+
+    // `curator-host request` WITHOUT `--socket` and WITH `CURATOR_HOST_EXECUTION=locked-seat`
+    // MUST ignore ambient `EXECUTION_ENV` and route strictly to `req.execution` (`cto`)!
+    let mut raw_nosock = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .env("CURATOR_HOST_EXECUTION", "locked-seat")
+        .args(["request", "--home", &home_str, "--timeout", "5s"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    raw_nosock
+        .stdin
+        .take()
+        .ok_or("stdin")?
+        .write_all(br#"{"op":"enqueue.ask","execution":"cto","notice":{"id":"","reference":"","prompt":"raw ask no socket","preserve_prompt":true}}"#)?;
+    let raw_nosock_out = raw_nosock.wait_with_output()?;
+    assert!(
+        raw_nosock_out.status.success(),
+        "raw request without --socket failed: stderr={}",
+        String::from_utf8_lossy(&raw_nosock_out.stderr)
+    );
+    let raw_nosock_stdout = String::from_utf8(raw_nosock_out.stdout)?;
+    assert!(!raw_nosock_stdout.contains("\"state\""), "{raw_nosock_stdout}");
+    let raw_nosock_dec = sanctuary_wire::decode_ask_response(raw_nosock_stdout.trim().as_bytes())
+        .map_err(|e| format!("raw nosock decode failed: {e}: {raw_nosock_stdout}"))?;
+    assert_eq!(raw_nosock_dec.code, "ok");
+
+    // Local TLS setup refusal on `enqueue --ask` MUST emit strictly code-only SPEC-003 stderr
+    // (zero host address or free-form diagnostic text!).
+    let tls_err = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "enqueue",
+            "--ask",
+            "--home",
+            &home_str,
+            "--remote",
+            "127.0.0.1:41999",
+            "--identity",
+            &home.join("no-such-id.pem").to_string_lossy(),
+            "--execution",
+            "cto",
+            "--prompt",
+            "tls pin check",
+        ])
+        .output()?;
+    assert_eq!(tls_err.status.code(), Some(2));
+    assert!(tls_err.stdout.is_empty());
+    let tls_stderr = String::from_utf8(tls_err.stderr)?;
+    assert_eq!(tls_stderr.trim(), "server_key_required");
+    assert!(!tls_stderr.contains("127.0.0.1"));
+
+    // Process-level CLI deadline bound (`P1-3` / `P1-8`): exercise `enqueue --prompt -- --ask`
+    // (where `--` is consumed as the prompt value and `--ask` follows it!) against BOTH a live
+    // host (delivering literal `"--"`), a silent accepted Unix listener, AND a silent accepted
+    // TCP TLS listener (real Ed25519 identity + server pin preparation under one 150ms deadline).
+    let dash_ask = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args([
+            "enqueue",
+            "--prompt",
+            "--",
+            "--ask",
+            "--home",
+            &home_str,
+            "--execution",
+            "cto",
+        ])
+        .output()?;
+    assert!(
+        dash_ask.status.success(),
+        "enqueue --prompt -- --ask failed: stderr={}",
+        String::from_utf8_lossy(&dash_ask.stderr)
+    );
+    assert!(dash_ask.stderr.is_empty());
+    let dash_stdout = String::from_utf8(dash_ask.stdout)?;
+    assert!(!dash_stdout.contains("\"state\""), "{dash_stdout}");
+    let dash_dec = sanctuary_wire::decode_ask_response(dash_stdout.trim().as_bytes())
+        .map_err(|e| format!("dash ask decode failed: {e}: {dash_stdout}"))?;
+    assert_eq!(dash_dec.code, "ok");
+
+    {
+        use std::net::TcpListener;
+        use std::os::unix::net::UnixListener;
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, Ordering},
+        };
+        let slow_sock = tmp.path().join("cli-slow-ask.sock");
+        let slow_listener = UnixListener::bind(&slow_sock)?;
+        slow_listener.set_nonblocking(true)?;
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_ref = Arc::clone(&stop_flag);
+        let slow_thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !stop_ref.load(Ordering::Acquire) && std::time::Instant::now() < dl {
+                match slow_listener.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        let t0 = std::time::Instant::now();
+        let slow_out = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", tmp.path())
+            .args([
+                "enqueue",
+                "--prompt",
+                "--",
+                "--ask",
+                "--socket",
+                &slow_sock.to_string_lossy(),
+                "--execution",
+                "cto",
+                "--timeout",
+                "150ms",
+            ])
+            .output()?;
+        let elapsed = t0.elapsed();
+        stop_flag.store(true, Ordering::Release);
+        let _ = slow_thread.join();
+        assert_eq!(slow_out.status.code(), Some(1));
+        assert!(slow_out.stdout.is_empty());
+        assert_eq!(String::from_utf8(slow_out.stderr)?, "host_response_unknown\n");
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "process-level ask CLI timeout exceeded bound: {elapsed:?}"
+        );
+
+        // Remote TLS path with `--prompt -- --ask` against a silent accepted TCP peer:
+        // exercises `client_for_ask` pin parsing + `tls::connect_with_deadline` identity load
+        // under one bounded 150ms deadline.
+        use std::os::unix::fs::DirBuilderExt as _;
+        let tls_dir = tmp.path().join("cli-tls-pin");
+        std::fs::DirBuilder::new().mode(0o700).create(&tls_dir)?;
+        let fp_out = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", tmp.path())
+            .args(["tls-fingerprint", "--home", &tls_dir.to_string_lossy(), "--init"])
+            .output()?;
+        assert!(
+            fp_out.status.success(),
+            "tls-fingerprint --init failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&fp_out.stdout),
+            String::from_utf8_lossy(&fp_out.stderr)
+        );
+        let fp_val: Value = serde_json::from_slice(&fp_out.stdout)?;
+        let id_path = fp_val["key_path"]
+            .as_str()
+            .ok_or("missing key_path")?
+            .to_owned();
+        let pub_key = fp_val["public_key"]
+            .as_str()
+            .ok_or("missing public_key")?
+            .to_owned();
+        let silent_tcp = TcpListener::bind("127.0.0.1:0")?;
+        let silent_addr = silent_tcp.local_addr()?.to_string();
+        silent_tcp.set_nonblocking(true)?;
+        let tcp_stop = Arc::new(AtomicBool::new(false));
+        let tcp_stop_ref = Arc::clone(&tcp_stop);
+        let tcp_thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            let dl = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !tcp_stop_ref.load(Ordering::Acquire) && std::time::Instant::now() < dl {
+                match silent_tcp.accept() {
+                    Ok((s, _)) => held.push(s),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+            drop(held);
+        });
+        let t_tls = std::time::Instant::now();
+        let tls_slow_out = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", tmp.path())
+            .args([
+                "enqueue",
+                "--prompt",
+                "--",
+                "--ask",
+                "--remote",
+                &silent_addr,
+                "--identity",
+                &id_path,
+                "--server-key",
+                &pub_key,
+                "--execution",
+                "cto",
+                "--timeout",
+                "150ms",
+            ])
+            .output()?;
+        let tls_elapsed = t_tls.elapsed();
+        tcp_stop.store(true, Ordering::Release);
+        let _ = tcp_thread.join();
+        assert_eq!(tls_slow_out.status.code(), Some(1));
+        assert!(tls_slow_out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8(tls_slow_out.stderr)?,
+            "remote_host_unavailable\n"
+        );
+        assert!(
+            tls_elapsed < std::time::Duration::from_secs(2),
+            "process-level remote TLS ask timeout exceeded bound: {tls_elapsed:?}"
+        );
+    }
+
+    // Verify `cto` received all 4 asks via `drain` (including literal `--` prompt!).
+    let drain = Command::new(bin)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", tmp.path())
+        .args(["drain", "--home", &home_str, "--execution", "cto", "--format", "json"])
+        .output()?;
+    assert!(drain.status.success());
+    let drain_val: Value = serde_json::from_slice(&drain.stdout)?;
+    assert_eq!(drain_val["count"], 4, "{drain_val}");
+    assert_eq!(drain_val["items"][0]["id"], cid);
+    assert_eq!(drain_val["items"][0]["source"], "ask");
+    assert_eq!(drain_val["items"][1]["id"], raw_decoded.correlation_id);
+    assert_eq!(drain_val["items"][2]["id"], raw_nosock_dec.correlation_id);
+    assert_eq!(drain_val["items"][3]["id"], dash_dec.correlation_id);
+    assert_eq!(drain_val["items"][3]["prompt"], "--");
+
+    for seat in ["cto", "worker-lead", "locked-seat"] {
+        let _ = Command::new(bin)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", tmp.path())
+            .args(["stop", "--home", &home_str, "--execution", seat])
+            .output();
+    }
+    Ok(())
+}
