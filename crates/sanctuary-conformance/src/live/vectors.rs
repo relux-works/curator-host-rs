@@ -454,6 +454,7 @@ fn check_sequences(response: &Value) -> Result<()> {
 struct Target {
     stop: Arc<AtomicBool>,
     attempts: Arc<AtomicUsize>,
+    last_error: Arc<std::sync::Mutex<Option<String>>>,
     thread: Option<thread::JoinHandle<Result<()>>>,
 }
 impl Target {
@@ -463,45 +464,64 @@ impl Target {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let attempts = Arc::new(AtomicUsize::new(0));
+        let last_error: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
         let flag = stop.clone();
         let count = attempts.clone();
+        let err_slot = last_error.clone();
         let thread = thread::spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                let (mut stream, _) = match listener.accept() {
-                    Ok(c) => c,
-                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
-                };
-                stream.set_read_timeout(Some(SHORT))?;
-                stream.set_write_timeout(Some(SHORT))?;
-                let mut reader = BufReader::new(stream.try_clone()?);
-                let mut raw = String::new();
-                reader
-                    .by_ref()
-                    .take(MAX_FRAME_BYTES as u64)
-                    .read_line(&mut raw)?;
-                let request: Value = serde_json::from_str(&raw)?;
-                let code =
-                    if request["op"] == "enqueue" && count.fetch_add(1, Ordering::Relaxed) == 0 {
-                        "stale_session"
-                    } else {
-                        "ok"
+            let run = (|| -> Result<()> {
+                while !flag.load(Ordering::Relaxed) {
+                    let (mut stream, _) = match listener.accept() {
+                        Ok(c) => c,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(10));
+                            continue;
+                        }
+                        Err(e) => return Err(e.into()),
                     };
-                send(
-                    &mut stream,
-                    &json!({"code":code,"state":{"execution":"target","epoch":2}}),
-                )?;
+                    // Darwin/BSD `accept()` inherits `O_NONBLOCK` from the listening socket;
+                    // switch back to blocking mode so `set_read_timeout(SHORT)` waits reliably
+                    // under load instead of spuriously failing with `WouldBlock`.
+                    stream.set_nonblocking(false)?;
+                    stream.set_read_timeout(Some(SHORT))?;
+                    stream.set_write_timeout(Some(SHORT))?;
+                    let mut reader = BufReader::new(stream.try_clone()?);
+                    let mut raw = String::new();
+                    reader
+                        .by_ref()
+                        .take(MAX_FRAME_BYTES as u64)
+                        .read_line(&mut raw)?;
+                    let request: Value = serde_json::from_str(&raw)?;
+                    let code =
+                        if request["op"] == "enqueue" && count.fetch_add(1, Ordering::Relaxed) == 0 {
+                            "stale_session"
+                        } else {
+                            "ok"
+                        };
+                    send(
+                        &mut stream,
+                        &json!({"code":code,"state":{"execution":"target","epoch":2}}),
+                    )?;
+                }
+                Ok(())
+            })();
+            if let Err(ref e) = run
+                && let Ok(mut slot) = err_slot.lock()
+            {
+                *slot = Some(e.to_string());
             }
-            Ok(())
+            run
         });
         Ok(Self {
             stop,
             attempts,
+            last_error,
             thread: Some(thread),
         })
+    }
+
+    fn last_error_snapshot(&self) -> Option<String> {
+        self.last_error.lock().ok().and_then(|g| g.clone())
     }
 }
 impl Drop for Target {
@@ -523,6 +543,7 @@ pub(super) fn scars(binary: &Path) -> Result<()> {
     daemon.request(json!({"op":"reminder.add","reminder":{"id":"repeat","prompt":"event reminder","trigger_event":"goal_step","enabled":true,"once":false}}))?;
     goal(&daemon, 4)?;
     daemon.request(json!({"op":"goal.advance"}))?;
+    let mut last_retry_hooks = Value::Null;
     eventually(Duration::from_secs(12), || {
         let started = Instant::now();
         let s = daemon.status()?;
@@ -534,18 +555,42 @@ pub(super) fn scars(binary: &Path) -> Result<()> {
             contains_id(&s, "wake_hooks", "failed"),
             "failed once hook removed before confirmed delivery"
         );
+        last_retry_hooks = s["state"]["wake_hooks"].clone();
         Ok(target.attempts.load(Ordering::Relaxed) >= 2 && !contains_id(&s, "wake_hooks", "retry"))
+    })
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "SHELL-V09 successful-retry predicate failed ({e}); target_attempts={}, target_error={:?}, wake_hooks={last_retry_hooks}",
+            target.attempts.load(Ordering::Relaxed),
+            target.last_error_snapshot()
+        )
     })?;
-    eventually(Duration::from_secs(12), || {
+    // Missing-socket retry exhaustion spans 5 backoff delays (250+500+1000+2000+4000 = 7.75s)
+    // across 6 attempts; allow a bounded 20s ceiling strictly for this exhaustion predicate.
+    let mut last_failed_hooks = Value::Null;
+    eventually(Duration::from_secs(20), || {
         let s = daemon.status()?;
+        ensure!(
+            contains_id(&s, "wake_hooks", "failed"),
+            "failed once hook removed before retry exhaustion"
+        );
+        last_failed_hooks = s["state"]["wake_hooks"].clone();
         Ok(s["state"]["wake_hooks"].as_array().is_some_and(|hooks| {
             hooks.iter().any(|h| {
                 h["id"] == "failed"
-                    && h["last_delivery_error"]
-                        .as_str()
-                        .is_some_and(|s| !s.is_empty())
+                    && h["last_delivery_error"].as_str().is_some_and(|err| {
+                        err == "host_unavailable after 6 attempts"
+                            || err == "ENOENT after 6 attempts"
+                    })
             })
         }))
+    })
+    .map_err(|e| {
+        anyhow::anyhow!(
+            "SHELL-V09 missing-socket retry-exhaustion predicate failed ({e}); target_attempts={}, target_error={:?}, wake_hooks={last_failed_hooks}",
+            target.attempts.load(Ordering::Relaxed),
+            target.last_error_snapshot()
+        )
     })?;
     daemon.request(json!({"op":"goal.advance"}))?;
     eventually(SHORT, || {
@@ -1036,21 +1081,60 @@ pub(super) fn keyed_coalesce(binary: &Path) -> Result<()> {
             == "conflicting_id_and_coalesce_key",
         "conflicting id + coalesce_key admitted"
     );
+    let n1 = rpc(
+        &daemon.socket,
+        &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"id":"v11-n1","reference":"v11-n1","prompt":"normal baseline"}}),
+    )?;
+    ensure!(
+        n1["code"] == "ok"
+            && n1["state"]["sequence"] == 1
+            && n1["state"]["records"][0]["sequence"] == 1,
+        "n1={n1}"
+    );
     let r1 = rpc(
         &daemon.socket,
         &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"coalesce_key":"cam:v11","prompt":"f1"}}),
     )?;
-    ensure!(r1["code"] == "ok" && r1["state"]["sequence"] == 1, "r1={r1}");
+    ensure!(
+        r1["code"] == "ok"
+            && r1["state"]["sequence"] == 2
+            && r1["state"]["records"][1]["sequence"] == 2
+            && r1["state"]["records"][1]["notice"]["coalesce_key"] == "cam:v11",
+        "r1={r1}"
+    );
+    // Unchanged-priority keyed replacement MUST preserve BOTH `state.sequence` and exact `record.sequence` (2).
     let r2 = rpc(
         &daemon.socket,
-        &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"coalesce_key":"cam:v11","prompt":"f2","urgent":true}}),
+        &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"coalesce_key":"cam:v11","prompt":"f2"}}),
     )?;
     ensure!(
         r2["code"] == "ok"
-            && r2["state"]["sequence"] == 1
+            && r2["state"]["sequence"] == 2
             && r2["state"]["coalesced_total"] == 1
-            && r2["state"]["records"][0]["notice"]["coalesced_count"] == 1,
-        "headless keyed replacement failed: {r2}"
+            && r2["state"]["records"][0]["notice"]["id"] == "v11-n1"
+            && r2["state"]["records"][0]["sequence"] == 1
+            && r2["state"]["records"][1]["notice"]["coalesce_key"] == "cam:v11"
+            && r2["state"]["records"][1]["sequence"] == 2
+            && r2["state"]["records"][1]["notice"]["coalesced_count"] == 1,
+        "unchanged-priority headless keyed replacement failed: {r2}"
+    );
+    // Priority escalation (`normal -> urgent`) promotes `cam:v11` into slot 0 (`seq=1`) ahead of `v11-n1` (`seq=2`)
+    // while keeping `state.sequence == 2` and contiguous record sequences (`SPEC-005` `AS-DELIV-005`).
+    let r3 = rpc(
+        &daemon.socket,
+        &json!({"op":"enqueue","execution":"v11-h","epoch":ep,"notice":{"coalesce_key":"cam:v11","prompt":"f3","urgent":true}}),
+    )?;
+    ensure!(
+        r3["code"] == "ok"
+            && r3["state"]["sequence"] == 2
+            && r3["state"]["coalesced_total"] == 2
+            && r3["state"]["records"][0]["notice"]["coalesce_key"] == "cam:v11"
+            && r3["state"]["records"][0]["sequence"] == 1
+            && r3["state"]["records"][0]["effective_urgent"] == true
+            && r3["state"]["records"][0]["notice"]["coalesced_count"] == 2
+            && r3["state"]["records"][1]["notice"]["id"] == "v11-n1"
+            && r3["state"]["records"][1]["sequence"] == 2,
+        "urgent-escalation headless keyed replacement failed: {r3}"
     );
     ensure!(
         rpc(
@@ -1060,7 +1144,7 @@ pub(super) fn keyed_coalesce(binary: &Path) -> Result<()> {
             == "ok",
         "release failed"
     );
-    applied(&daemon, 1)?;
+    applied(&daemon, 2)?;
     daemon.stop()?;
 
     // 2. Interactive wait_only 31-op contract: consumer.{acquire,reconcile,complete,release} + wait_max_items=1.
@@ -2150,6 +2234,47 @@ mod tests {
             2,
             "down-rev mock must record frames from every queued connection: {frames2:?}"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scars_target_handles_delayed_write_after_nonblocking_accept() -> Result<()> {
+        use std::io::{BufRead, Write};
+        use std::os::unix::net::UnixStream;
+
+        let dir = tempfile::Builder::new()
+            .prefix("scars-target-")
+            .tempdir_in("/tmp")?;
+        let sock = dir.path().join("target.sock");
+        let target = Target::start(&sock)?;
+
+        // Attempt 1: connect, sleep 50ms BEFORE writing (reproduces BSD inherited O_NONBLOCK
+        // WouldBlock race when Target accepts before client write lands!) -> must get stale_session.
+        {
+            let mut s1 = UnixStream::connect(&sock)?;
+            s1.set_read_timeout(Some(Duration::from_secs(2)))?;
+            thread::sleep(Duration::from_millis(50));
+            s1.write_all(b"{\"op\":\"enqueue\"}\n")?;
+            s1.flush()?;
+            let mut line = String::new();
+            BufReader::new(s1).read_line(&mut line)?;
+            let v: Value = serde_json::from_str(&line)?;
+            assert_eq!(v["code"], "stale_session");
+        }
+        // Attempt 2: delayed write -> must get ok and attempts == 2 with zero target errors!
+        {
+            let mut s2 = UnixStream::connect(&sock)?;
+            s2.set_read_timeout(Some(Duration::from_secs(2)))?;
+            thread::sleep(Duration::from_millis(50));
+            s2.write_all(b"{\"op\":\"enqueue\"}\n")?;
+            s2.flush()?;
+            let mut line = String::new();
+            BufReader::new(s2).read_line(&mut line)?;
+            let v: Value = serde_json::from_str(&line)?;
+            assert_eq!(v["code"], "ok");
+        }
+        assert_eq!(target.attempts.load(Ordering::Relaxed), 2);
+        assert_eq!(target.last_error_snapshot(), None);
         Ok(())
     }
 }

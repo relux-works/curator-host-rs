@@ -143,6 +143,7 @@ pub(crate) enum Interactive {
 
 struct RunnerLink {
     client: RunnerClient,
+    instance: String,
     epoch: u64,
     offset: i64,
     partial: Vec<u8>,
@@ -214,6 +215,38 @@ enum GoalAuthority {
 struct LocalClaimGuard<'a> {
     host: &'a Host,
     token: Option<DeliveryClaimToken>,
+}
+
+struct HeadlessPreemptReservation {
+    runner_pid: i64,
+    runner_gen: u64,
+    runner_instance: String,
+    record_id: String,
+    coalesce_key: String,
+}
+
+struct HeadlessPreemptGuard<'a> {
+    host: &'a Host,
+    reservation: Option<HeadlessPreemptReservation>,
+}
+
+impl<'a> HeadlessPreemptGuard<'a> {
+    fn reservation(&self) -> Option<&HeadlessPreemptReservation> {
+        self.reservation.as_ref()
+    }
+}
+
+impl Drop for HeadlessPreemptGuard<'_> {
+    fn drop(&mut self) {
+        if self.reservation.take().is_some() {
+            {
+                let mut inner = self.host.lock();
+                inner.headless_preempt_inflight =
+                    inner.headless_preempt_inflight.saturating_sub(1);
+            }
+            self.host.wake.notify_one();
+        }
+    }
 }
 
 impl<'a> LocalClaimGuard<'a> {
@@ -316,6 +349,7 @@ pub(crate) struct Inner {
     /// permitting retry strictly for occupied or freeze-interrupted hooks.
     goal_stalled_dispatched: Option<GoalStalledDispatched>,
     runner_writes: i64,
+    headless_preempt_inflight: usize,
     check_running: bool,
     check_result: Option<(GoalTag, u64, u64, u64, bool, String)>,
     pub attach_active: bool,
@@ -1328,8 +1362,9 @@ pub(crate) fn apply_guard(s: &mut State, g: SessionGuardState) {
 
 /// Production reconciliation mutation shared by `poll_runner_output` and
 /// regression tests: promotes matched `Unknown` records to `Applied` via
-/// total-applied `core::mark_applied`, and reopens the fence when zero unknown
-/// records remain and the runner is healthy.
+/// total-applied `core::mark_applied`, and reopens the fence and input state
+/// when zero unknown records remain, the boundary is consistent, and the runner
+/// is healthy.
 pub(crate) fn apply_reconciled_records(
     s: &mut State,
     matched_ids: &HashSet<String>,
@@ -1368,8 +1403,14 @@ pub(crate) fn apply_reconciled_records(
         }
     }
     let remaining = unknown_in_flight(s);
-    if remaining == 0 && s.acp_inflight.is_none() && runner_healthy {
+    if remaining == 0
+        && s.acp_inflight.is_none()
+        && s.acp_media_quarantined_reason.is_empty()
+        && runner_healthy
+        && !Host::has_queued_before_issued(&s.records)
+    {
         let g = core::reconcile_fence(guard_of(s), true, 0).map_err(core_err)?;
+        let g = core::reconcile_input_state(g, true, 0).map_err(core_err)?;
         apply_guard(s, g);
         Ok(g.fence == Fence::Open)
     } else {
@@ -5369,6 +5410,7 @@ impl Host {
     ) -> Result<u32, TransportError> {
         let mut g = guard_of(s);
         let unknown_headless = unknown_in_flight(s);
+        let inconsistent_boundary = Self::has_queued_before_issued(&s.records);
         let unknown_total = unknown_headless
             .saturating_add(u32::from(s.acp_inflight.is_some()))
             .saturating_add(u32::from(!s.acp_media_quarantined_reason.is_empty()));
@@ -5379,6 +5421,13 @@ impl Host {
                 && let Ok(next) = core::set_input_state(g, InputState::Unknown)
             {
                 g = next;
+            }
+        } else if inconsistent_boundary {
+            // Never auto-reopen an `Unknown` fence across an inconsistent
+            // `[Queued, Applied]` recovery boundary while preserving explicit
+            // `Held` / `frozen` fences untouched (`DIR-318` P2-1).
+            if g.fence != Fence::Held && !s.frozen {
+                g = core::mark_fence_unknown(g);
             }
         } else if let Ok(next) = core::reconcile_fence(g, healthy, 0) {
             g = next;
@@ -5507,6 +5556,13 @@ impl Host {
             if Self::reconcile_startup_state(&mut fin, healthy, self.cfg.input_state).is_err() {
                 continue;
             }
+            if mode == WireMode::Headless
+                && !fin.stop_requested
+                && !fin.security_stopped
+                && fin.records.len() >= 2
+            {
+                Self::reorder_queued_urgent_first(fin.records.make_mut());
+            }
             if let Some(ref hook) = supervisor_hook
                 && !fin.wake_hooks.iter().any(|h| h.id == hook.id)
             {
@@ -5588,6 +5644,13 @@ impl Host {
                 // strictly preserving in-flight `Unknown` records.
                 let _ = suppress_obsolete_goal_notices(inner, s)?;
                 let unknown_total = Self::reconcile_startup_state(s, healthy, explicit_input)?;
+                if s.mode.unwrap_or_default() == WireMode::Headless
+                    && !s.stop_requested
+                    && !s.security_stopped
+                    && s.records.len() >= 2
+                {
+                    Self::reorder_queued_urgent_first(s.records.make_mut());
+                }
                 if let Some(hook) = supervisor_hook
                     && !s.wake_hooks.iter().any(|h| h.id == hook.id)
                 {
@@ -5716,13 +5779,14 @@ impl Host {
             self.runner_started_at_for(pid).await
         };
         self.commit(|_, s| {
-            s.runner_instance = instance;
+            s.runner_instance = instance.clone();
             s.runner_pid = pid;
             s.runner_started_at = started_at;
             Ok(())
         })?;
         *link = Some(RunnerLink {
             client,
+            instance,
             epoch,
             offset: resp.base_offset,
             partial: Vec::new(),
@@ -5731,7 +5795,7 @@ impl Host {
         });
         self.runner_gen_seq
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-        Ok(!resp.exited)
+        Ok(!resp.exited && !resp.overflow && !resp.output_ended)
     }
 
     async fn start_interactive(&self) -> Result<(), TransportError> {
@@ -6584,83 +6648,262 @@ impl Host {
         Ok(())
     }
 
+    fn record_is_urgent(record: &Record) -> bool {
+        record.effective_urgent || record.notice.urgent || record.notice.interrupt
+    }
+
+    /// Returns the first index strictly after the last issued (`Unknown` or
+    /// non-suppressed `Applied`) record.
+    fn unissued_queued_start(records: &[Record]) -> usize {
+        records
+            .iter()
+            .rposition(|r| {
+                r.state == WireRecordState::Unknown
+                    || (r.state == WireRecordState::Applied && !r.suppressed)
+            })
+            .map_or(0, |idx| idx + 1)
+    }
+
+    /// Detects an inconsistent legacy/corrupt recovery boundary where any
+    /// `Queued` record precedes an issued (`Unknown` or non-suppressed
+    /// `Applied`) record (which would otherwise violate monotonic runner
+    /// sequence writes).
+    pub(crate) fn has_queued_before_issued(records: &[Record]) -> bool {
+        let start = Self::unissued_queued_start(records);
+        records[..start]
+            .iter()
+            .any(|r| r.state == WireRecordState::Queued)
+    }
+
+    /// Restores stable urgent-first ordering strictly across unissued `Queued`
+    /// slots after the last issued (`Unknown` or non-suppressed `Applied`)
+    /// record (`SPEC-005` `AS-DELIV-005`, `CONF-001` V5).
+    ///
+    /// Every already-issued (`Unknown`/`Applied`) and suppressed record stays
+    /// immutable at its exact index and `sequence`. Only unissued `Queued`
+    /// slots after the last issued record are stably partitioned (urgent FIFO
+    /// ahead of normal FIFO) and assigned the exact contiguous slot sequences,
+    /// preserving `records[i].sequence == base + i`, `s.sequence == last`, and
+    /// strictly increasing runner write sequences (`runner.rs`).
+    fn reorder_queued_urgent_first(records: &mut [Record]) {
+        let start = Self::unissued_queued_start(records);
+        let queued_indices: Vec<usize> = records[start..]
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.state == WireRecordState::Queued)
+            .map(|(offset, _)| start + offset)
+            .collect();
+        if queued_indices.len() < 2 {
+            return;
+        }
+        let mut seen_normal = false;
+        let mut needs_reorder = false;
+        for &idx in &queued_indices {
+            if Self::record_is_urgent(&records[idx]) {
+                if seen_normal {
+                    needs_reorder = true;
+                    break;
+                }
+            } else {
+                seen_normal = true;
+            }
+        }
+        if !needs_reorder {
+            return;
+        }
+        let slot_seqs: Vec<u64> = queued_indices
+            .iter()
+            .map(|&idx| records[idx].sequence)
+            .collect();
+        let mut urgent = Vec::with_capacity(queued_indices.len());
+        let mut normal = Vec::with_capacity(queued_indices.len());
+        for &idx in &queued_indices {
+            let rec = std::mem::take(&mut records[idx]);
+            if Self::record_is_urgent(&rec) {
+                urgent.push(rec);
+            } else {
+                normal.push(rec);
+            }
+        }
+        for ((&idx, &seq), mut rec) in queued_indices
+            .iter()
+            .zip(slot_seqs.iter())
+            .zip(urgent.into_iter().chain(normal))
+        {
+            rec.sequence = seq;
+            records[idx] = rec;
+        }
+    }
+
     /// Appends or in-place replaces a headless record via verified core
-    /// verdicts (`enqueue_record` / `replace_queued_record`).
+    /// verdicts (`enqueue_record` / `replace_queued_record`), maintaining
+    /// stable urgent-first ordering across unissued `Queued` slots.
+    #[cfg(test)]
     fn enqueue_record(&self, notice: Notice) -> Result<Record, TransportError> {
         self.enqueue_record_with_origin(notice, None)?
             .ok_or_else(|| coded("invalid_notice"))
     }
 
+    #[cfg(test)]
     fn enqueue_record_with_origin(
         &self,
         notice: Notice,
         internal_origin: Option<InternalNoticeOrigin>,
     ) -> Result<Option<Record>, TransportError> {
+        let (rec, _guard) = self.enqueue_record_with_origin_inner(notice, internal_origin, false)?;
+        Ok(rec)
+    }
+
+    fn enqueue_record_for_op(
+        &self,
+        notice: Notice,
+    ) -> Result<(Record, HeadlessPreemptGuard<'_>), TransportError> {
+        let (rec, guard) = self.enqueue_record_with_origin_inner(notice, None, true)?;
+        let rec = rec.ok_or_else(|| coded("invalid_notice"))?;
+        Ok((rec, guard))
+    }
+
+    fn enqueue_record_with_origin_inner(
+        &self,
+        notice: Notice,
+        internal_origin: Option<InternalNoticeOrigin>,
+        reserve_preempt: bool,
+    ) -> Result<(Option<Record>, HeadlessPreemptGuard<'_>), TransportError> {
         validate_notice(&notice).map_err(|e| match e {
             sanctuary_wire::NoticeError::InvalidCoalesceKey => coded("invalid_coalesce_key"),
             _ => coded("invalid_notice"),
         })?;
         let adapter = self.cfg.adapter.clone();
-        let res = self.commit_admission(|_, s| {
-            if let Some(origin) = internal_origin.as_ref()
-                && internal_origin_is_obsolete_for_enqueue(s, origin)
-            {
-                return Ok(None);
-            }
-            let g = guard_of(s);
-            core::check_not_security_stopped(g).map_err(core_err)?;
-            core::check_not_stop_requested(g).map_err(core_err)?;
-            if !notice.coalesce_key.is_empty() {
-                if let Some(idx) = s.records.iter().position(|r| {
-                    r.notice.coalesce_key == notice.coalesce_key
-                        && r.state == WireRecordState::Queued
-                }) {
-                    let candidate = sanctuary_core::CandidateState::from(s.records[idx].state);
-                    let _ = core::replace_queued_record(mailbox_applied_total_of(s), candidate)
-                        .map_err(core_err)?;
-                    let prior = &s.records[idx];
-                    let effective_interrupt =
-                        prior.effective_interrupt || prior.notice.interrupt || notice.interrupt;
-                    let effective_urgent = prior.effective_urgent
-                        || prior.notice.urgent
-                        || notice.urgent
-                        || notice.interrupt
-                        || effective_interrupt;
-                    let mut rep_notice = notice.clone();
-                    rep_notice.coalesced_count = prior.notice.coalesced_count.saturating_add(1);
-                    let digest = digest_notice_mode(&s.notice_mode, &rep_notice, &s.selection);
-                    let candidate_record = Record {
-                        notice: rep_notice,
+        let mut reserved: Option<HeadlessPreemptReservation> = None;
+        let res = self.commit_admission_then(
+            |_, s| {
+                if let Some(origin) = internal_origin.as_ref()
+                    && internal_origin_is_obsolete_for_enqueue(s, origin)
+                {
+                    return Ok(None);
+                }
+                let g = guard_of(s);
+                core::check_not_security_stopped(g).map_err(core_err)?;
+                core::check_not_stop_requested(g).map_err(core_err)?;
+                if !notice.coalesce_key.is_empty() {
+                    if Self::has_queued_before_issued(&s.records) {
+                        return Err(coded("reconciliation_required"));
+                    }
+                    let unissued_start = Self::unissued_queued_start(&s.records);
+                    if let Some(rel_idx) = s.records[unissued_start..].iter().position(|r| {
+                        r.notice.coalesce_key == notice.coalesce_key
+                            && r.state == WireRecordState::Queued
+                    }) {
+                        let idx = unissued_start + rel_idx;
+                        let candidate = sanctuary_core::CandidateState::from(s.records[idx].state);
+                        let _ = core::replace_queued_record(mailbox_applied_total_of(s), candidate)
+                            .map_err(core_err)?;
+                        let prior = &s.records[idx];
+                        let effective_interrupt =
+                            prior.effective_interrupt || prior.notice.interrupt || notice.interrupt;
+                        let effective_urgent = prior.effective_urgent
+                            || prior.notice.urgent
+                            || notice.urgent
+                            || notice.interrupt
+                            || effective_interrupt;
+                        let mut rep_notice = notice.clone();
+                        rep_notice.coalesced_count =
+                            prior.notice.coalesced_count.saturating_add(1);
+                        let digest = digest_notice_mode(&s.notice_mode, &rep_notice, &s.selection);
+                        let rep_id = rep_notice.id.clone();
+                        let candidate_record = Record {
+                            notice: rep_notice,
+                            digest,
+                            sequence: prior.sequence,
+                            state: WireRecordState::Queued,
+                            effective_urgent,
+                            effective_interrupt,
+                            internal_origin: internal_origin.clone(),
+                            ..Record::default()
+                        };
+                        encode_adapter_record(&adapter, &candidate_record, &s.selection)?;
+                        let records = s.records.make_mut();
+                        records[idx] = candidate_record;
+                        if effective_urgent {
+                            Self::reorder_queued_urgent_first(records);
+                        }
+                        s.coalesced_total = s.coalesced_total.saturating_add(1);
+                        let placed = records
+                            .iter()
+                            .find(|r| r.notice.id == rep_id && r.state == WireRecordState::Queued)
+                            .cloned()
+                            .ok_or_else(|| coded("state_corrupt"))?;
+                        return Ok(Some(placed));
+                    }
+                    let effective_interrupt = notice.interrupt;
+                    let effective_urgent = notice.urgent || notice.interrupt;
+                    let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
+                    let new_id = notice.id.clone();
+                    let mut candidate_record = Record {
+                        notice: notice.clone(),
                         digest,
-                        sequence: prior.sequence,
+                        sequence: 0,
                         state: WireRecordState::Queued,
                         effective_urgent,
                         effective_interrupt,
                         internal_origin: internal_origin.clone(),
                         ..Record::default()
                     };
+                    // Preflight the full enriched keyed adapter envelope on append
+                    // too so near-limit keyed notices never lodge un-deliverable at
+                    // the head of the queue (`HS-RSHELL-016`).
                     encode_adapter_record(&adapter, &candidate_record, &s.selection)?;
-                    s.records.make_mut()[idx] = candidate_record.clone();
-                    s.coalesced_total = s.coalesced_total.saturating_add(1);
-                    return Ok(Some(candidate_record));
+                    let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
+                    let records = s.records.make_mut();
+                    for _ in 0..outcome.evicted_applied {
+                        if records.first().map(|r| r.state) == Some(WireRecordState::Applied) {
+                            records.remove(0);
+                        } else {
+                            return Err(coded("queue_capacity_exceeded"));
+                        }
+                    }
+                    candidate_record.sequence = outcome.assigned_sequence;
+                    records.push(candidate_record);
+                    if effective_urgent {
+                        Self::reorder_queued_urgent_first(records);
+                    }
+                    s.sequence = outcome.state.sequence;
+                    let placed = records
+                        .iter()
+                        .find(|r| r.notice.id == new_id && r.state == WireRecordState::Queued)
+                        .cloned()
+                        .ok_or_else(|| coded("state_corrupt"))?;
+                    return Ok(Some(placed));
                 }
-                let effective_interrupt = notice.interrupt;
-                let effective_urgent = notice.urgent || notice.interrupt;
+                let mut notice = notice;
+                if internal_origin.is_some()
+                    && s.records.iter().any(|r| r.notice.id == notice.id)
+                {
+                    let base_id = notice.id.clone();
+                    let sync_ref = notice.reference == base_id;
+                    while s.records.iter().any(|r| r.notice.id == notice.id) {
+                        let seq = self
+                            .keyed_id_seq
+                            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            .wrapping_add(1);
+                        notice.id = format!("{base_id}-{seq}");
+                    }
+                    if sync_ref {
+                        notice.reference = notice.id.clone();
+                    }
+                    validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
+                }
+                encode_adapter(&adapter, &notice, &s.selection)?;
                 let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
-                let mut candidate_record = Record {
-                    notice: notice.clone(),
-                    digest,
-                    sequence: 0,
-                    state: WireRecordState::Queued,
-                    effective_urgent,
-                    effective_interrupt,
-                    internal_origin: internal_origin.clone(),
-                    ..Record::default()
-                };
-                // Preflight the full enriched keyed adapter envelope on append
-                // too so near-limit keyed notices never lodge un-deliverable at
-                // the head of the queue (`HS-RSHELL-016`).
-                encode_adapter_record(&adapter, &candidate_record, &s.selection)?;
+                if let Some(existing) = s.records.iter().find(|r| r.notice.id == notice.id) {
+                    if existing.digest != digest
+                        || existing.internal_origin != internal_origin
+                        || existing.suppressed
+                    {
+                        return Err(coded("request_conflict"));
+                    }
+                    return Ok(Some(existing.clone()));
+                }
                 let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
                 let records = s.records.make_mut();
                 for _ in 0..outcome.evicted_applied {
@@ -6670,76 +6913,87 @@ impl Host {
                         return Err(coded("queue_capacity_exceeded"));
                     }
                 }
-                candidate_record.sequence = outcome.assigned_sequence;
-                records.push(candidate_record.clone());
+                let new_id = notice.id.clone();
+                let is_urgent = notice.urgent || notice.interrupt;
+                let record = Record {
+                    notice,
+                    digest,
+                    sequence: outcome.assigned_sequence,
+                    state: WireRecordState::Queued,
+                    internal_origin: internal_origin.clone(),
+                    ..Record::default()
+                };
+                records.push(record);
+                if is_urgent {
+                    Self::reorder_queued_urgent_first(records);
+                }
                 s.sequence = outcome.state.sequence;
-                return Ok(Some(candidate_record));
-            }
-            let mut notice = notice;
-            if internal_origin.is_some()
-                && s.records.iter().any(|r| r.notice.id == notice.id)
-            {
-                let base_id = notice.id.clone();
-                let sync_ref = notice.reference == base_id;
-                while s.records.iter().any(|r| r.notice.id == notice.id) {
-                    let seq = self
-                        .keyed_id_seq
-                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                        .wrapping_add(1);
-                    notice.id = format!("{base_id}-{seq}");
-                }
-                if sync_ref {
-                    notice.reference = notice.id.clone();
-                }
-                validate_notice(&notice).map_err(|_| coded("invalid_notice"))?;
-            }
-            encode_adapter(&adapter, &notice, &s.selection)?;
-            let digest = digest_notice_mode(&s.notice_mode, &notice, &s.selection);
-            if let Some(existing) = s.records.iter().find(|r| r.notice.id == notice.id) {
-                if existing.digest != digest
-                    || existing.internal_origin != internal_origin
-                    || existing.suppressed
+                let placed = records
+                    .iter()
+                    .find(|r| r.notice.id == new_id && r.state == WireRecordState::Queued)
+                    .cloned()
+                    .ok_or_else(|| coded("state_corrupt"))?;
+                Ok(Some(placed))
+            },
+            |inner, placed| {
+                if reserve_preempt
+                    && let Some(rec) = placed.as_ref()
                 {
-                    return Err(coded("request_conflict"));
+                    let interrupt = rec.effective_interrupt || rec.notice.interrupt;
+                    let me = i64::from(std::process::id());
+                    let runner_pid = inner.state.runner_pid;
+                    if interrupt
+                        && rec.state == WireRecordState::Queued
+                        && Self::wait_delivery_admitted(&inner.state)
+                        && runner_pid > 1
+                        && runner_pid != me
+                    {
+                        inner.headless_preempt_inflight =
+                            inner.headless_preempt_inflight.saturating_add(1);
+                        reserved = Some(HeadlessPreemptReservation {
+                            runner_pid,
+                            runner_gen: self
+                                .runner_gen_seq
+                                .load(std::sync::atomic::Ordering::Acquire),
+                            runner_instance: inner.state.runner_instance.clone(),
+                            record_id: rec.notice.id.clone(),
+                            coalesce_key: rec.notice.coalesce_key.clone(),
+                        });
+                    }
                 }
-                return Ok(Some(existing.clone()));
-            }
-            let outcome = core::enqueue_record(mailbox_of(s)).map_err(core_err)?;
-            let records = s.records.make_mut();
-            for _ in 0..outcome.evicted_applied {
-                if records.first().map(|r| r.state) == Some(WireRecordState::Applied) {
-                    records.remove(0);
-                } else {
-                    return Err(coded("queue_capacity_exceeded"));
-                }
-            }
-            let record = Record {
-                notice,
-                digest,
-                sequence: outcome.assigned_sequence,
-                state: WireRecordState::Queued,
-                internal_origin: internal_origin.clone(),
-                ..Record::default()
-            };
-            records.push(record.clone());
-            s.sequence = outcome.state.sequence;
-            Ok(Some(record))
-        })?;
-        if res.is_some() {
+            },
+        )?;
+        let guard = HeadlessPreemptGuard {
+            host: self,
+            reservation: reserved,
+        };
+        if res.is_some() && guard.reservation().is_none() {
             self.wake.notify_one();
         }
-        Ok(res)
+        Ok((res, guard))
     }
 
     /// One headless delivery: queued -> unknown -> runner write -> applied.
     /// Returns `Ok(true)` when a record was settled.
     pub(crate) async fn deliver_one(&self) -> Result<bool, TransportError> {
+        enum DeliverPick {
+            None,
+            BoundaryFenceUnknown {
+                transitioned: bool,
+                epoch: u64,
+                queued: usize,
+            },
+            Record(Box<Record>, Vec<u8>),
+        }
         // Fast check without spawning `ps` on idle ticks: skip immediately when
-        // delivery is not admitted or there is nothing queued.
+        // delivery is not admitted, preemption is in flight, or nothing is queued.
         {
             let inner = self.lock();
             let s = &inner.state;
-            if core::admit_delivery(guard_of(s)).is_err()
+            if inner.headless_preempt_inflight > 0
+                || s.mode.unwrap_or_default() != WireMode::Headless
+                || s.runner_instance.is_empty()
+                || core::admit_delivery(guard_of(s)).is_err()
                 || unknown_in_flight(s) > 0
                 || !s.records.iter().any(|r| r.state == WireRecordState::Queued)
             {
@@ -6763,30 +7017,70 @@ impl Host {
         let picked = self.commit_transition(
             CommitKind::Mandatory,
             |inner, s| {
-                if core::admit_delivery(guard_of(s)).is_err() || unknown_in_flight(s) > 0 {
-                    return Ok(None);
+                if inner.headless_preempt_inflight > 0
+                    || s.mode.unwrap_or_default() != WireMode::Headless
+                    || s.epoch != link.epoch
+                    || s.runner_instance.is_empty()
+                    || core::admit_delivery(guard_of(s)).is_err()
+                    || unknown_in_flight(s) > 0
+                {
+                    return Ok(DeliverPick::None);
                 }
                 let _ = suppress_obsolete_goal_notices(inner, s)?;
-                let Some(idx) = s
-                    .records
+                if Self::has_queued_before_issued(&s.records) {
+                    let prev = s.fence;
+                    let g = core::mark_fence_unknown(guard_of(s));
+                    apply_guard(s, g);
+                    let queued = s
+                        .records
+                        .iter()
+                        .filter(|r| r.state == WireRecordState::Queued)
+                        .count();
+                    return Ok(DeliverPick::BoundaryFenceUnknown {
+                        transitioned: prev != Some(WireFence::Unknown),
+                        epoch: s.epoch,
+                        queued,
+                    });
+                }
+                let unissued_start = Self::unissued_queued_start(&s.records);
+                let Some(rel_idx) = s.records[unissued_start..]
                     .iter()
                     .position(|r| r.state == WireRecordState::Queued)
                 else {
-                    return Ok(None);
+                    return Ok(DeliverPick::None);
                 };
+                let idx = unissued_start + rel_idx;
                 // Encode the final delivery projection BEFORE committing `Unknown`
                 // so an encoding refusal never fences an unwritten record.
                 let encoded = encode_adapter_record(&adapter, &s.records[idx], &s.selection)?;
                 let records = s.records.make_mut();
                 records[idx].state = WireRecordState::Unknown;
-                Ok(Some((records[idx].clone(), encoded)))
+                Ok(DeliverPick::Record(Box::new(records[idx].clone()), encoded))
             },
             |inner, _| {
                 inner.prune_tracking();
             },
         )?;
-        let Some((record, encoded)) = picked else {
-            return Ok(false);
+        let (record, encoded) = match picked {
+            DeliverPick::None => return Ok(false),
+            DeliverPick::BoundaryFenceUnknown {
+                transitioned,
+                epoch,
+                queued,
+            } => {
+                drop(link_guard);
+                if transitioned {
+                    self.fire_event(
+                        "intervention_needed",
+                        &format!("fence:unknown:{epoch}:boundary"),
+                        &format!(
+                            "fence transitioned to unknown (reason=reconciliation_required, queued={queued}); queued record precedes issued record"
+                        ),
+                    );
+                }
+                return Ok(false);
+            }
+            DeliverPick::Record(record, encoded) => (*record, encoded),
         };
         let id = record.notice.id.clone();
         let seq = record.sequence;
@@ -6852,26 +7146,28 @@ impl Host {
 
     /// Observes unread headless stdout and promotes any `Unknown` record
     /// whose delayed `applied` line has arrived. Once all such records are
-    /// proven applied and the runner is
-    /// healthy, reopens the fence through Lean-4-verified `core::reconcile_fence`
-    /// and wakes delivery (BUG-006; parity with Go `reconcileAppliedFixtureRecords`).
+    /// proven applied and the runner is healthy (`!exited && !overflow &&
+    /// !output_ended`), reopens the fence through Lean-4-verified
+    /// `core::reconcile_fence` + `core::reconcile_input_state` and wakes
+    /// delivery (BUG-006; parity with Go `reconcileAppliedFixtureRecords`).
     pub(crate) async fn poll_runner_output(&self, blocking_lock: bool) -> bool {
         if self.interactive_active() || self.is_shutting_down() {
             return false;
         }
-        let (execution, unknown_ids) = {
+        // Minimal frozen-release guard: never consume buffered runner ACKs
+        // while an Unknown record cannot legally be settled (frozen/stopped).
+        {
             let inner = self.lock();
             let s = &inner.state;
-            let reconcile = !s.frozen && !s.stop_requested && !s.security_stopped
-                && s.fence == Some(WireFence::Unknown);
-            let ids: Vec<String> = s
-                .records
-                .iter()
-                .filter(|r| reconcile && r.state == WireRecordState::Unknown)
-                .map(|r| r.notice.id.clone())
-                .collect();
-            (s.execution.clone(), ids)
-        };
+            if unknown_in_flight(s) > 0
+                && (s.frozen
+                    || s.stop_requested
+                    || s.security_stopped
+                    || s.fence != Some(WireFence::Unknown))
+            {
+                return false;
+            }
+        }
         let mut link_guard = if blocking_lock {
             self.runner.lock().await
         } else {
@@ -6883,18 +7179,33 @@ impl Host {
         let Some(link) = link_guard.as_mut() else {
             return false;
         };
+        let (execution, unknown_ids) = {
+            let inner = self.lock();
+            let s = &inner.state;
+            let any_unknown = unknown_in_flight(s) > 0;
+            let reconcile = !s.frozen
+                && !s.stop_requested
+                && !s.security_stopped
+                && s.fence == Some(WireFence::Unknown);
+            if any_unknown && !reconcile {
+                return false;
+            }
+            let ids: Vec<String> = s
+                .records
+                .iter()
+                .filter(|r| reconcile && r.state == WireRecordState::Unknown)
+                .map(|r| r.notice.id.clone())
+                .collect();
+            (s.execution.clone(), ids)
+        };
         let status = runner_req("status", &execution, link.epoch);
-        let Ok(mut st) = link
-            .client
-            .call(&status)
-            .await
-        else {
+        let Ok(mut st) = link.client.call(&status).await else {
             return false;
         };
         if st.code != "ok" || st.overflow {
             return false;
         }
-        let runner_healthy = !st.exited && !st.overflow;
+        let mut runner_healthy = !st.exited && !st.overflow && !st.output_ended;
         let mut matched_ids = HashSet::new();
         for _ in 0..16 {
             if link.offset >= st.offset {
@@ -6907,11 +7218,14 @@ impl Host {
                 // Reaping and stdout collection run independently. Give
                 // the collector a bounded window to publish the last bytes.
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                let Ok(next) = link.client.call(&status).await else { break };
+                let Ok(next) = link.client.call(&status).await else {
+                    break;
+                };
                 if next.code != "ok" || next.overflow {
                     break;
                 }
                 st = next;
+                runner_healthy = !st.exited && !st.overflow && !st.output_ended;
                 continue;
             }
             let mut read = runner_req("read", &execution, link.epoch);
@@ -6921,6 +7235,9 @@ impl Host {
             };
             if resp.code != "ok" {
                 break;
+            }
+            if resp.exited || resp.overflow || resp.output_ended {
+                runner_healthy = false;
             }
             let next_offset = resp.offset;
             for line in self.observe_runner_output(link, &resp).await {
@@ -6976,7 +7293,7 @@ impl Host {
             link.client
                 .call(&runner_req("status", &execution, link.epoch))
                 .await,
-            Ok(st) if st.code == "ok" && !st.exited && !st.overflow
+            Ok(st) if st.code == "ok" && !st.exited && !st.overflow && !st.output_ended
         )
     }
 
@@ -7015,7 +7332,9 @@ impl Host {
             }
             let next_offset = resp.offset;
             let lines = self.observe_runner_output(link, &resp).await;
-            let found = lines.iter().any(|line| applied_line_matches(&self.cfg.adapter, line, &record.notice.id));
+            let found = lines
+                .iter()
+                .any(|line| applied_line_matches(&self.cfg.adapter, line, &record.notice.id));
             let mut consume = runner_req("consume", &self.cfg.execution, link.epoch);
             consume.offset = next_offset;
             let c = link.client.call(&consume).await?;
@@ -7046,19 +7365,21 @@ impl Host {
                 line.strip_suffix(b"\r").unwrap_or(line).to_vec()
             }));
         }
-        for line in &lines {
+        let mut valid_lines = Vec::with_capacity(lines.len());
+        for line in lines {
             if std::mem::take(&mut link.truncated_line) {
                 continue;
             }
-            let text = String::from_utf8_lossy(line);
-            if text.trim_start().starts_with('{') || runner_applied_receipt(&self.cfg.adapter, line) {
+            let text = String::from_utf8_lossy(&line);
+            if text.trim_start().starts_with('{') || runner_applied_receipt(&self.cfg.adapter, &line) {
                 link.diagnostic_block.reset();
             }
             if link.diagnostic_block.outside(&text) && !self.lock().safety_poisoned
-                && !runner_applied_receipt(&self.cfg.adapter, line)
+                && !runner_applied_receipt(&self.cfg.adapter, &line)
             {
                 self.observe_headless_safety(&text).await;
             }
+            valid_lines.push(line);
         }
         // Plain runner diagnostics may be flushed without a newline. Wait
         // for complete protocol frames so echoed input cannot poison a seat.
@@ -7081,7 +7402,7 @@ impl Host {
             link.truncated_line = !finished;
             link.partial.clear();
         }
-        lines
+        valid_lines
     }
 
     async fn observe_headless_safety(&self, text: &str) {
@@ -10516,32 +10837,43 @@ impl Host {
         if !notice.prompt.is_empty() && !notice.reference.is_empty() {
             self.check_input_guard(interactive_source, &notice.prompt)?;
         }
-        let rec = self.enqueue_record(notice)?;
-        let interrupt = rec.effective_interrupt || rec.notice.interrupt;
+        let (_rec, preempt_guard) = self.enqueue_record_for_op(notice)?;
         let mut interrupted = Vec::new();
         let me = i64::from(std::process::id());
-        let (allow_sigint, runner_pid) = {
+        // Never signal descendants of the host's own PID (in-process nop runner),
+        // and keep headless dispatch serialized behind `preempt_guard` until
+        // descendant discovery & signaling complete so SIGINT can never hit
+        // the promoted interrupt notice's own work (`DIR-318`).
+        if let Some(resv) = preempt_guard.reservation() {
+            let descendants = util::descendant_pids(resv.runner_pid).await;
+            // Serialize final signal authorization & synchronous `kill(SIGINT)`
+            // under `mode_freeze_lock -> inner` (preserving documented total
+            // lock order, zero `.await` inside) so concurrent `freeze` /
+            // `switch_mode` / `stop` cannot commit between check and signal!
+            let _lifecycle = self.mode_freeze_lock.lock().await;
             let inner = self.lock();
-            (
-                interrupt && Self::wait_delivery_admitted(&inner.state),
-                inner.state.runner_pid,
-            )
-        };
-        // Never signal descendants of the host's own PID (in-process nop runner).
-        if allow_sigint && runner_pid > 1 && runner_pid != me {
-            let descendants = util::descendant_pids(runner_pid).await;
-            let still_allowed = {
-                let inner = self.lock();
-                !self.is_shutting_down()
-                    && !inner.poisoned
-                    && Self::wait_delivery_admitted(&inner.state)
-                    && inner.state.runner_pid == runner_pid
-            };
+            let still_allowed = !self.is_shutting_down()
+                && !inner.poisoned
+                && inner.state.mode.unwrap_or_default() == WireMode::Headless
+                && Self::wait_delivery_admitted(&inner.state)
+                && inner.state.runner_pid == resv.runner_pid
+                && inner.state.runner_instance == resv.runner_instance
+                && self
+                    .runner_gen_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    == resv.runner_gen
+                && inner.state.records.iter().any(|r| {
+                    r.state == WireRecordState::Queued
+                        && (r.notice.id == resv.record_id
+                            || (!resv.coalesce_key.is_empty()
+                                && r.notice.coalesce_key == resv.coalesce_key
+                                && (r.effective_interrupt || r.notice.interrupt)))
+                });
             if still_allowed {
                 for pid in descendants {
                     if pid > 1
                         && pid != me
-                        && pid != runner_pid
+                        && pid != resv.runner_pid
                         && let Ok(raw) = i32::try_from(pid)
                         && nix::sys::signal::kill(
                             nix::unistd::Pid::from_raw(raw),
@@ -10553,7 +10885,10 @@ impl Host {
                     }
                 }
             }
+            drop(inner);
+            drop(_lifecycle);
         }
+        drop(preempt_guard);
         Ok(interrupted)
     }
 
@@ -10716,12 +11051,14 @@ impl Host {
             let snap = self.snapshot();
             if unknown_in_flight(&snap) == 0
                 && snap.acp_inflight.is_none()
+                && !Self::has_queued_before_issued(&snap.records)
                 && self.runner_is_healthy().await
             {
                 let (reconciled, cleared_quarantine) = self.commit(|inner, s| {
                     if s.fence != Some(WireFence::Unknown)
                         || unknown_in_flight(s) != 0
                         || s.acp_inflight.is_some()
+                        || Self::has_queued_before_issued(&s.records)
                     {
                         return Ok((false, None));
                     }
@@ -11624,44 +11961,103 @@ impl Host {
             inner.program_status_seq = inner.program_status_seq.wrapping_add(1);
         }
         let execution = self.cfg.execution.clone();
-        let new_epoch = self.commit(|_, s| {
-            check_not_stopped(s)?;
-            core::check_not_frozen(guard_of(s)).map_err(core_err)?;
-            s.epoch = s.epoch.checked_add(1).ok_or_else(|| coded("sequence_exhausted"))?;
-            s.mode = Some(mode);
-            if mode == WireMode::Interactive {
-                s.interactive_backend = Some(backend);
-                s.interactive_delivery = Some(self.cfg.interactive_delivery);
-                if backend == WireInteractiveBackend::Tmux && s.tmux_session.is_empty() {
-                    s.tmux_session = default_tmux_session_name(&execution);
-                }
-            } else {
-                s.interactive_backend = None;
-                s.interactive_delivery = None;
-            }
-            Ok(s.epoch)
-        })?;
-        {
-            let mut link = self.runner.lock().await;
-            if let Some(l) = link.as_mut() {
-                let _ = l
-                    .client
-                    .call(&runner_req("release", &execution, l.epoch))
-                    .await;
-                let resp = l
-                    .client
-                    .call(&runner_req("claim", &execution, new_epoch))
-                    .await?;
-                if resp.code != "ok" {
-                    *link = None;
+        // Detach any existing `RunnerLink` BEFORE publishing the mode switch
+        // so a concurrent dispatcher can NEVER acquire the old-epoch link after
+        // `mode = Headless` becomes visible (`DIR-318` R4 P1-5). Restore it
+        // cleanly if `commit_transition` refuses (e.g. frozen/stopped).
+        let existing_link = self.runner.lock().await.take();
+        let commit_res = self.commit_transition(
+            CommitKind::Mandatory,
+            |_, s| {
+                check_not_stopped(s)?;
+                core::check_not_frozen(guard_of(s)).map_err(core_err)?;
+                s.epoch = s.epoch.checked_add(1).ok_or_else(|| coded("sequence_exhausted"))?;
+                s.mode = Some(mode);
+                if mode == WireMode::Interactive {
+                    s.interactive_backend = Some(backend);
+                    s.interactive_delivery = Some(self.cfg.interactive_delivery);
+                    if backend == WireInteractiveBackend::Tmux && s.tmux_session.is_empty() {
+                        s.tmux_session = default_tmux_session_name(&execution);
+                    }
                 } else {
-                    l.epoch = new_epoch;
+                    s.interactive_backend = None;
+                    s.interactive_delivery = None;
+                    // Invalidate stale interactive runner ownership atomically
+                    // BEFORE runner reclaim so a claim/ensure_runner failure
+                    // can NEVER leave a stale interactive/tmux PID published in
+                    // headless state (`DIR-318` R3/R4 P1-5).
+                    s.runner_pid = 0;
+                    s.runner_instance.clear();
+                    s.runner_started_at.clear();
+                    if s.records.len() >= 2 {
+                        Self::reorder_queued_urgent_first(s.records.make_mut());
+                    }
                 }
+                Ok(s.epoch)
+            },
+            |_, _| {
+                if mode == WireMode::Headless {
+                    self.runner_gen_seq
+                        .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                }
+            },
+        );
+        let new_epoch = match commit_res {
+            Ok(ep) => ep,
+            Err(err) => {
+                if let Some(l) = existing_link {
+                    *self.runner.lock().await = Some(l);
+                }
+                return Err(err);
             }
-        }
+        };
+        let reclaimed_link: Option<(RunnerLink, String, i64, bool)> = if let Some(mut l) = existing_link {
+            let _ = l
+                .client
+                .call(&runner_req("release", &execution, l.epoch))
+                .await;
+            let resp = l
+                .client
+                .call(&runner_req("claim", &execution, new_epoch))
+                .await?;
+            if resp.code == "ok" {
+                l.epoch = new_epoch;
+                if l.instance != resp.instance || l.offset != resp.base_offset {
+                    l.instance = resp.instance.clone();
+                    l.offset = resp.base_offset;
+                    l.partial.clear();
+                    l.diagnostic_block = unstuck::ExampleBlock::default();
+                    l.truncated_line = false;
+                }
+                Some((l, resp.instance, resp.pid, resp.exited))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         if mode == WireMode::Interactive {
+            if let Some((l, _, _, _)) = reclaimed_link {
+                *self.runner.lock().await = Some(l);
+            }
             self.start_interactive().await?;
         } else {
+            if let Some((l, instance, pid, exited)) = reclaimed_link {
+                let started_at = if exited {
+                    String::new()
+                } else {
+                    self.runner_started_at_for(pid).await
+                };
+                self.commit(|_, s| {
+                    s.runner_instance = instance;
+                    s.runner_pid = pid;
+                    s.runner_started_at = started_at;
+                    Ok(())
+                })?;
+                *self.runner.lock().await = Some(l);
+                self.runner_gen_seq
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
             self.ensure_runner().await?;
             self.bump_interactive_gen();
         }
@@ -13797,10 +14193,17 @@ impl Host {
             core::check_not_security_stopped(guard).map_err(core_err)?;
             core::check_not_stop_requested(guard).map_err(core_err)?;
 
-            let replace_index = s.records.iter().position(|record| {
-                record.state == WireRecordState::Queued
-                    && record.internal_origin.as_ref() == Some(&origin)
-            });
+            if Self::has_queued_before_issued(&s.records) {
+                return Err(coded("reconciliation_required"));
+            }
+            let unissued_start = Self::unissued_queued_start(&s.records);
+            let replace_index = s.records[unissued_start..]
+                .iter()
+                .position(|record| {
+                    record.state == WireRecordState::Queued
+                        && record.internal_origin.as_ref() == Some(&origin)
+                })
+                .map(|rel| unissued_start + rel);
             let mut id = base_id.clone();
             while s.records.iter().enumerate().any(|(idx, rec)| {
                 Some(idx) != replace_index && rec.notice.id == id
@@ -18738,6 +19141,7 @@ mod tests {
         let client = RunnerClient::dial(&cfg.runner_socket, Duration::from_secs(4)).await?;
         *host.runner.lock().await = Some(RunnerLink {
             client,
+            instance: "test-inst".into(),
             epoch: 1,
             offset: 0,
             partial: Vec::new(),
@@ -19475,16 +19879,9 @@ mod tests {
             s.input_state = Some(WireInputState::Idle);
         })?;
 
-        // Seed external notices literally carrying `nudge-`, `goal-`, `rem-` prefixes.
-        for ext_id in ["nudge-manual-1", "goal-manual-1", "rem-manual-1"] {
-            host.enqueue_record(Notice {
-                id: ext_id.into(),
-                prompt: format!("external-{ext_id}"),
-                ..Notice::default()
-            })?;
-        }
-
-        // Set 2-step goal (gets generation >= 1).
+        // Set 2-step goal (gets generation >= 1) and seed a reachable in-flight
+        // `Unknown` record at seq=1 BEFORE subsequent queued notices so the
+        // journal maintains a valid issued-before-queued recovery boundary.
         host.op_goal_set(&Request {
             op: "goal.set".into(),
             goal: Some(GoalControl {
@@ -19510,27 +19907,6 @@ mod tests {
         let g1_id = g1.spec.id.clone();
         let g1_gen = g1.generation;
 
-        // Enqueue step-0 internal goal_nudge and goal_step, plus an in-flight Unknown record.
-        let rec_nudge_s0 = host
-            .enqueue_record_with_origin(
-                Notice {
-                    id: "nudge-g1-s0".into(),
-                    prompt: "nudge step 0".into(),
-                    ..Notice::default()
-                },
-                Some(InternalNoticeOrigin::goal_nudge(&g1_id, g1_gen, 0)),
-            )?
-            .ok_or("expected nudge s0 enqueued")?;
-        let rec_step_s0 = host
-            .enqueue_record_with_origin(
-                Notice {
-                    id: "goal-g1-s0".into(),
-                    prompt: "step 0".into(),
-                    ..Notice::default()
-                },
-                Some(InternalNoticeOrigin::goal_step(&g1_id, g1_gen, 0)),
-            )?
-            .ok_or("expected step s0 enqueued")?;
         let rec_inflight = host
             .enqueue_record_with_origin(
                 Notice {
@@ -19551,6 +19927,37 @@ mod tests {
                 r.state = WireRecordState::Unknown;
             }
         })?;
+
+        // Seed external notices literally carrying `nudge-`, `goal-`, `rem-` prefixes.
+        for ext_id in ["nudge-manual-1", "goal-manual-1", "rem-manual-1"] {
+            host.enqueue_record(Notice {
+                id: ext_id.into(),
+                prompt: format!("external-{ext_id}"),
+                ..Notice::default()
+            })?;
+        }
+
+        // Enqueue step-0 internal goal_nudge and goal_step.
+        let rec_nudge_s0 = host
+            .enqueue_record_with_origin(
+                Notice {
+                    id: "nudge-g1-s0".into(),
+                    prompt: "nudge step 0".into(),
+                    ..Notice::default()
+                },
+                Some(InternalNoticeOrigin::goal_nudge(&g1_id, g1_gen, 0)),
+            )?
+            .ok_or("expected nudge s0 enqueued")?;
+        let rec_step_s0 = host
+            .enqueue_record_with_origin(
+                Notice {
+                    id: "goal-g1-s0".into(),
+                    prompt: "step 0".into(),
+                    ..Notice::default()
+                },
+                Some(InternalNoticeOrigin::goal_step(&g1_id, g1_gen, 0)),
+            )?
+            .ok_or("expected step s0 enqueued")?;
 
         // Advance step 0 -> step 1: queued step-0 internal notices become Applied
         // (`suppressed = true`, v1 `outcome` untouched), step-1 goal_step is queued, Unknown & externals survive.
@@ -27787,6 +28194,521 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(err.code(), "reconciliation_required");
+        bad_host.close().await;
+        bad_runner.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn dir318_reorder_queued_urgent_first_invariants_and_byte_compaction() -> TestResult {
+        // 1. Unit invariant proof on mixed `[Applied, Unknown, Queued_N1, Applied(suppressed),
+        //    Queued_N2, Queued_U1, Queued_N3, Queued_U2]`:
+        //    - Issued `Applied(1)`, `Unknown(2)`, and `Applied(suppressed, 4)` MUST stay at their
+        //      exact indices and sequences.
+        //    - Unissued `Queued` slots `[2, 4, 5, 6, 7]` (`seqs [3, 5, 6, 7, 8]`) stably partition
+        //      into `[U1(3), U2(5), N1(6), N2(7), N3(8)]` (FIFO within urgent & within normal).
+        let mk = |id: &str, seq: u64, state: WireRecordState, urgent: bool, suppressed: bool| {
+            Record {
+                notice: Notice {
+                    id: id.into(),
+                    reference: id.into(),
+                    prompt: id.into(),
+                    urgent,
+                    ..Notice::default()
+                },
+                sequence: seq,
+                state,
+                suppressed,
+                ..Record::default()
+            }
+        };
+        let mut recs = vec![
+            mk("a1", 1, WireRecordState::Applied, false, false),
+            mk("unk2", 2, WireRecordState::Unknown, false, false),
+            mk("n1", 3, WireRecordState::Queued, false, false),
+            mk("sup4", 4, WireRecordState::Applied, false, true),
+            mk("n2", 5, WireRecordState::Queued, false, false),
+            mk("u1", 6, WireRecordState::Queued, true, false),
+            mk("n3", 7, WireRecordState::Queued, false, false),
+            mk("u2", 8, WireRecordState::Queued, true, false),
+        ];
+        Host::reorder_queued_urgent_first(&mut recs);
+        let summary: Vec<(&str, u64, WireRecordState, bool)> = recs
+            .iter()
+            .map(|r| (r.notice.id.as_str(), r.sequence, r.state, r.suppressed))
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("a1", 1, WireRecordState::Applied, false),
+                ("unk2", 2, WireRecordState::Unknown, false),
+                ("u1", 3, WireRecordState::Queued, false),
+                ("sup4", 4, WireRecordState::Applied, true),
+                ("u2", 5, WireRecordState::Queued, false),
+                ("n1", 6, WireRecordState::Queued, false),
+                ("n2", 7, WireRecordState::Queued, false),
+                ("n3", 8, WireRecordState::Queued, false),
+            ]
+        );
+
+        // 2. Legacy out-of-order non-suppressed `Applied` safety boundary:
+        //    `[Queued(n0, 1), Applied(a2, 2), Queued(n3, 3), Queued(u4, 4)]` MUST NOT move `u4`
+        //    before issued `Applied(a2, 2)` (so `u4` takes `seq=3 > 2`, never `seq=1 < 2`).
+        let mut legacy = vec![
+            mk("n0", 1, WireRecordState::Queued, false, false),
+            mk("a2", 2, WireRecordState::Applied, false, false),
+            mk("n3", 3, WireRecordState::Queued, false, false),
+            mk("u4", 4, WireRecordState::Queued, true, false),
+        ];
+        Host::reorder_queued_urgent_first(&mut legacy);
+        let legacy_summary: Vec<(&str, u64)> = legacy
+            .iter()
+            .map(|r| (r.notice.id.as_str(), r.sequence))
+            .collect();
+        assert_eq!(legacy_summary, vec![("n0", 1), ("a2", 2), ("u4", 3), ("n3", 4)]);
+
+        // 3. Byte-budget compaction (`MAX_ADMISSION_STATE_BYTES`) combined with urgent preemption:
+        //    leading large `Applied` records are compacted cleanly while the newly admitted urgent
+        //    notice still preempts queued normal records and preserves contiguous sequences.
+        let home = tempfile::Builder::new().prefix("s318-").tempdir_in("/tmp")?;
+        let mut cfg = HostConfig::for_session(home.path(), "hl-byte-compact-urgent")?;
+        cfg.mode = WireMode::Headless;
+        cfg.input_state = Some(WireInputState::Idle);
+        cfg.spawn_runner = false;
+        cfg.auto_supervisor_hook = false;
+        crate::detach::create_private_dir_tree(&cfg.state_dir)?;
+        let runner = RunnerServer::start(RunnerConfig {
+            socket: cfg.runner_socket.clone(),
+            execution: cfg.execution.clone(),
+            plan: None,
+            io_timeout: cfg.io_timeout,
+            stop_signal: cfg.stop_signal.clone(),
+        })
+        .await?;
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg.clone(), store, None)?;
+        host.start().await?;
+
+        // Deliver two ~24 KiB Applied records (`seq=1, 2`), then hold fence and queue a normal
+        // notice (`seq=3`), then enqueue a ~18 KiB urgent notice (`seq=4`) forcing `compact_applied_to_fit`
+        // to evict `Applied(1)` while placing the urgent notice ahead of `n-normal` at `seq=3`!
+        for i in 1..=2 {
+            let _ = host.enqueue_record(Notice {
+                id: format!("big-app-{i}"),
+                reference: format!("big-app-{i}"),
+                prompt: "p".repeat(22_000),
+                ..Notice::default()
+            })?;
+            assert!(host.deliver_one().await?);
+        }
+        host.op_fence(false).await?;
+        let n_rec = host.enqueue_record(Notice {
+            id: "wake-normal".into(),
+            reference: "wake-normal".into(),
+            prompt: "normal backlog".into(),
+            ..Notice::default()
+        })?;
+        assert_eq!(n_rec.sequence, 3);
+        let u_rec = host.enqueue_record(Notice {
+            id: "urgent-big".into(),
+            reference: "urgent-big".into(),
+            prompt: "u".repeat(18_000),
+            urgent: true,
+            ..Notice::default()
+        })?;
+        assert_eq!(
+            u_rec.sequence, 3,
+            "returned urgent record must carry its post-reorder sequence (3)"
+        );
+        let snap = host.snapshot();
+        assert_eq!(snap.sequence, 4);
+        assert!(
+            snap.records.len() < 4,
+            "byte compaction should have evicted leading Applied record(s): len={}",
+            snap.records.len()
+        );
+        let queued: Vec<(&str, u64)> = snap
+            .records
+            .iter()
+            .filter(|r| r.state == WireRecordState::Queued)
+            .map(|r| (r.notice.id.as_str(), r.sequence))
+            .collect();
+        assert_eq!(queued, vec![("urgent-big", 3), ("wake-normal", 4)]);
+        // Release fence and verify real runner delivers urgent-big(3) then wake-normal(4) cleanly.
+        host.op_fence(true).await?;
+        assert!(host.deliver_one().await?);
+        let mid = host.snapshot();
+        assert!(
+            mid.records
+                .iter()
+                .any(|r| r.notice.id == "urgent-big" && r.state == WireRecordState::Applied)
+        );
+        assert!(
+            mid.records
+                .iter()
+                .any(|r| r.notice.id == "wake-normal" && r.state == WireRecordState::Queued)
+        );
+        assert!(host.deliver_one().await?);
+        let fin = host.snapshot();
+        assert!(fin.records.iter().all(|r| r.state == WireRecordState::Applied));
+        assert_eq!(fin.fence, Some(WireFence::Open));
+        host.close().await;
+        runner.shutdown().await;
+
+        // 4. Nil vs empty journal serialization round-trip (`P2-2`):
+        //    Ordinary headless startup MUST preserve a nil `records` slice as
+        //    `"records":null` (never converting to `"records":[]` via `make_mut()`),
+        //    while an explicit empty `GoSlice::from(Vec::new())` stays `"records":[]`.
+        let mut nil_cfg = HostConfig::for_session(home.path(), "hl-nil-journal")?;
+        nil_cfg.mode = WireMode::Headless;
+        nil_cfg.input_state = Some(WireInputState::Idle);
+        nil_cfg.spawn_runner = false;
+        nil_cfg.auto_supervisor_hook = false;
+        crate::detach::create_private_dir_tree(&nil_cfg.state_dir)?;
+        let nil_runner = RunnerServer::start(RunnerConfig {
+            socket: nil_cfg.runner_socket.clone(),
+            execution: nil_cfg.execution.clone(),
+            plan: None,
+            io_timeout: nil_cfg.io_timeout,
+            stop_signal: nil_cfg.stop_signal.clone(),
+        })
+        .await?;
+        let nil_store = SessionStore::open(&nil_cfg.state_dir)?;
+        let nil_host = Host::new(nil_cfg.clone(), nil_store, None)?;
+        nil_host.start().await?;
+        let nil_snap = nil_host.snapshot();
+        assert!(
+            nil_snap.records.0.is_none(),
+            "headless startup must keep nil records as null, not []"
+        );
+        let nil_json = sanctuary_wire::to_go_json(&nil_snap)?;
+        assert!(
+            nil_json.contains("\"records\":null"),
+            "status json must serialize nil records as null: {nil_json}"
+        );
+        let disk_nil_json = std::fs::read_to_string(nil_cfg.state_dir.join("state.json"))?;
+        let disk_nil_val: serde_json::Value = serde_json::from_str(&disk_nil_json)?;
+        assert!(
+            disk_nil_val["records"].is_null(),
+            "persisted state.json must keep nil records as null: {disk_nil_json}"
+        );
+        nil_host.close().await;
+        // Explicit empty (non-nil) `records: []` round-trips as `"records":[]`!
+        let mut empty_seed = nil_snap;
+        empty_seed.records = sanctuary_wire::GoSlice::from(Vec::new());
+        assert!(empty_seed.records.0.is_some());
+        let empty_store = SessionStore::open(&nil_cfg.state_dir)?;
+        empty_store.write(&empty_seed)?;
+        let empty_host = Host::new(nil_cfg.clone(), empty_store, Some(empty_seed))?;
+        empty_host.start().await?;
+        let empty_snap = empty_host.snapshot();
+        assert!(empty_snap.records.0.is_some());
+        assert!(sanctuary_wire::to_go_json(&empty_snap)?.contains("\"records\":[]"));
+        let disk_empty_val: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(nil_cfg.state_dir.join("state.json"))?)?;
+        assert_eq!(disk_empty_val["records"], serde_json::json!([]));
+        empty_host.close().await;
+        nil_runner.shutdown().await;
+
+        // 5. Inconsistent legacy recovery boundary `[Queued(keyed)@1, Applied@2, Queued@3]` (`P2-1`):
+        //    - Startup with `fence = Unknown` (zero Unknown records) MUST stay `Unknown`.
+        //    - Startup with `fence = Held` preserves `Held`, refuses BOTH keyed replacement AND
+        //      a distinct one-shot reminder (`reconciliation_required`, keeping reminder un-retired!).
+        //    - After `release`, `deliver_one()` refuses dispatch (zero runner writes) and marks
+        //      `fence = Unknown`; subsequent `op_fence(true)` stays refused `reconciliation_required`.
+        let mut bad_cfg = HostConfig::for_session(home.path(), "hl-bad-boundary")?;
+        bad_cfg.mode = WireMode::Headless;
+        bad_cfg.input_state = Some(WireInputState::Idle);
+        bad_cfg.spawn_runner = false;
+        bad_cfg.auto_supervisor_hook = false;
+        crate::detach::create_private_dir_tree(&bad_cfg.state_dir)?;
+        let mk_bad = |id: &str, key: &str, seq: u64, state: WireRecordState| {
+            let notice = Notice {
+                id: id.into(),
+                reference: if key.is_empty() { id.into() } else { String::new() },
+                prompt: id.into(),
+                coalesce_key: key.into(),
+                ..Notice::default()
+            };
+            let digest = digest_notice_mode("", &notice, &bad_cfg.selection);
+            Record {
+                notice,
+                digest,
+                sequence: seq,
+                state,
+                ..Record::default()
+            }
+        };
+        let bad_runner = RunnerServer::start(RunnerConfig {
+            socket: bad_cfg.runner_socket.clone(),
+            execution: bad_cfg.execution.clone(),
+            plan: None,
+            io_timeout: bad_cfg.io_timeout,
+            stop_signal: bad_cfg.stop_signal.clone(),
+        })
+        .await?;
+        // 5a. Startup with `fence = Unknown` (0 Unknown records) MUST NOT auto-reopen!
+        let bad_unk_seed = State {
+            version: 1,
+            execution: bad_cfg.execution.clone(),
+            adapter: bad_cfg.adapter.clone(),
+            selection: bad_cfg.selection.clone(),
+            epoch: 1,
+            sequence: 3,
+            fence: Some(WireFence::Unknown),
+            input_state: Some(WireInputState::Idle),
+            access_mode: Some(WireAccessMode::Local),
+            mode: Some(WireMode::Headless),
+            records: vec![
+                mk_bad("k-old-1", "k-bad", 1, WireRecordState::Queued),
+                mk_bad("a-2", "", 2, WireRecordState::Applied),
+                mk_bad("q-3", "", 3, WireRecordState::Queued),
+            ]
+            .into(),
+            ..State::default()
+        };
+        {
+            let st = SessionStore::open(&bad_cfg.state_dir)?;
+            st.write(&bad_unk_seed)?;
+            let h_unk = Host::new(bad_cfg.clone(), st, Some(bad_unk_seed.clone()))?;
+            h_unk.start().await?;
+            assert_eq!(
+                h_unk.snapshot().fence,
+                Some(WireFence::Unknown),
+                "startup must NOT reopen Unknown fence over inconsistent [Queued, Applied] boundary"
+            );
+            h_unk.close().await;
+        }
+        // 5b. Startup with `fence = Held` + distinct one-shot reminder refusal + `deliver_one` fence.
+        let mut bad_seed = bad_unk_seed;
+        bad_seed.epoch = 3;
+        bad_seed.fence = Some(WireFence::Held);
+        let one_shot_rem = Reminder {
+            id: "rem-other".into(),
+            prompt: "must not retire behind bad boundary".into(),
+            enabled: true,
+            once: true,
+            generation: 1,
+            ..Reminder::default()
+        };
+        bad_seed.reminders = vec![one_shot_rem.clone()].into();
+        let bad_store = SessionStore::open(&bad_cfg.state_dir)?;
+        bad_store.write(&bad_seed)?;
+        let bad_host = Host::new(bad_cfg.clone(), bad_store, Some(bad_seed))?;
+        bad_host.start().await?;
+        assert_eq!(bad_host.snapshot().fence, Some(WireFence::Held));
+        let keyed_err = match bad_host.enqueue_record(Notice {
+            id: "k-new-2".into(),
+            coalesce_key: "k-bad".into(),
+            prompt: "replacement must refuse".into(),
+            ..Notice::default()
+        }) {
+            Ok(_) => return Err("keyed replacement across inconsistent boundary must fail closed".into()),
+            Err(e) => e,
+        };
+        assert_eq!(keyed_err.code(), "reconciliation_required");
+        // Distinct one-shot reminder MUST fail closed `reconciliation_required` AND remain un-retired!
+        let rem_err = match bad_host.enqueue_reminder_record(&one_shot_rem, 1_700_000_000) {
+            Ok(_) => return Err("reminder admission across inconsistent boundary must fail closed".into()),
+            Err(e) => e,
+        };
+        assert_eq!(rem_err.code(), "reconciliation_required");
+        assert!(
+            bad_host
+                .snapshot()
+                .reminders
+                .iter()
+                .any(|r| r.id == "rem-other"),
+            "refused one-shot reminder must remain un-retired"
+        );
+        // Release `Held -> Open`, then verify `deliver_one` marks `fence = Unknown` without
+        // issuing any record to the runner!
+        bad_host.op_fence(true).await?;
+        assert!(!bad_host.deliver_one().await?);
+        let after_bad_deliver = bad_host.snapshot();
+        assert_eq!(after_bad_deliver.fence, Some(WireFence::Unknown));
+        assert_eq!(after_bad_deliver.records[0].state, WireRecordState::Queued);
+        assert_eq!(after_bad_deliver.records[2].state, WireRecordState::Queued);
+        // `op_fence(true)` (`release`) must stay refused with `reconciliation_required`.
+        let rel_err = match bad_host.op_fence(true).await {
+            Ok(()) => return Err("release must refuse inconsistent boundary".into()),
+            Err(e) => e,
+        };
+        assert_eq!(rel_err.code(), "reconciliation_required");
+        // 6. `apply_reconciled_records` refuses promotion while frozen and
+        //    reconciles BOTH `fence = Open` and `input_state = Idle` once unfrozen.
+        {
+            let mut frz_state = State {
+                version: 1,
+                execution: "hl-frz-reconcile".into(),
+                adapter: bad_cfg.adapter.clone(),
+                selection: bad_cfg.selection.clone(),
+                epoch: 2,
+                sequence: 2,
+                fence: Some(WireFence::Unknown),
+                pre_freeze_fence: Some(WireFence::Unknown),
+                frozen: true,
+                input_state: Some(WireInputState::Unknown),
+                access_mode: Some(WireAccessMode::Local),
+                mode: Some(WireMode::Headless),
+                records: vec![
+                    mk_bad("a-1", "", 1, WireRecordState::Applied),
+                    mk_bad("unk-2", "", 2, WireRecordState::Unknown),
+                ]
+                .into(),
+                ..State::default()
+            };
+            let matched: HashSet<String> = ["unk-2".to_owned()].into_iter().collect();
+            let reopened = apply_reconciled_records(&mut frz_state, &matched, true)?;
+            assert!(!reopened);
+            assert_eq!(frz_state.records[1].state, WireRecordState::Unknown);
+            frz_state.frozen = false;
+            let reopened2 = apply_reconciled_records(&mut frz_state, &matched, true)?;
+            assert!(reopened2);
+            assert_eq!(frz_state.records[1].state, WireRecordState::Applied);
+            assert_eq!(frz_state.fence, Some(WireFence::Open));
+            assert_eq!(frz_state.input_state, Some(WireInputState::Idle));
+        }
+
+        // 7. Failed `switch_mode -> Headless` reclaim clears stale interactive
+        //    runner identity, bumps `runner_gen_seq`, and disables dispatch &
+        //    preemption (`DIR-318` R3 P1-5).
+        {
+            let mut fail_cfg = HostConfig::for_session(home.path(), "hl-failed-reclaim")?;
+            fail_cfg.mode = WireMode::Interactive;
+            fail_cfg.interactive_backend = WireInteractiveBackend::Native;
+            fail_cfg.cmd = Some("/bin/sleep 30".into());
+            fail_cfg.spawn_runner = false;
+            fail_cfg.auto_supervisor_hook = false;
+            crate::detach::create_private_dir_tree(&fail_cfg.state_dir)?;
+            let fail_store = SessionStore::open(&fail_cfg.state_dir)?;
+            let fail_host = Host::new(fail_cfg.clone(), fail_store, None)?;
+            fail_host.start().await?;
+            let before_snap = fail_host.snapshot();
+            assert!(
+                before_snap.runner_pid > 1,
+                "native interactive startup must publish PTY child PID"
+            );
+            let gen_before = fail_host
+                .runner_gen_seq
+                .load(std::sync::atomic::Ordering::Acquire);
+            // Switching to Headless with `spawn_runner = false` and absent `runner.sock`
+            // fails during `ensure_runner()`: MUST clear stale interactive PID and bump gen!
+            let sw_err = match fail_host
+                .op_switch_mode(&Request {
+                    op: "switch_mode".into(),
+                    mode: "headless".into(),
+                    ..Request::default()
+                })
+                .await
+            {
+                Ok(()) => return Err("switch_mode to missing runner.sock must fail".into()),
+                Err(e) => e,
+            };
+            assert!(!sw_err.code().is_empty());
+            let after_snap = fail_host.snapshot();
+            assert_eq!(after_snap.mode, Some(WireMode::Headless));
+            assert_eq!(
+                after_snap.runner_pid, 0,
+                "stale interactive PID must be cleared on failed headless reclaim"
+            );
+            assert!(after_snap.runner_instance.is_empty());
+            assert!(after_snap.runner_started_at.is_empty());
+            assert!(
+                fail_host
+                    .runner_gen_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > gen_before,
+                "runner_gen_seq must increment when entering headless"
+            );
+            // Dispatch and preemption MUST both be disabled until a runner is claimed.
+            let interrupted = fail_host
+                .op_enqueue_with_source(
+                    &Request {
+                        op: "enqueue".into(),
+                        notice: Notice {
+                            id: "int-after-failed-reclaim".into(),
+                            reference: "int-after-failed-reclaim".into(),
+                            prompt: "must not signal stale PID".into(),
+                            interrupt: true,
+                            ..Notice::default()
+                        },
+                        ..Request::default()
+                    },
+                    "test",
+                )
+                .await?;
+            assert!(interrupted.is_empty());
+            assert!(!fail_host.deliver_one().await?);
+            assert_eq!(
+                fail_host.snapshot().records[0].state,
+                WireRecordState::Queued
+            );
+            fail_host.close().await;
+
+            // 7b. Existing RunnerLink reclaim failure (`headless -> native -> runner shutdown -> headless`):
+            //     claim I/O error MUST drop the stale RunnerLink, keep `runner_pid == 0`,
+            //     bump `runner_gen_seq`, and disable dispatch/preemption!
+            let mut dead_cfg = HostConfig::for_session(home.path(), "hl-dead-reclaim")?;
+            dead_cfg.mode = WireMode::Headless;
+            dead_cfg.input_state = Some(WireInputState::Idle);
+            dead_cfg.cmd = Some("/bin/sleep 30".into());
+            dead_cfg.spawn_runner = false;
+            dead_cfg.auto_supervisor_hook = false;
+            crate::detach::create_private_dir_tree(&dead_cfg.state_dir)?;
+            let dead_runner = RunnerServer::start(RunnerConfig {
+                socket: dead_cfg.runner_socket.clone(),
+                execution: dead_cfg.execution.clone(),
+                plan: None,
+                io_timeout: dead_cfg.io_timeout,
+                stop_signal: dead_cfg.stop_signal.clone(),
+            })
+            .await?;
+            let dead_store = SessionStore::open(&dead_cfg.state_dir)?;
+            let dead_host = Host::new(dead_cfg.clone(), dead_store, None)?;
+            dead_host.start().await?;
+            dead_host
+                .op_switch_mode(&Request {
+                    op: "switch_mode".into(),
+                    mode: "interactive".into(),
+                    interactive_backend: "native".into(),
+                    ..Request::default()
+                })
+                .await?;
+            let nat_pid = dead_host.snapshot().runner_pid;
+            assert!(nat_pid > 1);
+            // Kill the headless runner while in interactive mode so reclaim `claim` fails!
+            dead_runner.shutdown().await;
+            let gen_pre = dead_host
+                .runner_gen_seq
+                .load(std::sync::atomic::Ordering::Acquire);
+            let reclaim_err = match dead_host
+                .op_switch_mode(&Request {
+                    op: "switch_mode".into(),
+                    mode: "headless".into(),
+                    ..Request::default()
+                })
+                .await
+            {
+                Ok(()) => return Err("reclaim against shut-down runner must fail".into()),
+                Err(e) => e,
+            };
+            assert!(!reclaim_err.code().is_empty());
+            let dead_after = dead_host.snapshot();
+            assert_eq!(dead_after.mode, Some(WireMode::Headless));
+            assert_eq!(dead_after.runner_pid, 0);
+            assert!(dead_after.runner_instance.is_empty());
+            assert!(
+                dead_host
+                    .runner_gen_seq
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    > gen_pre
+            );
+            assert!(dead_host.runner.lock().await.is_none());
+            assert!(!dead_host.deliver_one().await?);
+            dead_host.close().await;
+        }
+
         bad_host.close().await;
         bad_runner.shutdown().await;
         Ok(())
