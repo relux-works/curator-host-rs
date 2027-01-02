@@ -5,17 +5,29 @@ mod common;
 use common::*;
 use sanctuary_transport::{UnstuckRule, add_unstuck_rule, builtin_unstuck_rules, is_input_ready, load_unstuck_rules, test_unstuck_text};
 
-// The nine built-in rules have unique IDs.
+// The ten built-in rules have unique IDs, including the bounded `agy` survey skip.
 #[test]
-fn nine_builtin_rules() {
+fn ten_builtin_rules() -> TestResult {
     let rules = builtin_unstuck_rules();
-    assert_eq!(rules.len(), 9);
+    assert_eq!(rules.len(), 10);
     let mut ids: Vec<_> = rules.iter().map(|r| r.id.clone()).collect();
     ids.sort();
     ids.dedup();
-    assert_eq!(ids.len(), 9);
+    assert_eq!(ids.len(), 10);
     assert!(ids.iter().any(|i| i == "codex-stay-on-model"));
     assert!(ids.iter().any(|i| i == "content-safety-session-poisoned"));
+    let survey = rules
+        .iter()
+        .find(|r| r.id == "agy-cli-experience-survey-skip")
+        .ok_or("missing agy-cli-experience-survey-skip built-in")?;
+    assert_eq!(survey.harness, "agy");
+    assert_eq!(survey.action, "keys");
+    assert_eq!(survey.payload, "0");
+    assert_eq!(survey.cooldown_ms, 3000);
+    assert_eq!(survey.max_retries, 3);
+    assert!(survey.match_when_modal);
+    assert!(!survey.notify_supervisor);
+    Ok(())
 }
 
 // Claim: a custom rule is persisted (0600) and merged after the built-ins;

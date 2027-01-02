@@ -447,6 +447,7 @@ enum PtyInput {
     Bytes {
         data: Vec<u8>,
         expected_epoch: Option<u64>,
+        expected_screen_seq: Option<u64>,
         done: Option<tokio::sync::oneshot::Sender<Result<(), TransportError>>>,
     },
     QueryReply,
@@ -464,10 +465,13 @@ pub(crate) struct NativeSession {
     query_reply_pending: Arc<AtomicBool>,
     input: Mutex<Option<mpsc::SyncSender<PtyInput>>>,
     input_epoch: Arc<AtomicU64>,
-    /// Serializes revocation (`bump_input_epoch`) against the final
-    /// nonblocking `write()` syscall of guarded automatic writes so revocation
-    /// can never race between the epoch check and `write()`.
+    /// Serializes revocation (`bump_input_epoch`), nonblocking reader screen
+    /// updates, and `resize` against the final nonblocking `write()` syscall
+    /// of guarded automatic writes so observation changes can never race
+    /// between the guard check and `write()`.
     write_gate: Arc<Mutex<()>>,
+    #[cfg(test)]
+    writer_gate_hook: Mutex<Option<(std::sync::mpsc::SyncSender<()>, std::sync::mpsc::Receiver<()>)>>,
     queued: Arc<AtomicUsize>,
     stall: Mutex<WriteStall>,
     on_stall: Option<StallCallback>,
@@ -548,6 +552,8 @@ impl NativeSession {
             input: Mutex::new(Some(input_tx)),
             input_epoch: input_epoch.clone(),
             write_gate: write_gate.clone(),
+            #[cfg(test)]
+            writer_gate_hook: Mutex::new(None),
             queued: queued.clone(),
             stall: Mutex::default(),
             on_stall,
@@ -573,8 +579,34 @@ impl NativeSession {
             let mut osc_parser = Osc7501StreamParser::new();
             let mut parsed = Vec::new();
             loop {
+                // Keep blocking readiness polling outside `write_gate`, then
+                // serialize the nonblocking `read()` and `screen.feed` +
+                // `screen.seq` publication under `write_gate -> screen` so a
+                // guarded write cannot observe a stale sequence after a redraw
+                // has already been read from the PTY (`P1-10`).
                 let read = match pty_ready(&reader, PollFlags::POLLIN) {
-                    Ok(true) => reader.read(&mut buf),
+                    Ok(true) => {
+                        let Some(session) = reader_session.upgrade() else {
+                            break;
+                        };
+                        let read_res = {
+                            let _gate = lock(&session.write_gate);
+                            match reader.read(&mut buf) {
+                                Ok(n) if n > 0 => {
+                                    let chunk = buf[..n].to_vec();
+                                    {
+                                        let mut screen = lock(&session.screen);
+                                        screen.screen.feed(&chunk);
+                                        screen.seq = screen.seq.wrapping_add(1);
+                                    }
+                                    Ok(Some(chunk))
+                                }
+                                Ok(_) => Ok(None),
+                                Err(err) => Err(err),
+                            }
+                        };
+                        read_res.map(|opt| opt.map(|chunk| (session, chunk)))
+                    }
                     Ok(false) if reader_session.strong_count() == 0 => break,
                     Ok(false) => continue,
                     Err(err) => Err(err),
@@ -583,26 +615,14 @@ impl NativeSession {
                     Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::Interrupted) => {
                         continue;
                     }
-                    Ok(0) | Err(_) => {
+                    Ok(None) | Err(_) => {
                         if let Some(session) = reader_session.upgrade() {
                             let _ = session.reader_done_tx.send_replace(true);
                             session.osc_notify.notify_one();
                         }
                         break;
                     }
-                    Ok(n) => {
-                        let Some(session) = reader_session.upgrade() else {
-                            break;
-                        };
-                        let chunk = buf[..n].to_vec();
-                        // Update screen and sequence atomically under `screen` so
-                        // `capture_screen_with_seq()` never observes a bumped
-                        // sequence paired with stale screen contents.
-                        {
-                            let mut screen = lock(&session.screen);
-                            screen.screen.feed(&chunk);
-                            screen.seq = screen.seq.wrapping_add(1);
-                        }
+                    Ok(Some((session, chunk))) => {
                         {
                             let mut sb = lock(&session.scrollback);
                             sb.push(&chunk);
@@ -641,14 +661,16 @@ impl NativeSession {
         std::thread::spawn(move || {
             'writer: while let Ok(item) = input_rx.recv() {
                 queued.fetch_sub(1, Ordering::AcqRel);
-                let (data_buf, expected_epoch, mut done, is_query_reply) = match item {
+                let (data_buf, expected_epoch, expected_screen_seq, mut done, is_query_reply) = match item {
                     PtyInput::Bytes {
                         data,
                         expected_epoch,
+                        expected_screen_seq,
                         done,
-                    } => (data, expected_epoch, done, false),
+                    } => (data, expected_epoch, expected_screen_seq, done, false),
                     PtyInput::QueryReply => (
                         osc7501::CAPABILITY_REPLY.as_bytes().to_vec(),
+                        None,
                         None,
                         None,
                         true,
@@ -676,8 +698,10 @@ impl NativeSession {
                         break;
                     }
                     if wrote == 0
-                        && let Some(exp) = expected_epoch
-                        && session.input_epoch.load(Ordering::Acquire) != exp
+                        && (expected_epoch
+                            .is_some_and(|exp| session.input_epoch.load(Ordering::Acquire) != exp)
+                            || expected_screen_seq
+                                .is_some_and(|exp| session.current_screen_seq() != exp))
                     {
                         cancelled = true;
                         break;
@@ -685,10 +709,21 @@ impl NativeSession {
                     let since = Instant::now();
                     match pty_ready(&writer, PollFlags::POLLOUT) {
                         Ok(true) => {
-                            let write_res = if wrote == 0 && expected_epoch.is_some() {
+                            let write_res = if wrote == 0
+                                && (expected_epoch.is_some() || expected_screen_seq.is_some())
+                            {
+                                #[cfg(test)]
+                                if let Some((entered, release)) =
+                                    lock(&session.writer_gate_hook).take()
+                                {
+                                    let _ = entered.send(());
+                                    let _ = release.recv();
+                                }
                                 let _gate = lock(&session.write_gate);
                                 if expected_epoch
                                     .is_some_and(|exp| session.input_epoch.load(Ordering::Acquire) != exp)
+                                    || expected_screen_seq
+                                        .is_some_and(|exp| lock(&session.screen).seq != exp)
                                 {
                                     cancelled = true;
                                     break;
@@ -852,6 +887,15 @@ impl NativeSession {
         self.input_epoch.fetch_add(1, Ordering::AcqRel).wrapping_add(1)
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_writer_gate_hook(
+        &self,
+        entered: std::sync::mpsc::SyncSender<()>,
+        release: std::sync::mpsc::Receiver<()>,
+    ) {
+        *lock(&self.writer_gate_hook) = Some((entered, release));
+    }
+
     pub(crate) fn current_screen_seq(&self) -> u64 {
         lock(&self.screen).seq
     }
@@ -864,30 +908,35 @@ impl NativeSession {
         self.try_input(PtyInput::Bytes {
             data: data.to_vec(),
             expected_epoch: None,
+            expected_screen_seq: None,
             done: None,
         })
     }
 
-    /// Writes `data` to the PTY master fd and awaits writer-thread completion
-    /// confirmation up to `timeout`. When `expected_epoch` is set, the writer
-    /// cancels unissued bytes cleanly (`pty_write_cancelled`) if `input_epoch`
-    /// moved before the first byte was written; partial or timed-out writes
-    /// return `pty_write_uncertain` so callers suppress blind replay.
-    pub(crate) async fn write_input_confirmed(
+    pub(crate) fn enqueue_input_confirmed_guarded(
         &self,
         data: &[u8],
         expected_epoch: Option<u64>,
-        timeout: Duration,
-    ) -> Result<(), TransportError> {
+        expected_screen_seq: Option<u64>,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<Result<(), TransportError>>>, TransportError> {
         if data.is_empty() {
-            return Ok(());
+            return Ok(None);
         }
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.try_input(PtyInput::Bytes {
             data: data.to_vec(),
             expected_epoch,
+            expected_screen_seq,
             done: Some(tx),
         })?;
+        Ok(Some(rx))
+    }
+
+    pub(crate) async fn await_confirmed_write(
+        &self,
+        rx: tokio::sync::oneshot::Receiver<Result<(), TransportError>>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) | Err(_) => {
@@ -896,6 +945,21 @@ impl NativeSession {
                 Err(coded("pty_write_uncertain"))
             }
         }
+    }
+
+    pub(crate) async fn write_input_confirmed_guarded(
+        &self,
+        data: &[u8],
+        expected_epoch: Option<u64>,
+        expected_screen_seq: Option<u64>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let Some(rx) =
+            self.enqueue_input_confirmed_guarded(data, expected_epoch, expected_screen_seq)?
+        else {
+            return Ok(());
+        };
+        self.await_confirmed_write(rx, timeout).await
     }
 
     fn try_input(&self, item: PtyInput) -> Result<(), TransportError> {
@@ -940,9 +1004,11 @@ impl NativeSession {
             return Err(coded("invalid_window_size"));
         }
         let fg_pgid = {
-            // Hold `screen` across `tcsetwinsize` + `screen.resize` so the
-            // reader thread cannot parse the immediate kernel-triggered
-            // SIGWINCH redraw under the stale dimensions.
+            // Hold `write_gate -> screen` across `tcsetwinsize` + `screen.resize`
+            // + `screen.seq` bump so both reader redraws and guarded writes
+            // serialize cleanly against dimension changes (which may truncate
+            // rows/prompts, R2 P1-6).
+            let _gate = lock(&self.write_gate);
             let mut screen = lock(&self.screen);
             if screen.size == (rows, cols) {
                 return Ok(false);
@@ -960,6 +1026,7 @@ impl NativeSession {
                 .map_err(|e| TransportError::coded("resize_failed", e.to_string()))?;
             screen.screen.resize(rows, cols);
             screen.size = (rows, cols);
+            screen.seq = screen.seq.wrapping_add(1);
             fg_pgid
         };
         self.signal_tree_excluding(Signal::SIGWINCH, fg_pgid);
@@ -1001,10 +1068,11 @@ impl NativeSession {
     /// before writing the bracketed payload and awaiting writer confirmation.
     /// Returns [`PasteOutcome::EmptySanitizedPayload`] if sanitization leaves
     /// no terminal-safe text (callers MUST NOT send bare Enter or drop the item).
-    pub(crate) async fn paste_text(
+    pub(crate) async fn paste_text_guarded(
         &self,
         text: &str,
         expected_epoch: Option<u64>,
+        expected_screen_seq: Option<u64>,
         timeout: Duration,
     ) -> Result<PasteOutcome, TransportError> {
         let sanitized = sanitize_pty_paste_text(text);
@@ -1015,7 +1083,7 @@ impl NativeSession {
         let mut data = b"\x1b[200~".to_vec();
         data.extend_from_slice(trimmed.as_bytes());
         data.extend_from_slice(b"\x1b[201~");
-        self.write_input_confirmed(&data, expected_epoch, timeout)
+        self.write_input_confirmed_guarded(&data, expected_epoch, expected_screen_seq, timeout)
             .await?;
         let settle = (150 + trimmed.len() as u64 / 40).min(450);
         Ok(PasteOutcome::Pasted {
@@ -1024,13 +1092,14 @@ impl NativeSession {
     }
 
     /// Phase 2 of Tier-2 paste: submits the carriage return with writer
-    /// completion confirmation.
-    pub(crate) async fn submit_enter(
+    /// completion confirmation, optionally bound to `expected_screen_seq`.
+    pub(crate) async fn submit_enter_guarded(
         &self,
         expected_epoch: Option<u64>,
+        expected_screen_seq: Option<u64>,
         timeout: Duration,
     ) -> Result<(), TransportError> {
-        self.write_input_confirmed(b"\r", expected_epoch, timeout)
+        self.write_input_confirmed_guarded(b"\r", expected_epoch, expected_screen_seq, timeout)
             .await
     }
 
@@ -1043,28 +1112,36 @@ impl NativeSession {
         expected_epoch: u64,
         timeout: Duration,
     ) -> Result<(), TransportError> {
-        let data = translate_keys(payload);
-        if data.is_empty() {
-            return Ok(());
-        }
-        self.write_input_confirmed(&data, Some(expected_epoch), timeout)
+        self.send_keys_confirmed_guarded(payload, expected_epoch, None, timeout)
             .await
     }
 
-    pub(crate) fn send_keys_guarded(
+    /// Enqueues keystroke tokens synchronously (non-blocking) for atomic
+    /// reservation under `Host`'s lock before awaiting confirmation outside
+    /// the lock (`R2 P1-5`).
+    pub(crate) fn enqueue_keys_confirmed_guarded(
         &self,
         payload: &str,
         expected_epoch: u64,
-    ) -> Result<(), TransportError> {
+        expected_screen_seq: Option<u64>,
+    ) -> Result<Option<tokio::sync::oneshot::Receiver<Result<(), TransportError>>>, TransportError> {
         let data = translate_keys(payload);
-        if data.is_empty() {
+        self.enqueue_input_confirmed_guarded(&data, Some(expected_epoch), expected_screen_seq)
+    }
+
+    pub(crate) async fn send_keys_confirmed_guarded(
+        &self,
+        payload: &str,
+        expected_epoch: u64,
+        expected_screen_seq: Option<u64>,
+        timeout: Duration,
+    ) -> Result<(), TransportError> {
+        let Some(rx) =
+            self.enqueue_keys_confirmed_guarded(payload, expected_epoch, expected_screen_seq)?
+        else {
             return Ok(());
-        }
-        self.try_input(PtyInput::Bytes {
-            data,
-            expected_epoch: Some(expected_epoch),
-            done: None,
-        })
+        };
+        self.await_confirmed_write(rx, timeout).await
     }
 
     /// Terminates the full PTY process tree and any surviving session members

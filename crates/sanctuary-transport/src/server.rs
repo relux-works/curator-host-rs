@@ -620,6 +620,12 @@ impl ClaimTokenGuard {
         }
     }
 
+    fn validate_handoff(&self, items: &[sanctuary_wire::InteractiveQueueItem]) -> bool {
+        self.token
+            .as_ref()
+            .is_some_and(|tok| self.host.validate_wait_offer_handoff(tok, items))
+    }
+
     fn ack_ex(
         mut self,
         delivery_id: &str,
@@ -713,13 +719,50 @@ async fn serve_drain<W: AsyncWrite + Unpin>(
             return;
         }
     };
-    let offer = match host.claim_for_drain_with_options(
-        req.wait_max_items,
-        req.epoch,
-        consumer.as_ref(),
-    ) {
-        Ok(Some(offer)) => offer,
-        Ok(None) => {
+    let (delivery, offer_frame, claim_guard) = {
+        let mut selected = None;
+        for attempt in 0..2 {
+            match host.claim_for_drain_with_options(req.wait_max_items, req.epoch, consumer.as_ref())
+            {
+                Ok(Some(offer)) => {
+                    let guard = ClaimTokenGuard::new(host.clone(), offer.token);
+                    if guard.validate_handoff(&offer.delivery.items) {
+                        selected = Some((offer.delivery, offer.frame, guard));
+                        break;
+                    }
+                    drop(guard);
+                    host.drop_stale_unbound_unstuck_now();
+                    if attempt == 1 {
+                        send_bounded_response(
+                            &mut w,
+                            response("empty", host.compact_control_snapshot()),
+                            timeout,
+                        )
+                        .await;
+                        return;
+                    }
+                }
+                Ok(None) => {
+                    send_bounded_response(
+                        &mut w,
+                        response("empty", host.compact_control_snapshot()),
+                        timeout,
+                    )
+                    .await;
+                    return;
+                }
+                Err(code) => {
+                    send_bounded_response(
+                        &mut w,
+                        response(code, host.compact_control_snapshot()),
+                        timeout,
+                    )
+                    .await;
+                    return;
+                }
+            }
+        }
+        let Some(triple) = selected else {
             send_bounded_response(
                 &mut w,
                 response("empty", host.compact_control_snapshot()),
@@ -727,36 +770,27 @@ async fn serve_drain<W: AsyncWrite + Unpin>(
             )
             .await;
             return;
-        }
-        Err(code) => {
-            send_bounded_response(
-                &mut w,
-                response(code, host.compact_control_snapshot()),
-                timeout,
-            )
-            .await;
-            return;
-        }
+        };
+        triple
     };
-    let claim_guard = ClaimTokenGuard::new(host.clone(), offer.token);
     let (mut frames, reader_task) = spawn_frame_reader(reader);
     // Bound offer write + ACK receipt under ONE shared `io_timeout` deadline so
     // an active drain always settles strictly within shutdown's wait budget.
     let drain_deadline = tokio::time::Instant::now() + timeout;
     let remaining = drain_deadline.saturating_duration_since(tokio::time::Instant::now());
-    if !send_raw(&mut w, &offer.frame, remaining).await {
+    if !send_raw(&mut w, &offer_frame, remaining).await {
         reader_task.abort();
         return;
     }
     if let Ok(Some(frame)) = tokio::time::timeout_at(drain_deadline, frames.recv()).await
         && let Ok(ack) = ipc::decode::<WaitAck>(&frame)
-        && ack.delivery_id == offer.delivery.delivery_id
+        && ack.delivery_id == delivery.delivery_id
     {
         let ack_item = (!ack.item_id.is_empty() || ack.item_rev > 0)
             .then_some((ack.item_id.as_str(), ack.item_rev));
         let code = match claim_guard.ack_ex(
-            &offer.delivery.delivery_id,
-            &offer.delivery.items,
+            &delivery.delivery_id,
+            &delivery.items,
             req.epoch,
             ack_item,
             consumer.as_ref(),
@@ -880,6 +914,11 @@ async fn serve_wait<W: AsyncWrite + Unpin>(
         let burst_until = match claim {
             WaitClaim::Offer(offer) => {
                 let claim_guard = ClaimTokenGuard::new(host.clone(), offer.token);
+                if !claim_guard.validate_handoff(&offer.delivery.items) {
+                    drop(claim_guard);
+                    host.drop_stale_unbound_unstuck_now();
+                    continue;
+                }
                 let ack_timeout = deadline.map_or(timeout, |d| {
                     d.saturating_duration_since(tokio::time::Instant::now())
                         .max(Duration::from_millis(250))

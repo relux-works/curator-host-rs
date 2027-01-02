@@ -11,6 +11,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
+    sync::OnceLock,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -80,11 +81,39 @@ pub struct InputGuardMatch {
 }
 
 pub(crate) const CONTENT_SAFETY_RULE_ID: &str = "content-safety-session-poisoned";
+pub(crate) const AGY_SURVEY_RULE_ID: &str = "agy-cli-experience-survey-skip";
+const AGY_SURVEY_MATCH: &str = concat!(
+    r"(?is)How's\s+the\s+CLI\s+experience\s+so\s+far\?",
+    r"(?:[\s·•|,/│┃▎▌║-]{0,48}(?:Help\s+us\s+improve:?)?[\s·•|,/│┃▎▌║-]{0,48})",
+    r"\[1\]\s*Good(?:[\s·•|,/│┃▎▌║-]{1,96})",
+    r"\[2\]\s*Fine(?:[\s·•|,/│┃▎▌║-]{1,96})",
+    r"\[3\]\s*Bad(?:[\s·•|,/│┃▎▌║-]{1,96})",
+    r"\[0\]\s*Skip\b",
+);
+
+struct CompiledRule {
+    rule: UnstuckRule,
+    regex: Regex,
+    /// Immutable provenance (`P1-4`): true ONLY when this rule came directly
+    /// from `builtin_rules()` and was NOT supplied or overwritten by any
+    /// operator config file (`unstuck.{json,toml}`), even as a field-for-field copy.
+    unmodified_builtin: bool,
+}
+
+fn is_unmodified_builtin_agy_survey(entry: &CompiledRule) -> bool {
+    entry.unmodified_builtin
+        && entry.rule.id == AGY_SURVEY_RULE_ID
+        && entry.rule.harness == "agy"
+        && entry.rule.action == ACTION_KEYS
+        && entry.rule.payload == "0"
+        && !entry.rule.notify_supervisor
+        && entry.rule.match_when_modal
+}
 const CONTENT_SAFETY_MATCH: &str = concat!(
-    r"(?mi)^\s*(?:[⎿■●•⏺│]\s*)*(?:[✕✖✗✘!⚠]\s*\[?|\[?(?:API\s+|Safety\s+)?Error:|Request\s+failed:|Blocked:)\s*",
+    r"(?mi)^\s*(?:[⎿■●•⏺│┃▎▌║]\s*)*(?:[✕✖✗✘!⚠]\s*\[?|\[?(?:API\s+|Safety\s+)?Error:|Request\s+failed:|Blocked:)\s*",
     r".*(?:the prompt could not be submitted|prohibited use|content safety filters?|prompt contains sensitive words|",
     r"blocked by\b.*(?:content\s+)?safety(?:\s+filter)?|safety policy violation)",
-    r"|^\s*(?:[⎿■●•⏺│✕✖✗✘!⚠]\s*)*The prompt could not be submitted\b",
+    r"|^\s*(?:[⎿■●•⏺│┃▎▌║✕✖✗✘!⚠]\s*)*The prompt could not be submitted\b",
 );
 
 fn is_notify_only_safety(rule: &UnstuckRule) -> bool {
@@ -169,6 +198,18 @@ pub(crate) fn builtin_rules() -> Vec<UnstuckRule> {
                 ACTION_KEYS,
                 "2\n",
                 2000,
+                3,
+            )
+        },
+        UnstuckRule {
+            match_when_modal: true,
+            ..rule(
+                AGY_SURVEY_RULE_ID,
+                "agy",
+                AGY_SURVEY_MATCH,
+                ACTION_KEYS,
+                "0",
+                3000,
                 3,
             )
         },
@@ -497,13 +538,16 @@ fn is_json(path: &Path, trimmed: &str) -> bool {
     trimmed.starts_with('{') || (trimmed.starts_with('[') && !trimmed.starts_with("[["))
 }
 
-fn merge(builtins: Vec<UnstuckRule>, custom: Vec<UnstuckRule>) -> Vec<UnstuckRule> {
-    let mut out = builtins;
+fn merge_with_provenance(
+    builtins: Vec<UnstuckRule>,
+    custom: Vec<UnstuckRule>,
+) -> Vec<(UnstuckRule, bool)> {
+    let mut out: Vec<(UnstuckRule, bool)> = builtins.into_iter().map(|r| (r, true)).collect();
     for r in custom {
-        if let Some(existing) = out.iter_mut().find(|e| e.id == r.id) {
-            *existing = r;
+        if let Some(existing) = out.iter_mut().find(|(e, _)| e.id == r.id) {
+            *existing = (r, false);
         } else {
-            out.push(r);
+            out.push((r, false));
         }
     }
     out
@@ -627,7 +671,9 @@ fn resolve(config_path: Option<&Path>) -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn load_rules(config_path: Option<&Path>) -> Result<Vec<UnstuckRule>, TransportError> {
+fn load_rules_with_provenance(
+    config_path: Option<&Path>,
+) -> Result<Vec<(UnstuckRule, bool)>, TransportError> {
     let mut custom = Vec::new();
     if let Some(path) = resolve(config_path)
         && let Some(raw) = read_config_at(fs::CWD, &path)?
@@ -637,11 +683,18 @@ pub(crate) fn load_rules(config_path: Option<&Path>) -> Result<Vec<UnstuckRule>,
     for r in custom.iter().filter(|r| r.id == CONTENT_SAFETY_RULE_ID) {
         validate_rule(r)?;
     }
-    let merged = merge(builtin_rules(), custom);
-    for r in &merged {
+    let merged = merge_with_provenance(builtin_rules(), custom);
+    for (r, _) in &merged {
         validate_rule_fields(r)?;
     }
     Ok(merged)
+}
+
+pub(crate) fn load_rules(config_path: Option<&Path>) -> Result<Vec<UnstuckRule>, TransportError> {
+    Ok(load_rules_with_provenance(config_path)?
+        .into_iter()
+        .map(|(r, _)| r)
+        .collect())
 }
 
 fn format_toml(rules: &[UnstuckRule], input_guard: Option<&InputGuardConfig>) -> String {
@@ -830,8 +883,8 @@ pub(crate) fn harness_matches(rule_harness: &str, target: &str) -> bool {
 }
 
 /// One supervision scan: the text `window` cut from a captured `screen`
-/// (`None` skips the full-screen trust scan), the modal-only scan mode and
-/// the `HS-WAKE-009` input-injection permission.
+/// (`None` skips the full-screen trust scan), the modal-only scan mode,
+/// modal-classification provenance, and the `HS-WAKE-009` injection gates.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Scan<'a> {
     pub window: &'a str,
@@ -839,6 +892,23 @@ pub(crate) struct Scan<'a> {
     pub trust_screen: Option<&'a str>,
     pub only_modal: bool,
     pub allow_inject: bool,
+    /// True strictly when the screen classified as `modal_menu` (never
+    /// `input_empty` or `no_prompt_found`).
+    pub is_modal_menu: bool,
+    /// True strictly when the screen matched the conjunctive `agy` CLI
+    /// experience survey modal signature.
+    pub is_agy_survey_modal: bool,
+    /// True when `modal_menu` came solely from the conjunctive `agy` survey
+    /// modal (no generic `MODAL_MARKERS` or modal cursor option matched),
+    /// restricting input-injecting matches to unmodified built-in
+    /// `agy-cli-experience-survey-skip`.
+    pub survey_modal_only: bool,
+    /// Narrow quiescent native-PTY gate for unmodified built-in
+    /// `agy-cli-experience-survey-skip` (`payload == "0"`, no Enter).
+    pub allow_agy_survey_inject: bool,
+    /// Validated full-screen survey span from [`classify_screen_for_harness`]
+    /// so evaluation never re-parses fences across clipped tail boundaries (`P2-3`).
+    pub survey_matched_text: Option<&'a str>,
 }
 
 /// Full evaluation result (superset of the public `UnstuckMatch`).
@@ -852,6 +922,7 @@ pub(crate) struct EngineMatch {
     pub notify_supervisor: bool,
     pub exhausted: bool,
     pub suggested_action: String,
+    pub is_builtin_survey: bool,
 }
 
 impl From<&EngineMatch> for UnstuckMatch {
@@ -866,11 +937,19 @@ impl From<&EngineMatch> for UnstuckMatch {
     }
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default, Clone, Copy, Debug)]
 struct Retry {
     count: i64,
     last_fire: Option<Instant>,
     escalated: bool,
+}
+
+/// Provisional retry-state snapshot allowing callers to restore retry/cooldown
+/// accounting if dispatch fails with definite zero-bytes-written (`P2-1`).
+#[derive(Clone, Debug)]
+pub(crate) struct RetryUndo {
+    rule_id: String,
+    prev: Option<Retry>,
 }
 
 /// Stateful engine: `(mtime, size, inode)` hot reload, cooldown, `max_retries` and
@@ -878,7 +957,7 @@ struct Retry {
 pub(crate) struct Engine {
     path: Option<PathBuf>,
     stamp: Option<ConfigStamp>,
-    compiled: Vec<(UnstuckRule, Regex)>,
+    compiled: Vec<CompiledRule>,
     loaded: bool,
     retries: HashMap<String, Retry>,
 }
@@ -901,7 +980,9 @@ impl Engine {
         Self::try_new(config_path).unwrap_or_else(|_| Self {
             path: resolve(config_path),
             stamp: None,
-            compiled: compile(builtin_rules()),
+            compiled: compile_with_provenance(
+                builtin_rules().into_iter().map(|r| (r, true)).collect(),
+            ),
             loaded: true,
             retries: HashMap::new(),
         })
@@ -914,11 +995,30 @@ impl Engine {
         if !force && self.loaded && stamp == self.stamp {
             return Ok(());
         }
-        let rules = load_rules(self.path.as_deref())?;
-        self.compiled = compile(rules);
+        let rules = load_rules_with_provenance(self.path.as_deref())?;
+        self.compiled = compile_with_provenance(rules);
         self.stamp = stamp;
         self.loaded = true;
         Ok(())
+    }
+
+    pub(crate) fn rollback_attempt(&mut self, undo: RetryUndo) {
+        match undo.prev {
+            Some(prev) => {
+                self.retries.insert(undo.rule_id, prev);
+            }
+            None => {
+                self.retries.remove(&undo.rule_id);
+            }
+        }
+    }
+
+    /// Commits cooldown timing on confirmed or settled dispatch so slow writes
+    /// enforce the full cooldown from actual delivery (`R2 P2-1`).
+    pub(crate) fn commit_attempt_time(&mut self, rule_id: &str, now: Instant) {
+        if let Some(st) = self.retries.get_mut(rule_id) {
+            st.last_fire = Some(now);
+        }
     }
 
     /// [`Engine::evaluate_gated`] with input injection allowed.
@@ -945,7 +1045,20 @@ impl Engine {
         escalate_on_exhaust: bool,
         now: Instant,
     ) -> Option<EngineMatch> {
-        let scan = Scan { window: text, safety_window: text, trust_screen: None, only_modal, allow_inject };
+        let survey_slice = only_modal.then(|| match_agy_survey_slice(text)).flatten();
+        let is_survey = survey_slice.is_some();
+        let scan = Scan {
+            window: text,
+            safety_window: text,
+            trust_screen: None,
+            only_modal,
+            allow_inject,
+            is_modal_menu: only_modal,
+            is_agy_survey_modal: is_survey,
+            survey_modal_only: is_survey,
+            allow_agy_survey_inject: allow_inject && is_survey,
+            survey_matched_text: survey_slice,
+        };
         self.evaluate_screen(harness, scan, escalate_on_exhaust, now)
     }
 
@@ -959,6 +1072,7 @@ impl Engine {
     /// `screen` (`HS-WAKE-007`), only those trust rules are evaluated,
     /// against the full screen, and every competing rule is suppressed, even
     /// when the prompt sits above the clipped `window`.
+    #[cfg(test)]
     pub(crate) fn evaluate_screen(
         &mut self,
         harness: &str,
@@ -966,7 +1080,32 @@ impl Engine {
         escalate_on_exhaust: bool,
         now: Instant,
     ) -> Option<EngineMatch> {
-        let Scan { window, safety_window, trust_screen, only_modal, allow_inject } = scan;
+        self.evaluate_screen_reserving(harness, scan, escalate_on_exhaust, now)
+            .map(|(m, _)| m)
+    }
+
+    /// Like [`Engine::evaluate_screen`], also returning a [`RetryUndo`] token
+    /// so callers can roll back the provisional retry/cooldown charge if
+    /// dispatch fails with definite zero-bytes-written (`P2-1`).
+    pub(crate) fn evaluate_screen_reserving(
+        &mut self,
+        harness: &str,
+        scan: Scan<'_>,
+        escalate_on_exhaust: bool,
+        now: Instant,
+    ) -> Option<(EngineMatch, RetryUndo)> {
+        let Scan {
+            window,
+            safety_window,
+            trust_screen,
+            only_modal,
+            allow_inject,
+            is_modal_menu,
+            is_agy_survey_modal,
+            survey_modal_only,
+            allow_agy_survey_inject,
+            survey_matched_text,
+        } = scan;
         let _ = self.reload(false);
         let safety_gate = self.safety_visible(harness, safety_window);
         let screen_trust = trust_screen.filter(|s| !safety_gate && self.trust_visible(harness, s));
@@ -975,19 +1114,52 @@ impl Engine {
         // the notify-only trust rules may answer, and when they are cooling
         // down or exhausted the result is `None`, never a competing rule.
         let trust_gate = !safety_gate && (screen_trust.is_some() || self.trust_visible(harness, window));
-        for (rule, re) in &self.compiled {
+        let competing_notify = is_agy_survey_modal
+            && !safety_gate
+            && !trust_gate
+            && self.has_matching_notify_rule(harness, text, only_modal);
+        for entry in &self.compiled {
+            let rule = &entry.rule;
             if !eligible(rule, harness, only_modal)
                 || safety_gate != is_notify_only_safety(rule)
                 || (trust_gate && !is_notify_only_trust(rule))
             {
                 continue;
             }
-            if !allow_inject && is_input_injecting(&rule.action) {
+            let is_survey_id = rule.id == AGY_SURVEY_RULE_ID;
+            let is_builtin_survey = is_unmodified_builtin_agy_survey(entry);
+            // Reserve `AGY_SURVEY_RULE_ID` (even operator copies/overrides) strictly
+            // to actual exclusive conjunctive `agy` survey modals — never ordinary
+            // `input_empty` status windows or competing generic modals (`R2 P1-2`, `R2 P1-9`).
+            if is_survey_id
+                && !(is_modal_menu && is_agy_survey_modal && survey_modal_only)
+            {
                 continue;
             }
-            let Some(found) = rule_match(rule, re, text) else {
+            if is_builtin_survey && competing_notify {
+                continue;
+            }
+            if is_input_injecting(&rule.action) {
+                if survey_modal_only && !is_builtin_survey {
+                    continue;
+                }
+                let inject_ok = if is_builtin_survey {
+                    allow_agy_survey_inject
+                } else {
+                    allow_inject
+                };
+                if !inject_ok {
+                    continue;
+                }
+            }
+            let Some(found) = (if is_builtin_survey {
+                survey_matched_text.or_else(|| match_agy_survey_slice(text))
+            } else {
+                rule_match_entry(entry, text)
+            }) else {
                 continue;
             };
+            let prev = self.retries.get(&rule.id).copied();
             let st = self.retries.entry(rule.id.clone()).or_default();
             if let Some(last) = st.last_fire {
                 let cooldown = Duration::from_millis(u64::try_from(rule.cooldown_ms).unwrap_or(0));
@@ -1010,16 +1182,24 @@ impl Engine {
                     } else {
                         rule.suggested_action.clone()
                     };
-                    return Some(EngineMatch {
+                    let undo = RetryUndo {
                         rule_id: rule.id.clone(),
-                        action: ACTION_NOTIFY.into(),
-                        payload: String::new(),
-                        matched_text: found.as_str().into(),
-                        attempt: st.count,
-                        notify_supervisor: true,
-                        exhausted: true,
-                        suggested_action: suggested,
-                    });
+                        prev,
+                    };
+                    return Some((
+                        EngineMatch {
+                            rule_id: rule.id.clone(),
+                            action: ACTION_NOTIFY.into(),
+                            payload: String::new(),
+                            matched_text: found.into(),
+                            attempt: st.count,
+                            notify_supervisor: true,
+                            exhausted: true,
+                            suggested_action: suggested,
+                            is_builtin_survey: false,
+                        },
+                        undo,
+                    ));
                 }
                 if trust_gate {
                     return None;
@@ -1028,16 +1208,24 @@ impl Engine {
             }
             st.count += 1;
             st.last_fire = Some(now);
-            return Some(EngineMatch {
+            let undo = RetryUndo {
                 rule_id: rule.id.clone(),
-                action: rule.action.clone(),
-                payload: payload_of(rule),
-                matched_text: found.as_str().into(),
-                attempt: st.count,
-                notify_supervisor: rule.notify_supervisor || rule.action == ACTION_NOTIFY,
-                exhausted: false,
-                suggested_action: rule.suggested_action.clone(),
-            });
+                prev,
+            };
+            return Some((
+                EngineMatch {
+                    rule_id: rule.id.clone(),
+                    action: rule.action.clone(),
+                    payload: payload_of(rule),
+                    matched_text: found.into(),
+                    attempt: st.count,
+                    notify_supervisor: rule.notify_supervisor || rule.action == ACTION_NOTIFY,
+                    exhausted: false,
+                    suggested_action: rule.suggested_action.clone(),
+                    is_builtin_survey,
+                },
+                undo,
+            ));
         }
         None
     }
@@ -1047,9 +1235,12 @@ impl Engine {
     /// nor touches retry state, so the supervision tick can ask it after a
     /// rate-limited [`Engine::evaluate`] to keep a `blocked` status alive.
     pub(crate) fn has_matching_notify_rule(&self, harness: &str, text: &str, only_modal: bool) -> bool {
-        self.compiled.iter().any(|(rule, re)| {
-            rule.action == ACTION_NOTIFY && !is_notify_only_safety(rule)
-                && eligible(rule, harness, only_modal) && re.is_match(text)
+        self.compiled.iter().any(|entry| {
+            let rule = &entry.rule;
+            rule.action == ACTION_NOTIFY
+                && !is_notify_only_safety(rule)
+                && eligible(rule, harness, only_modal)
+                && entry.regex.is_match(text)
         })
     }
 
@@ -1071,8 +1262,12 @@ impl Engine {
     /// eligible for this scan and still matches `text`. A deferred
     /// `unstuck:*` paste is revalidated with it right before delivery.
     pub(crate) fn rule_matches(&self, harness: &str, rule_id: &str, text: &str, only_modal: bool) -> bool {
-        self.compiled.iter().any(|(rule, re)| {
-            rule.id == rule_id && eligible(rule, harness, only_modal) && re.is_match(text)
+        self.compiled.iter().any(|entry| {
+            let rule = &entry.rule;
+            rule.id == rule_id
+                && !(rule.id == AGY_SURVEY_RULE_ID && !only_modal)
+                && eligible(rule, harness, only_modal)
+                && rule_match_entry(entry, text).is_some()
         })
     }
 }
@@ -1085,34 +1280,96 @@ fn payload_of(rule: &UnstuckRule) -> String {
     }
 }
 
-fn compile(rules: Vec<UnstuckRule>) -> Vec<(UnstuckRule, Regex)> {
+fn compile_with_provenance(rules: Vec<(UnstuckRule, bool)>) -> Vec<CompiledRule> {
     rules
         .into_iter()
-        .filter_map(|r| Regex::new(&r.match_regex).ok().map(|re| (r, re)))
+        .filter_map(|(rule, unmodified_builtin)| {
+            Regex::new(&rule.match_regex).ok().map(|regex| CompiledRule {
+                rule,
+                regex,
+                unmodified_builtin,
+            })
+        })
         .collect()
 }
 
-fn rule_match<'a>(rule: &UnstuckRule, re: &Regex, window: &'a str) -> Option<regex::Match<'a>> {
-    if is_notify_only_safety(rule) {
-        // Match one eligible line at a time: regex whitespace must never join
-        // an error prefix to a cue from the next line.
+fn rule_match_entry<'a>(entry: &CompiledRule, window: &'a str) -> Option<&'a str> {
+    if is_notify_only_safety(&entry.rule) {
+        // Match one eligible line at a time (normalizing supported Unicode
+        // box borders consistently, `R2 P1-11`): regex whitespace must never
+        // join an error prefix to a cue from the next line.
         return lines_outside_examples(window)
             .into_iter()
+            .map(strip_box_chrome)
             .filter(|line| status_line(line))
-            .find_map(|line| re.find(line));
+            .find_map(|line| entry.regex.find(line).map(|m| m.as_str()));
     }
-    re.find(window)
+    if is_unmodified_builtin_agy_survey(entry) {
+        return match_agy_survey_slice(window);
+    }
+    entry.regex.find(window).map(|m| m.as_str())
 }
 
 fn visible(
-    compiled: &[(UnstuckRule, Regex)],
+    compiled: &[CompiledRule],
     harness: &str,
     text: &str,
     filter: fn(&UnstuckRule) -> bool,
 ) -> bool {
-    compiled.iter().any(|(rule, re)| {
-        filter(rule) && harness_matches(&rule.harness, harness) && rule_match(rule, re, text).is_some()
+    compiled.iter().any(|entry| {
+        filter(&entry.rule)
+            && harness_matches(&entry.rule.harness, harness)
+            && rule_match_entry(entry, text).is_some()
     })
+}
+
+fn builtin_trust_compiled() -> &'static Vec<CompiledRule> {
+    static TRUST: OnceLock<Vec<CompiledRule>> = OnceLock::new();
+    TRUST.get_or_init(|| {
+        compile_with_provenance(
+            builtin_rules()
+                .into_iter()
+                .filter(is_notify_only_trust)
+                .map(|r| (r, true))
+                .collect(),
+        )
+    })
+}
+
+fn builtin_safety_compiled() -> &'static Vec<CompiledRule> {
+    static SAFETY: OnceLock<Vec<CompiledRule>> = OnceLock::new();
+    SAFETY.get_or_init(|| {
+        compile_with_provenance(
+            builtin_rules()
+                .into_iter()
+                .filter(is_notify_only_safety)
+                .map(|r| (r, true))
+                .collect(),
+        )
+    })
+}
+
+/// Full-screen example-aware safety window (without the 16-line modal tail clip),
+/// used for survey admission and completed-step readiness vetoes (`P1-5`/`P1-7`).
+pub(crate) fn screen_error_window(screen: &str) -> String {
+    lines_outside_examples(screen)
+        .into_iter()
+        .map(strip_box_chrome)
+        .filter(|line| !line.is_empty() && status_line(line))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Immutable built-in workspace-trust recognizer independent of operator
+/// same-ID trust opt-ins (`P1-6`/`P1-7`).
+pub(crate) fn builtin_trust_visible(harness: &str, screen: &str) -> bool {
+    visible(builtin_trust_compiled(), harness, screen, is_notify_only_trust)
+}
+
+/// Immutable built-in full-screen deterministic content-safety recognizer (`P1-5`/`P1-7`).
+pub(crate) fn builtin_safety_visible(harness: &str, screen: &str) -> bool {
+    let win = screen_error_window(screen);
+    visible(builtin_safety_compiled(), harness, &win, is_notify_only_safety)
 }
 
 /// Stateless rule test (ignores cooldown/retry counters) for `rules test`.
@@ -1121,21 +1378,22 @@ pub(crate) fn test_text(
     harness: &str,
     text: &str,
 ) -> Result<Option<UnstuckMatch>, TransportError> {
-    let compiled = compile(load_rules(config_path)?);
+    let compiled = compile_with_provenance(load_rules_with_provenance(config_path)?);
     let safety_gate = visible(&compiled, harness, text, is_notify_only_safety);
     let trust_gate = !safety_gate && visible(&compiled, harness, text, is_notify_only_trust);
-    for (r, re) in compiled {
+    for entry in &compiled {
+        let r = &entry.rule;
         if !harness_matches(&r.harness, harness)
-            || (safety_gate && !is_notify_only_safety(&r))
-            || (trust_gate && !is_notify_only_trust(&r))
+            || (safety_gate && !is_notify_only_safety(r))
+            || (trust_gate && !is_notify_only_trust(r))
         {
             continue;
         }
-        if rule_match(&r, &re, text).is_some() {
+        if rule_match_entry(entry, text).is_some() {
             return Ok(Some(UnstuckMatch {
                 rule_id: r.id.clone(),
                 action: r.action.clone(),
-                payload: payload_of(&r),
+                payload: payload_of(r),
                 exhausted: false,
                 notify_supervisor: r.notify_supervisor || r.action == ACTION_NOTIFY,
             }));
@@ -1269,11 +1527,22 @@ pub(crate) fn test_input_guard(
 
 const SPINNERS: &str = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣾⣽⣻⢿⡿⣟⣯⣷";
 
-fn strip_right_sidebar(line: &str) -> &str {
-    match line.find("   │") {
-        Some(idx) => line[..idx].trim(),
-        None => line.trim(),
+/// Splits an optional right sidebar (`"   │..."`) strictly AFTER trimming
+/// leading indentation so a 3-space-indented leading `│` gutter is never
+/// mistaken for a right sidebar (`R2 P1-12`).
+fn split_right_sidebar(line: &str) -> (&str, Option<&str>) {
+    let trimmed = line.trim();
+    match trimmed.find("   │") {
+        Some(idx) if !trimmed[..idx].trim().is_empty() => (
+            trimmed[..idx].trim_end(),
+            Some(&trimmed[idx + "   │".len()..]),
+        ),
+        _ => (trimmed, None),
     }
+}
+
+fn strip_right_sidebar(line: &str) -> &str {
+    split_right_sidebar(line).0
 }
 
 fn has_vertical_box_border(line: &str) -> bool {
@@ -1354,6 +1623,29 @@ fn is_box_top_corner(line: &str) -> bool {
 fn is_box_bottom_corner(line: &str) -> bool {
     is_box_border_line(line)
         && strip_right_sidebar(line).starts_with(['╰', '└', '╚', '┗'])
+}
+
+fn is_internal_box_divider(line: &str) -> bool {
+    is_box_border_line(line)
+        && strip_right_sidebar(line)
+            .chars()
+            .any(|c| matches!(c, '├' | '┤' | '┼'))
+}
+
+fn is_closing_horizontal_border(line: &str) -> bool {
+    is_box_border_line(line) && !is_internal_box_divider(line) && !is_box_top_corner(line)
+}
+
+fn has_open_top_corner_before(tail: &[&str], idx: usize) -> bool {
+    for raw in tail[..idx].iter().rev() {
+        if is_box_bottom_corner(raw) {
+            return false;
+        }
+        if is_box_top_corner(raw) {
+            return true;
+        }
+    }
+    false
 }
 
 fn primary_rule_char(line: &str) -> Option<char> {
@@ -1458,14 +1750,40 @@ fn is_agy_placeholder(s: &str) -> bool {
     false
 }
 
-fn is_agy_footer(s: &str) -> bool {
+fn is_known_agy_status_suffix(rest: &str) -> bool {
+    let t = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '·' || c == '•');
+    if t.is_empty() {
+        return true;
+    }
+    const MODES: [&str; 5] = ["auto", "plan", "accept-edits", "best-of-n", "default"];
+    MODES.iter().any(|mode| {
+        t.strip_prefix(mode)
+            .is_some_and(|after| after.is_empty() || after.trim_start().starts_with(['·', '•']))
+    })
+}
+
+fn is_agy_shortcuts_footer(s: &str) -> bool {
     let l = s.trim().to_lowercase();
-    l.starts_with("? for shortcuts")
-        || (l.contains(" · ")
-            && (l.starts_with("auto · ")
-                || l.starts_with("plan · ")
-                || l.starts_with("accept-edits · ")
-                || l.starts_with("best-of-n · ")))
+    let Some(rest) = l.strip_prefix("? for shortcuts") else {
+        return false;
+    };
+    if rest.is_empty() {
+        return true;
+    }
+    rest.starts_with(|c: char| c.is_whitespace() || c == '·' || c == '•')
+        && is_known_agy_status_suffix(rest)
+}
+
+fn is_agy_footer(s: &str) -> bool {
+    if is_agy_shortcuts_footer(s) {
+        return true;
+    }
+    let l = s.trim().to_lowercase();
+    l.contains(" · ")
+        && (l.starts_with("auto · ")
+            || l.starts_with("plan · ")
+            || l.starts_with("accept-edits · ")
+            || l.starts_with("best-of-n · "))
 }
 
 fn is_claude_placeholder(s: &str) -> bool {
@@ -1520,44 +1838,521 @@ const MODAL_MARKERS: [&str; 7] = [
     "☐ model switch",
 ];
 
-/// Classifies a captured screen: `(ready, reason)` with reasons `empty_pane`,
-/// `modal_menu`, `agent_generating`, `no_prompt_found`, `user_typing`,
-/// `user_typing_multiline`, `input_empty`.
-///
-/// Order: active generation indicators (`esc to interrupt`, spinners, ...)
-/// win over modal markers (`HS-WAKE-009`); `esc to cancel` is checked only
-/// after the modal markers because real modal footers read
-/// `Enter to confirm · Esc to cancel`.
-pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
-    if screen.trim().is_empty() {
-        return (false, "empty_pane");
+const AGY_SURVEY_QUESTION: &str = "how's the cli experience so far?";
+const AGY_SURVEY_CHOICES: [&str; 4] = ["[1] good", "[2] fine", "[3] bad", "[0] skip"];
+
+fn parse_positive_step_count(s: &str) -> Option<u32> {
+    if s.is_empty() || s.starts_with('0') || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
     }
-    let normalized = screen.replace("\r\n", "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    let tail = &lines[lines.len().saturating_sub(30)..];
-    for raw in tail {
-        let trimmed = raw.trim();
-        let lower = trimmed.to_lowercase();
-        if ACTIVE_GENERATION_MARKERS.iter().any(|m| lower.contains(m))
-            || trimmed.chars().any(|c| SPINNERS.contains(c))
-        {
-            return (false, "agent_generating");
+    s.parse::<u32>().ok().filter(|&n| n >= 1)
+}
+
+/// Strictly anchored completed `agy` step-summary line:
+/// `<spinner> <spaces> ✓ <spaces> N/N steps` (or `1/1 step`), with `N >= 1`,
+/// canonical decimal digits (no leading zeros), parsed `left == right`, zero
+/// prefix/suffix text outside an optional right sidebar (`   │`), and zero
+/// spinners inside any right sidebar.
+fn is_agy_completed_step_summary(raw: &str) -> bool {
+    let (s, sidebar) = split_right_sidebar(raw);
+    if sidebar.is_some_and(|sb| sb.chars().any(|c| SPINNERS.contains(c))) {
+        return false;
+    }
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !SPINNERS.contains(first) {
+        return false;
+    }
+    let rest = chars.as_str();
+    if !rest.starts_with(' ') {
+        return false;
+    }
+    let Some(rest) = rest.trim_start_matches(' ').strip_prefix('✓') else {
+        return false;
+    };
+    if !rest.starts_with(' ') {
+        return false;
+    }
+    let rest = rest.trim_start_matches(' ');
+    let Some((counts, unit_raw)) = rest.split_once(' ') else {
+        return false;
+    };
+    let Some((left_s, right_s)) = counts.split_once('/') else {
+        return false;
+    };
+    let (Some(left), Some(right)) = (
+        parse_positive_step_count(left_s),
+        parse_positive_step_count(right_s),
+    ) else {
+        return false;
+    };
+    if left != right {
+        return false;
+    }
+    let unit = unit_raw.trim_start_matches(' ');
+    unit == "steps" || (left == 1 && unit == "step")
+}
+
+fn has_matching_agy_shortcuts_footer(
+    tail: &[&str],
+    filtered_tail: &[&str],
+    after_idx: usize,
+    skip_one_border: bool,
+) -> bool {
+    let mut skipped_border = false;
+    for (offset, raw) in tail.get(after_idx..).unwrap_or_default().iter().enumerate() {
+        let idx = after_idx + offset;
+        let s = strip_right_sidebar(raw);
+        if s.is_empty() {
+            continue;
+        }
+        if skip_one_border && !skipped_border && is_box_border_line(raw) {
+            skipped_border = true;
+            continue;
+        }
+        let filtered = filtered_tail.get(idx).copied().unwrap_or("");
+        if !is_agy_shortcuts_footer(strip_right_sidebar(filtered)) {
+            return false;
+        }
+        // Reject unexplained non-footer continuation content below the footer (`R2 P1-10`).
+        return tail[idx + 1..].iter().all(|rem| {
+            let trimmed = strip_box_chrome(rem);
+            trimmed.is_empty() || is_box_border_line(rem) || is_agy_footer(trimmed)
+        });
+    }
+    false
+}
+
+const PAIRED_MODAL_ACTIONS: [&str; 4] = [
+    "enter to confirm",
+    "enter to select",
+    "↑/↓ to navigate",
+    "↑/↓ navigate",
+];
+
+fn is_paired_cancel_gap(gap: &str) -> bool {
+    let g = gap.trim();
+    g.chars().count() <= 8
+        && g.chars()
+            .all(|c| matches!(c, ' ' | '·' | '•' | '/' | ',' | '-' | '|' | ';'))
+}
+
+fn is_paired_modal_cancel_region(raw: &str) -> bool {
+    // Split across vertical box/sidebar dividers so two UI regions never pair (`R1 P1-3`).
+    for seg in raw.split(['│', '┃', '║']) {
+        let lower = seg
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        for (esc_pos, _) in lower.match_indices("esc to cancel") {
+            let before = &lower[..esc_pos];
+            let paired = PAIRED_MODAL_ACTIONS.iter().any(|marker| {
+                before.rfind(marker).is_some_and(|m_pos| {
+                    is_paired_cancel_gap(&before[m_pos + marker.len()..])
+                })
+            });
+            if !paired {
+                return false;
+            }
         }
     }
-    for raw in tail {
+    true
+}
+
+/// True when any line in `tail` shows an independent active cancellation
+/// indicator (`esc to cancel`) that is NOT strictly preceded by a paired modal
+/// action marker inside the same UI region (`R1 P1-3`).
+fn has_independent_esc_to_cancel(tail: &[&str]) -> bool {
+    tail.iter().any(|raw| {
         let lower = raw
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase();
-        if MODAL_MARKERS.iter().any(|m| lower.contains(m)) {
-            return (false, "modal_menu");
+        lower.contains("esc to cancel") && !is_paired_modal_cancel_region(raw)
+    })
+}
+
+/// True when the survey span `[q_idx..=end_idx]` falls inside an active user
+/// input/draft/paste region, an unclosed enclosing corner/vertical box, or a
+/// modal-cursor menu (`R1 P1-1`), so survey classification MUST NOT supersede
+/// draft preservation.
+fn survey_collides_with_input_region(tail: &[&str], q_idx: usize) -> bool {
+    if tail.iter().any(|raw| has_paste_indicator(raw)) {
+        return true;
+    }
+    if let Some((p_idx, _, after)) = (0..q_idx).rev().find_map(|i| {
+        prompt_content(tail[i]).map(|(marker, rest)| (i, marker, rest))
+    }) {
+        if is_modal_cursor_option(after)
+            || has_nonempty_corner_box_below(tail, p_idx)
+            || after.is_empty()
+        {
+            return true;
+        }
+        let in_box =
+            has_vertical_box_border(tail[p_idx]) || has_open_top_corner_before(tail, p_idx);
+        let closed = if in_box {
+            (p_idx + 1..q_idx).any(|j| is_box_bottom_corner(tail[j]))
+        } else {
+            (p_idx + 1..q_idx).any(|j| is_closing_horizontal_border(tail[j]))
+        };
+        if !closed {
+            return true;
         }
     }
-    for raw in tail {
-        if raw.trim().to_lowercase().contains("esc to cancel") {
-            return (false, "agent_generating");
+    if q_idx > 0
+        && (has_vertical_box_border(tail[q_idx]) || has_open_top_corner_before(tail, q_idx))
+    {
+        let mut saw_nonempty_above = false;
+        let check_vertical = has_vertical_box_border(tail[q_idx]);
+        for k in (0..q_idx).rev() {
+            if is_box_top_corner(tail[k]) {
+                break;
+            }
+            if is_box_bottom_corner(tail[k]) {
+                if saw_nonempty_above {
+                    return true;
+                }
+                break;
+            }
+            if is_internal_box_divider(tail[k]) {
+                return true;
+            }
+            if check_vertical {
+                if !has_vertical_box_border(tail[k]) {
+                    if saw_nonempty_above {
+                        return true;
+                    }
+                    break;
+                }
+                if !strip_box_chrome(tail[k]).is_empty() {
+                    saw_nonempty_above = true;
+                }
+                if k == 0 && saw_nonempty_above {
+                    return true;
+                }
+            }
         }
+    }
+    false
+}
+
+fn match_agy_survey_slice(window: &str) -> Option<&str> {
+    let normalized = window.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let filtered = lines_outside_balanced_examples(&normalized);
+    let filtered_aligned: Vec<&str> = (0..lines.len())
+        .map(|i| filtered.get(i).copied().unwrap_or(""))
+        .collect();
+    let (q_idx, end_idx) = find_agy_survey_modal_bounds(&lines, &filtered_aligned)?;
+    let mut start = 0usize;
+    let mut end = window.len();
+    let mut pos = 0usize;
+    for (line_no, seg) in window.split_inclusive('\n').enumerate() {
+        if line_no == q_idx {
+            start = pos;
+        }
+        pos += seg.len();
+        if line_no == end_idx {
+            end = pos;
+            break;
+        }
+    }
+    Some(window.get(start..end).unwrap_or(window).trim())
+}
+
+fn is_survey_choice_gap_char(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t' | '·' | '•' | '|' | ',' | '/' | '-' | '│' | '┃' | '▎' | '▌' | '║'
+    )
+}
+
+fn is_allowed_survey_banner_gap(gap: &str) -> bool {
+    let trimmed = gap.trim_matches(is_survey_choice_gap_char);
+    trimmed.is_empty() || matches!(trimmed, "help us improve:" | "help us improve")
+}
+
+fn normalize_survey_line(raw: &str) -> String {
+    strip_box_chrome(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// Conjunctive, bounded detection of `agy`'s inline CLI experience survey
+/// modal inside the last 16 non-empty lines of `tail` (with balanced code
+/// blocks blanked in `filtered_tail`). Returns `Some((start_idx, end_idx))`
+/// in `tail` coordinates ONLY when:
+/// 1. A non-example line starts with `"How's the CLI experience so far?"`
+///    (bounded length `<= 140`),
+/// 2. All four ordered choices `[1] Good`, `[2] Fine`, `[3] Bad`, `[0] Skip`
+///    appear within that line and at most the next 5 non-empty lines with
+///    bounded separator-only gaps, and
+/// 3. NO prompt line (`>`/`❯`/`›`) appears at or below the question line
+///    (proving the survey banner covers the prompt rather than sitting in
+///    transcript scrollback above an idle prompt or user draft).
+fn find_agy_survey_modal_bounds(
+    tail: &[&str],
+    filtered_tail: &[&str],
+) -> Option<(usize, usize)> {
+    let non_empty: Vec<(usize, &str)> = tail
+        .iter()
+        .enumerate()
+        .filter(|(_, raw)| !raw.trim().is_empty())
+        .map(|(i, _)| (i, filtered_tail.get(i).copied().unwrap_or("")))
+        .collect();
+    let modal_slice = &non_empty[non_empty.len().saturating_sub(16)..];
+    for (pos, &(q_idx, q_filtered)) in modal_slice.iter().enumerate() {
+        let q_norm = normalize_survey_line(q_filtered);
+        if !q_norm.starts_with(AGY_SURVEY_QUESTION) || q_norm.len() > 140 {
+            continue;
+        }
+        if tail[q_idx..].iter().any(|l| prompt_content(l).is_some()) {
+            continue;
+        }
+        let mut joined = String::new();
+        let mut line_ends: Vec<(usize, usize)> = Vec::new();
+        let q_rest = q_norm[AGY_SURVEY_QUESTION.len()..].trim();
+        if !q_rest.is_empty() {
+            joined.push_str(q_rest);
+            line_ends.push((joined.len(), q_idx));
+        }
+        let span_end = (pos + 6).min(modal_slice.len());
+        for &(line_idx, line_filtered) in &modal_slice[pos + 1..span_end] {
+            // Reject masked nonempty rows (e.g. inline comments or fenced
+            // blocks) inside the proposed survey span (`R2 P1-8`).
+            if line_filtered.trim().is_empty() {
+                break;
+            }
+            let norm = normalize_survey_line(line_filtered);
+            if norm.is_empty() {
+                continue;
+            }
+            if !joined.is_empty() {
+                joined.push(' ');
+            }
+            joined.push_str(&norm);
+            line_ends.push((joined.len(), line_idx));
+        }
+        let Some(i1) = joined.find(AGY_SURVEY_CHOICES[0]) else {
+            continue;
+        };
+        if i1 > 48 || !is_allowed_survey_banner_gap(&joined[..i1]) {
+            continue;
+        }
+        let mut cursor = i1 + AGY_SURVEY_CHOICES[0].len();
+        let mut matched_all = true;
+        for choice in &AGY_SURVEY_CHOICES[1..] {
+            let Some(rel) = joined[cursor..].find(choice) else {
+                matched_all = false;
+                break;
+            };
+            let gap = &joined[cursor..cursor + rel];
+            if gap.chars().count() > 24 || !gap.chars().all(is_survey_choice_gap_char) {
+                matched_all = false;
+                break;
+            }
+            cursor += rel + choice.len();
+        }
+        if !matched_all {
+            continue;
+        }
+        // Complete final-choice row validation (`R2 P1-9`): require an explicit
+        // non-word boundary (`Skip\b`) AND only supported trailing separator/
+        // box chrome on the final-choice row itself.
+        let (end_byte, end_idx) = line_ends
+            .iter()
+            .copied()
+            .find(|&(byte_end, _)| cursor <= byte_end)
+            .unwrap_or((joined.len(), q_idx));
+        let same_row_rest = &joined[cursor..end_byte];
+        if same_row_rest
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_alphanumeric() || c == '_')
+            || !same_row_rest.chars().all(is_survey_choice_gap_char)
+        {
+            continue;
+        }
+        // Active bottom-of-screen ownership (`R2 P1-9`): only empty lines, box
+        // borders, or `agy` footers may appear below the survey choices.
+        if !tail[end_idx + 1..].iter().all(|rem| {
+            let trimmed = strip_box_chrome(rem);
+            trimmed.is_empty() || is_box_border_line(rem) || is_agy_footer(trimmed)
+        }) {
+            continue;
+        }
+        return Some((q_idx, end_idx));
+    }
+    None
+}
+
+/// Structured screen classification result carrying host-side gating metadata
+/// for completed-step spinner quiescence and conjunctive `agy` survey modals.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ScreenReadiness {
+    pub ready: bool,
+    pub reason: &'static str,
+    pub requires_quiescence: bool,
+    pub is_agy_survey_modal: bool,
+    pub survey_modal_only: bool,
+    pub survey_matched_text: Option<String>,
+}
+
+impl ScreenReadiness {
+    pub(crate) const fn not_ready(reason: &'static str) -> Self {
+        Self {
+            ready: false,
+            reason,
+            requires_quiescence: false,
+            is_agy_survey_modal: false,
+            survey_modal_only: false,
+            survey_matched_text: None,
+        }
+    }
+
+    const fn ready_empty(requires_quiescence: bool) -> Self {
+        Self {
+            ready: true,
+            reason: "input_empty",
+            requires_quiescence,
+            is_agy_survey_modal: false,
+            survey_modal_only: false,
+            survey_matched_text: None,
+        }
+    }
+
+    /// Enforces host-side quiescence (`UNSTUCK_QUIET_MIN` + unchanged native
+    /// PTY `output_seq`) and `agy` harness gating whenever classification
+    /// depended on exempting a completed `agy` step-summary spinner line.
+    pub(crate) fn apply_host_gates(
+        self,
+        harness: &str,
+        screen_stable: bool,
+        has_output_seq: bool,
+    ) -> Self {
+        if self.requires_quiescence
+            && !(harness_matches("agy", harness) && screen_stable && has_output_seq)
+        {
+            Self::not_ready("agent_generating")
+        } else {
+            self
+        }
+    }
+}
+
+/// Context-free conservative screen classifier (`P2-4`): `(ready, reason)`
+/// with reasons `empty_pane`, `modal_menu`, `agent_generating`,
+/// `no_prompt_found`, `user_typing`, `user_typing_multiline`, `input_empty`.
+///
+/// Never grants `agy`-specific completed-step spinner exemptions or survey
+/// modal classification without explicit harness and stability context; use
+/// [`is_input_ready_for_harness`] when harness and quiescence evidence exist.
+pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
+    let r = classify_screen_for_harness(screen, false);
+    (r.ready, r.reason)
+}
+
+/// Contextual screen classifier honoring harness identity, quiescence
+/// (`screen_stable`), and monotonic native PTY output-sequence proof
+/// (`has_output_seq`).
+pub fn is_input_ready_for_harness(
+    screen: &str,
+    harness: &str,
+    screen_stable: bool,
+    has_output_seq: bool,
+) -> (bool, &'static str) {
+    let r = classify_screen_for_harness(screen, harness_matches("agy", harness))
+        .apply_host_gates(harness, screen_stable, has_output_seq);
+    (r.ready, r.reason)
+}
+
+pub(crate) fn classify_screen_for_harness(screen: &str, is_agy_harness: bool) -> ScreenReadiness {
+    if screen.trim().is_empty() {
+        return ScreenReadiness::not_ready("empty_pane");
+    }
+    let normalized = screen.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let tail_start = lines.len().saturating_sub(30);
+    let tail = &lines[tail_start..];
+    let filtered_all = lines_outside_balanced_examples(&normalized);
+    let filtered_tail: Vec<&str> = (0..tail.len())
+        .map(|i| filtered_all.get(tail_start + i).copied().unwrap_or(""))
+        .collect();
+    let mut completed_step_spinner_lines: Vec<usize> = Vec::new();
+    for (idx, raw) in tail.iter().enumerate() {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_lowercase();
+        if ACTIVE_GENERATION_MARKERS.iter().any(|m| lower.contains(m)) {
+            return ScreenReadiness::not_ready("agent_generating");
+        }
+        if trimmed.chars().any(|c| SPINNERS.contains(c)) {
+            if is_agy_harness
+                && !filtered_tail[idx].trim().is_empty()
+                && is_agy_completed_step_summary(raw)
+            {
+                completed_step_spinner_lines.push(idx);
+            } else {
+                return ScreenReadiness::not_ready("agent_generating");
+            }
+        }
+    }
+    // Independent active cancellation footer (`esc to cancel` not paired on the
+    // same line with a modal confirmation footer) always wins over modals (`P1-3`).
+    if has_independent_esc_to_cancel(tail) {
+        return ScreenReadiness::not_ready("agent_generating");
+    }
+    let has_generic_modal = tail.iter().any(|raw| {
+        let lower = raw
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase();
+        MODAL_MARKERS.iter().any(|m| lower.contains(m))
+    });
+    if has_generic_modal {
+        if !completed_step_spinner_lines.is_empty() {
+            return ScreenReadiness::not_ready("agent_generating");
+        }
+        // A generic modal marker (`Enter to confirm`, `Enter to select`, etc.)
+        // owns the active modal input region; never grant survey auto-skip over
+        // a competing generic confirmation or selection dialog (`R2 P1-9`).
+        return ScreenReadiness::not_ready("modal_menu");
+    }
+    if is_agy_harness
+        && let Some((q_idx, end_idx)) = find_agy_survey_modal_bounds(tail, &filtered_tail)
+        && !survey_collides_with_input_region(tail, q_idx)
+    {
+        let matched = tail[q_idx..=end_idx].join("\n");
+        if completed_step_spinner_lines.is_empty() {
+            return ScreenReadiness {
+                ready: false,
+                reason: "modal_menu",
+                requires_quiescence: false,
+                is_agy_survey_modal: true,
+                survey_modal_only: true,
+                survey_matched_text: Some(matched),
+            };
+        }
+        if completed_step_spinner_lines.iter().all(|&s_idx| s_idx < q_idx)
+            && has_matching_agy_shortcuts_footer(tail, &filtered_tail, end_idx + 1, true)
+        {
+            return ScreenReadiness {
+                ready: false,
+                reason: "modal_menu",
+                requires_quiescence: true,
+                is_agy_survey_modal: true,
+                survey_modal_only: true,
+                survey_matched_text: Some(matched),
+            };
+        }
+        return ScreenReadiness::not_ready("agent_generating");
     }
     let mut prompt_match = None;
     for i in (0..tail.len()).rev() {
@@ -1567,22 +2362,34 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
         }
     }
     let Some((idx, marker, after)) = prompt_match else {
-        return (false, "no_prompt_found");
+        if tail.iter().any(|raw| has_paste_indicator(raw)) {
+            return ScreenReadiness::not_ready("user_typing_multiline");
+        }
+        return ScreenReadiness::not_ready(if completed_step_spinner_lines.is_empty() {
+            "no_prompt_found"
+        } else {
+            "agent_generating"
+        });
     };
     let codex = marker == '›';
     if has_nonempty_corner_box_below(tail, idx) {
-        return (false, "user_typing_multiline");
+        return ScreenReadiness::not_ready("user_typing_multiline");
     }
     if is_modal_cursor_option(after) {
-        return (false, "modal_menu");
+        return ScreenReadiness::not_ready(if completed_step_spinner_lines.is_empty() {
+            "modal_menu"
+        } else {
+            "agent_generating"
+        });
     }
     let bottom_border = (idx + 1..tail.len()).find(|&j| is_box_border_line(tail[j]));
     let top_border = (0..idx).rev().find(|&k| is_box_border_line(tail[k]));
     let paste_end = bottom_border.unwrap_or(tail.len());
+    let mut wrapped_footer_start = idx + 1;
     let wrapped_agy_placeholder = if marker == '>' && !after.is_empty() {
         let mut combined = after.to_owned();
         let mut saw_continuation = false;
-        for raw in &tail[idx + 1..paste_end] {
+        for (offset, raw) in tail[idx + 1..paste_end].iter().enumerate() {
             let t = strip_box_chrome(raw);
             if bottom_border.is_none() && is_agy_footer(t) {
                 break;
@@ -1591,6 +2398,7 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
                 combined.push(' ');
                 combined.push_str(t);
                 saw_continuation = true;
+                wrapped_footer_start = idx + 1 + offset + 1;
             }
         }
         saw_continuation && is_agy_placeholder(&combined)
@@ -1598,15 +2406,20 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
         false
     };
     if !after.is_empty() && !wrapped_agy_placeholder {
-        return (false, "user_typing");
+        return ScreenReadiness::not_ready("user_typing");
     }
-    if let (Some(top), Some(bottom)) = (top_border, bottom_border)
-        && is_paired_box_borders(tail[top], tail[bottom])
+    let paired_borders = match (top_border, bottom_border) {
+        (Some(top), Some(bottom)) if is_paired_box_borders(tail[top], tail[bottom]) => {
+            Some((top, bottom))
+        }
+        _ => None,
+    };
+    if let Some((top, _)) = paired_borders
         && tail[top + 1..idx]
             .iter()
             .any(|raw| !strip_box_chrome(raw).is_empty())
     {
-        return (false, "user_typing_multiline");
+        return ScreenReadiness::not_ready("user_typing_multiline");
     }
     if has_vertical_box_border(tail[idx]) {
         for k in (0..idx).rev() {
@@ -1614,7 +2427,7 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
                 break;
             }
             if !strip_box_chrome(tail[k]).is_empty() {
-                return (false, "user_typing_multiline");
+                return ScreenReadiness::not_ready("user_typing_multiline");
             }
         }
     } else if marker == '>' {
@@ -1627,7 +2440,7 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
                 break;
             }
             if prompt_content(tail[k]).is_some_and(|(_, rest)| !rest.is_empty()) {
-                return (false, "user_typing_multiline");
+                return ScreenReadiness::not_ready("user_typing_multiline");
             }
         }
     }
@@ -1636,23 +2449,53 @@ pub fn is_input_ready(screen: &str) -> (bool, &'static str) {
         .iter()
         .any(|raw| has_paste_indicator(raw))
     {
-        return (false, "user_typing_multiline");
+        return ScreenReadiness::not_ready("user_typing_multiline");
     }
     if !wrapped_agy_placeholder {
-        for raw in &tail[idx + 1..paste_end] {
+        for (offset, raw) in tail[idx + 1..paste_end].iter().enumerate() {
             let t = strip_box_chrome(raw);
             if codex && is_codex_footer(t) {
                 break;
             }
             if bottom_border.is_none() && marker == '>' && is_agy_footer(t) {
+                // Reject unexplained non-footer continuation lines below a
+                // borderless `>` prompt footer (`R2 P1-10`).
+                if tail[idx + 1 + offset + 1..paste_end].iter().any(|rem| {
+                    let rem_t = strip_box_chrome(rem);
+                    !rem_t.is_empty() && !is_box_border_line(rem) && !is_agy_footer(rem_t)
+                }) {
+                    return ScreenReadiness::not_ready("user_typing_multiline");
+                }
                 break;
             }
             if !t.is_empty() {
-                return (false, "user_typing_multiline");
+                return ScreenReadiness::not_ready("user_typing_multiline");
             }
         }
     }
-    (true, "input_empty")
+    if completed_step_spinner_lines.is_empty() {
+        return ScreenReadiness::ready_empty(false);
+    }
+    let prompt_top = paired_borders.map_or(idx, |(top, _)| top);
+    let footer_start = bottom_border.map_or(
+        if wrapped_agy_placeholder {
+            wrapped_footer_start
+        } else {
+            idx + 1
+        },
+        |b| b + 1,
+    );
+    if marker == '>'
+        && !filtered_tail[idx].trim().is_empty()
+        && completed_step_spinner_lines
+            .iter()
+            .all(|&s_idx| s_idx < prompt_top)
+        && has_matching_agy_shortcuts_footer(tail, &filtered_tail, footer_start, false)
+    {
+        ScreenReadiness::ready_empty(true)
+    } else {
+        ScreenReadiness::not_ready("agent_generating")
+    }
 }
 
 const MAX_EXAMPLE_BLOCK_LINES: usize = 32;
@@ -1694,7 +2537,7 @@ impl ExampleBlock {
     }
 
     pub(crate) fn outside(&mut self, line: &str) -> bool {
-        let line = strip_tui_gutter(line);
+        let line = strip_example_chrome(line);
         match self {
             Self::Markdown {
                 marker,
@@ -1774,6 +2617,10 @@ fn is_prompt_line(line: &str) -> bool {
     t.starts_with('>') || t.starts_with('❯') || t.starts_with('›')
 }
 
+fn strip_example_chrome(line: &str) -> &str {
+    strip_tui_gutter(strip_box_chrome(line))
+}
+
 enum BlockCloser {
     Fence { marker: char, width: usize },
     Literal(String),
@@ -1781,7 +2628,7 @@ enum BlockCloser {
 
 impl BlockCloser {
     fn matches(&self, cand: &str) -> bool {
-        let c = strip_tui_gutter(cand);
+        let c = strip_example_chrome(cand);
         match self {
             Self::Fence { marker, width } => c.len() >= *width && c.chars().all(|ch| ch == *marker),
             Self::Literal(end) => c.contains(end.as_str()),
@@ -1789,15 +2636,32 @@ impl BlockCloser {
     }
 }
 
-/// Suppresses only bounded, balanced code/example blocks within a captured VT
-/// screen so an unmatched opening or closing fence (e.g. scrolled tool output)
-/// can never hide a subsequent real error or prompt line.
+/// Conservative example filter for safety detection (`HS-WAKE-010`): stops
+/// closer search at prompt lines and bounds to `MAX_EXAMPLE_BLOCK_LINES` so an
+/// unclosed fence before a prompt cannot hide a real error.
 fn lines_outside_examples(text: &str) -> Vec<&str> {
+    lines_outside_examples_impl(text, true, MAX_EXAMPLE_BLOCK_LINES)
+}
+
+/// Balanced-example mask for positive readiness/exemption/survey evidence
+/// (`R1 P1-2`): suppresses balanced fenced/literal examples across the entire
+/// visible screen even when they exceed 32 lines or contain embedded `>`
+/// prompt examples, while still requiring a matching closer.
+fn lines_outside_balanced_examples(text: &str) -> Vec<&str> {
+    let line_count = text.lines().count();
+    lines_outside_examples_impl(text, false, line_count)
+}
+
+fn lines_outside_examples_impl(
+    text: &str,
+    stop_at_prompt: bool,
+    max_block_lines: usize,
+) -> Vec<&str> {
     let raw: Vec<&str> = text.lines().collect();
     let mut out = raw.clone();
     let mut i = 0;
     while i < raw.len() {
-        let stripped = strip_tui_gutter(raw[i]);
+        let stripped = strip_example_chrome(raw[i]);
         let closer: Option<BlockCloser> =
             if stripped.starts_with("```") || stripped.starts_with("~~~") {
                 let marker = if stripped.starts_with('`') { '`' } else { '~' };
@@ -1841,10 +2705,10 @@ fn lines_outside_examples(text: &str) -> Vec<&str> {
                 None
             };
         if let Some(closer) = closer {
-            let search_end = (i + 1 + MAX_EXAMPLE_BLOCK_LINES).min(raw.len());
+            let search_end = i.saturating_add(1).saturating_add(max_block_lines).min(raw.len());
             let mut close_idx = None;
             for (j, cand) in raw.iter().enumerate().take(search_end).skip(i + 1) {
-                if is_prompt_line(cand) {
+                if stop_at_prompt && is_prompt_line(cand) {
                     break;
                 }
                 if closer.matches(cand) {
@@ -1879,7 +2743,7 @@ fn has_rust_raw_string_token(line: &str) -> bool {
 }
 
 fn is_error_prefixed_line(line: &str) -> bool {
-    let s = strip_tui_gutter(line);
+    let s = strip_tui_gutter(strip_box_chrome(line));
     if s.starts_with(['✕', '✖', '✗', '✘', '!', '⚠']) {
         return true;
     }
@@ -1894,7 +2758,7 @@ fn is_error_prefixed_line(line: &str) -> bool {
 }
 
 fn status_line(line: &str) -> bool {
-    let raw_trimmed = line.trim();
+    let raw_trimmed = strip_box_chrome(line);
     if raw_trimmed.is_empty() {
         return false;
     }
@@ -1920,18 +2784,18 @@ fn status_line(line: &str) -> bool {
     !clean.contains('`')
 }
 
-/// Up to 6 meaningful lines above the prompt (status window).
+/// Up to 6 meaningful lines above the prompt (status window), using the same
+/// boxed/unboxed prompt recognizer as [`classify_screen_for_harness`] (`R3 P1-3`).
 pub(crate) fn active_status_window(screen: &str) -> String {
     let lines = lines_outside_examples(screen);
-    let Some(prompt_idx) = (0..lines.len()).rev().find(|&i| is_prompt_line(lines[i])) else {
+    let Some(prompt_idx) = (0..lines.len()).rev().find(|&i| prompt_content(lines[i]).is_some()) else {
         return String::new();
     };
     if prompt_idx == 0 {
         return String::new();
     }
     let mut cutoff = prompt_idx;
-    let prev = strip_right_sidebar(lines[cutoff - 1]);
-    if prev.starts_with("───") || prev.starts_with("---") {
+    if is_box_border_line(lines[cutoff - 1]) {
         cutoff -= 1;
     }
     let mut window: Vec<&str> = Vec::new();
@@ -1939,13 +2803,75 @@ pub(crate) fn active_status_window(screen: &str) -> String {
         if window.len() >= 6 {
             break;
         }
-        let t = strip_right_sidebar(lines[i]);
+        let t = strip_box_chrome(lines[i]);
         if !status_line(t) {
             continue;
         }
         window.insert(0, t);
     }
     window.join("\n")
+}
+
+/// Verifies that the visible draft inside the active prompt region on `screen`
+/// corresponds to the host's own Phase-1 `pasted` payload (or a bracketed paste
+/// pill with no unrelated draft text), preventing an unrelated draft redraw
+/// during settle from receiving Phase-2 Enter (`R2 P1-7`).
+pub(crate) fn screen_draft_matches_paste(screen: &str, pasted: &str) -> bool {
+    let pasted_norm = pasted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if pasted_norm.is_empty() {
+        return false;
+    }
+    let normalized = screen.replace("\r\n", "\n");
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    let tail_start = lines.len().saturating_sub(30);
+    let tail = &lines[tail_start..];
+    let Some((idx, marker, after)) = (0..tail.len())
+        .rev()
+        .find_map(|i| prompt_content(tail[i]).map(|(m, rest)| (i, m, rest)))
+    else {
+        return tail.iter().any(|raw| has_paste_indicator(raw));
+    };
+    let bottom_border = (idx + 1..tail.len()).find(|&j| is_box_border_line(tail[j]));
+    let paste_end = bottom_border.unwrap_or(tail.len());
+    let mut parts: Vec<&str> = Vec::new();
+    let mut saw_paste_pill = false;
+    if !after.is_empty() {
+        if has_paste_indicator(after) {
+            saw_paste_pill = true;
+        } else {
+            parts.push(after);
+        }
+    }
+    for raw in &tail[idx + 1..paste_end] {
+        let t = strip_box_chrome(raw);
+        if marker == '›' && is_codex_footer(t) {
+            break;
+        }
+        if bottom_border.is_none() && marker == '>' && is_agy_footer(t) {
+            break;
+        }
+        if t.is_empty() {
+            continue;
+        }
+        if has_paste_indicator(raw) {
+            saw_paste_pill = true;
+        } else {
+            parts.push(t);
+        }
+    }
+    let draft_norm = parts
+        .join(" ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if draft_norm.is_empty() {
+        return saw_paste_pill;
+    }
+    if draft_norm == pasted_norm {
+        return true;
+    }
+    let min_match = pasted_norm.chars().count().min(8);
+    draft_norm.chars().count() >= min_match && pasted_norm.contains(&draft_norm)
 }
 
 /// Last 16 non-empty lines (modal / dialog window).
@@ -1961,7 +2887,7 @@ pub(crate) fn modal_error_window(screen: &str) -> String {
     let filtered = lines_outside_examples(screen);
     let lines: Vec<_> = filtered
         .into_iter()
-        .map(str::trim)
+        .map(strip_box_chrome)
         .filter(|line| !line.is_empty())
         .map(|line| if status_line(line) { line } else { "" })
         .collect();
@@ -2029,6 +2955,11 @@ mod tests {
             trust_screen: Some(&screen),
             only_modal: false,
             allow_inject: true,
+            is_modal_menu: false,
+            is_agy_survey_modal: false,
+            survey_modal_only: false,
+            allow_agy_survey_inject: false,
+            survey_matched_text: None,
         };
         let now = Instant::now();
         let at = |secs| now + Duration::from_secs(secs);
@@ -2333,9 +3264,10 @@ mod tests {
     /// `(harness, text, only_modal, rule id)` for every input-injecting
     /// built-in (keys, text and continue) plus the explicit opt-in keys
     /// override of the generic trust rule (`OPT_IN_TRUST_KEYS`).
-    const INJECTING_CASES: [(&str, &str, bool, &str); 6] = [
+    const INJECTING_CASES: [(&str, &str, bool, &str); 7] = [
         ("codex", "Would you like to switch to a faster model or stay on current model?", true, "codex-stay-on-model"),
         ("codex", "Update available\n1. Update now\n2. Skip", true, "codex-update-skip"),
+        ("agy", "How's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip", true, "agy-cli-experience-survey-skip"),
         ("claude", "safeguards flagged this session", true, "claude-safeguard-flag-stay"),
         ("claude", "stream disconnected before completion", false, "transient-stream-drop-retry"),
         ("claude", "I cannot assist with that request.", false, "security-review-refusal-reframe"),
@@ -2493,7 +3425,7 @@ mod tests {
         std::fs::rename(&path, &target)?;
         std::os::unix::fs::symlink(&target, &path)?;
         assert!(engine.reload(false).is_err());
-        assert!(engine.compiled.iter().any(|(r, _)| r.id == "custom"));
+        assert!(engine.compiled.iter().any(|e| e.rule.id == "custom"));
         assert!(load_input_guard(Some(&path)).is_err());
         assert!(add_rule(Some(&path), custom.clone()).is_err());
         assert!(std::fs::symlink_metadata(&path)?.file_type().is_symlink());
@@ -2765,5 +3697,574 @@ message = "Updated soft notice."
             "{rule}\n>\n{rule}\nSwitch Model\nSearch:\n> Gemini 4 Neon      (current)\n  Claude Opus 5.5\nKeyboard:  ↑/↓   Navigate    ←/→   Effort    enter   Select    esc   Go Back"
         );
         assert_eq!(is_input_ready(&agy_model_modal), (false, "modal_menu"));
+    }
+
+    // Claim (DIR-338 / RETR-046 F1): strictly anchored completed `agy`
+    // step-summary spinner lines (`<spinner> ✓ N/N steps`, `N >= 1`, `left == right`)
+    // above a validated empty `>` prompt and matching `? for shortcuts` footer
+    // classify as ready with `requires_quiescence = true` on `agy` ONLY (and
+    // downgrade to `agent_generating` before quiescence, without `output_seq`,
+    // or on non-`agy` harnesses). Incomplete counts (`3/5`), `0/0`, leading
+    // zeros, non-anchored lines, active spinners, `esc to cancel`, spoofed
+    // modals, missing `? for shortcuts`, non-`>` prompts, and active user
+    // drafts MUST remain blocked.
+    #[test]
+    fn dir338_completed_step_spinner_exemption_and_boundaries() {
+        let rule = "─".repeat(80);
+        // Positive anchored completed summaries.
+        for summary in [
+            "⣾  ✓ 5/5 steps",
+            "⠋ ✓ 1/1 steps",
+            "⠋ ✓ 1/1 step",
+            "⠇  ✓ 12/12 steps",
+            "  ⠙  ✓  4/4  steps  ",
+            "⣾  ✓ 5/5 steps   │ right sidebar",
+        ] {
+            let screen = format!(
+                "{summary}\nAssistant finished.\n{rule}\n> Auto mode: edits & safe commands auto-approved (shift+tab to cycle)\n{rule}\n? for shortcuts                                    auto · Gemini 4 Neon · xhigh"
+            );
+            let r = classify_screen_for_harness(&screen, true);
+            assert_eq!((r.ready, r.reason, r.requires_quiescence), (true, "input_empty", true), "{summary:?}");
+            // Context-free public `is_input_ready` stays strictly conservative (`P2-4`).
+            assert_eq!(is_input_ready(&screen), (false, "agent_generating"), "{summary:?}");
+            assert_eq!(is_input_ready_for_harness(&screen, "agy", false, true), (false, "agent_generating"), "{summary:?}");
+            assert_eq!(is_input_ready_for_harness(&screen, "agy", true, false), (false, "agent_generating"), "{summary:?}");
+            assert_eq!(is_input_ready_for_harness(&screen, "codex", true, true), (false, "agent_generating"), "{summary:?}");
+            assert_eq!(is_input_ready_for_harness(&screen, "claude", true, true), (false, "agent_generating"), "{summary:?}");
+            assert_eq!(is_input_ready_for_harness(&screen, "agy", true, true), (true, "input_empty"), "{summary:?}");
+            assert_eq!(is_input_ready_for_harness(&screen, "antigravity", true, true), (true, "input_empty"), "{summary:?}");
+            // Direct non-agy classification never exempts the spinner.
+            assert_eq!(classify_screen_for_harness(&screen, false).reason, "agent_generating", "{summary:?}");
+        }
+
+        // Borderless idle screen with earlier horizontal rule in transcript.
+        let borderless_with_hr = format!(
+            "{rule}\n⣾  ✓ 5/5 steps\nAll done.\n>\n? for shortcuts   auto · Gemini 4 Neon · xhigh"
+        );
+        let r = classify_screen_for_harness(&borderless_with_hr, true);
+        assert_eq!((r.ready, r.reason, r.requires_quiescence), (true, "input_empty", true));
+
+        // Borderless wrapped `agy` placeholder.
+        let wrapped_borderless = "⣾  ✓ 2/2 steps\n> Auto mode: edits & safe commands auto-approved\n  (shift+tab to cycle)\n? for shortcuts";
+        let r = classify_screen_for_harness(wrapped_borderless, true);
+        assert_eq!((r.ready, r.reason, r.requires_quiescence), (true, "input_empty", true));
+
+        // Negative: malformed / incomplete / non-anchored / active spinner lines.
+        for bad in [
+            "⣾  ✓ 3/5 steps",
+            "⣾  ✓ 5/3 steps",
+            "⣾  ✓ 0/0 steps",
+            "⣾  ✓ 05/05 steps",
+            "⣾  ✓ 2/2 step",
+            "⣾  5/5 steps",
+            "⣾✓ 5/5 steps",
+            "⣾  ✓5/5 steps",
+            "⣾  ✓ 5/5 steps (running)",
+            "⣾  ✓ 5/5 steps ⠋",
+            "⣾  ✓ 5/5 steps   │ ⠋ sidebar working",
+            "• ⣾  ✓ 5/5 steps",
+            "+⣾  ✓ 5/5 steps",
+            "│ ⣾  ✓ 5/5 steps │",
+            "⣾  Running command",
+        ] {
+            let screen = format!(
+                "{bad}\n{rule}\n> \n{rule}\n? for shortcuts                                    auto · Gemini 4 Neon · xhigh"
+            );
+            assert_eq!(
+                is_input_ready_for_harness(&screen, "agy", true, true),
+                (false, "agent_generating"),
+                "bad line {bad:?} must stay agent_generating"
+            );
+        }
+
+        // Negative: fenced completed-step spinner or fenced footer (`P1-2`).
+        let fenced_spinner = format!(
+            "```\n⣾  ✓ 5/5 steps\n```\n{rule}\n> \n{rule}\n? for shortcuts"
+        );
+        assert_eq!(is_input_ready_for_harness(&fenced_spinner, "agy", true, true), (false, "agent_generating"));
+        let fenced_footer = format!(
+            "⣾  ✓ 5/5 steps\n{rule}\n> \n{rule}\n```\n? for shortcuts\n```"
+        );
+        assert_eq!(is_input_ready_for_harness(&fenced_footer, "agy", true, true), (false, "agent_generating"));
+
+        // Negative: missing `? for shortcuts` footer or wrong prompt marker (`❯`/`›`).
+        let no_footer = format!("⣾  ✓ 5/5 steps\n{rule}\n> \n{rule}\nauto · Gemini 4 Neon · xhigh");
+        assert_eq!(is_input_ready_for_harness(&no_footer, "agy", true, true), (false, "agent_generating"));
+        let claude_prompt = format!("⣾  ✓ 5/5 steps\n{rule}\n❯ \n{rule}\n? for shortcuts");
+        assert_eq!(is_input_ready_for_harness(&claude_prompt, "agy", true, true), (false, "agent_generating"));
+        let codex_prompt = format!("⣾  ✓ 5/5 steps\n{rule}\n› \n{rule}\n? for shortcuts");
+        assert_eq!(is_input_ready_for_harness(&codex_prompt, "agy", true, true), (false, "agent_generating"));
+
+        // Negative: active `esc to cancel` or spoofed modal with completed-step spinner,
+        // AND independent `esc to cancel` winning over generic modal (`P1-3`).
+        let with_cancel = format!("⣾  ✓ 5/5 steps\n{rule}\n> \n{rule}\nesc to cancel · auto");
+        assert_eq!(is_input_ready_for_harness(&with_cancel, "agy", true, true), (false, "agent_generating"));
+        let with_spoof = format!("⣾  ✓ 5/5 steps\n{SPOOF}\n{rule}\n> \n{rule}\n? for shortcuts");
+        assert_eq!(is_input_ready_for_harness(&with_spoof, "agy", true, true), (false, "agent_generating"));
+        let incomplete_with_spoof = format!("⣾  ✓ 3/5 steps\n{SPOOF}");
+        assert_eq!(is_input_ready_for_harness(&incomplete_with_spoof, "agy", true, true), (false, "agent_generating"));
+        let modal_plus_independent_cancel = format!("{SPOOF}\nesc to cancel · auto · Gemini 4 Neon");
+        assert_eq!(is_input_ready(&modal_plus_independent_cancel), (false, "agent_generating"));
+        assert_eq!(is_input_ready_for_harness(&modal_plus_independent_cancel, "agy", true, true), (false, "agent_generating"));
+        // Positive control (`P1-3`): paired `Enter to confirm · Esc to cancel` remains `modal_menu`.
+        let paired_modal = "Quick safety check\n❯ No, exit\n  Yes, I trust this folder\nEnter to confirm · Esc to cancel";
+        assert_eq!(is_input_ready(paired_modal), (false, "modal_menu"));
+
+        // Negative: draft guards preserved (`user_typing`, `user_typing_multiline`).
+        let draft = format!("⣾  ✓ 5/5 steps\n{rule}\n> typing my reply\n{rule}\n? for shortcuts");
+        assert_eq!(is_input_ready_for_harness(&draft, "agy", true, true), (false, "user_typing"));
+        let multi = format!("⣾  ✓ 5/5 steps\n{rule}\n> \n  continuation\n{rule}\n? for shortcuts");
+        assert_eq!(is_input_ready_for_harness(&multi, "agy", true, true), (false, "user_typing_multiline"));
+        let inside_box = format!("{rule}\n⣾  ✓ 5/5 steps\n> \n{rule}\n? for shortcuts");
+        assert_eq!(is_input_ready_for_harness(&inside_box, "agy", true, true), (false, "user_typing_multiline"));
+        let below_prompt = format!("{rule}\n> \n{rule}\n⣾  ✓ 5/5 steps\n? for shortcuts");
+        assert_eq!(is_input_ready_for_harness(&below_prompt, "agy", true, true), (false, "agent_generating"));
+    }
+
+    // Claim (DIR-338 / RETR-046 F1): conjunctive bounded `agy` CLI experience
+    // survey modal detection + built-in `agy-cli-experience-survey-skip` rule:
+    // requires BOTH question and ordered `[1] Good .. [2] Fine .. [3] Bad .. [0] Skip`,
+    // `agy` harness only, no prompt below, no collision with active draft/paste,
+    // consistent boxed code-block suppression, 120-col canonical matching,
+    // immutable provenance & trust/safety dominance, and retry rollback.
+    #[test]
+    fn dir338_agy_survey_conjunctive_signature_and_engine_gating() -> TestResult {
+        let rule = "─".repeat(80);
+        let horizontal = format!(
+            "{rule}\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · xhigh"
+        );
+        // 120-column padded vertical boxed survey (`P2-3`): gap exceeds 96 raw chars,
+        // yet canonical classifier + engine + `test_text` all agree 100%!
+        let pad = " ".repeat(108);
+        let vertical_120 = format!(
+            "│ How's the CLI experience so far?{pad} │\n\
+             │ [1] Good{pad} │\n\
+             │ [2] Fine{pad} │\n\
+             │ [3] Bad {pad} │\n\
+             │ [0] Skip{pad} │"
+        );
+        let same_line = "How's the CLI experience so far? [1] Good · [2] Fine · [3] Bad · [0] Skip";
+        // Earlier transcript prompt strictly separated by horizontal rule still matches survey.
+        let after_transcript_prompt = format!(
+            "> fix the auth bug\nDone fixing auth.\n{rule}\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n{rule}\n? for shortcuts"
+        );
+        for survey in [horizontal.as_str(), vertical_120.as_str(), same_line, after_transcript_prompt.as_str()] {
+            let r = classify_screen_for_harness(survey, true);
+            assert_eq!(
+                (r.ready, r.reason, r.is_agy_survey_modal, r.survey_modal_only),
+                (false, "modal_menu", true, true),
+                "{survey:?}"
+            );
+            // Cross-harness & context-free public `is_input_ready` MUST NOT classify as survey modal!
+            let non_agy = classify_screen_for_harness(survey, false);
+            assert_ne!(non_agy.reason, "modal_menu", "non-agy must not match survey: {survey:?}");
+            assert!(!non_agy.is_agy_survey_modal);
+        }
+
+        // P2-3: 120-column vertical boxed survey matches both `test_text` and `Engine`.
+        let dir = tempfile::tempdir()?;
+        let absent = dir.path().join("absent.json");
+        let m120 = test_text(Some(&absent), "agy", &vertical_120)?.ok_or("120-col vertical must match test_text")?;
+        assert_eq!((m120.rule_id.as_str(), m120.action.as_str(), m120.payload.as_str()), (AGY_SURVEY_RULE_ID, ACTION_KEYS, "0"));
+
+        // P1-1: survey colliding with active drafts, bordered input box, paste pill,
+        // or modal cursor option MUST NOT become `survey_modal_only`!
+        let draft_survey = "> my draft\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip";
+        assert_eq!(classify_screen_for_harness(draft_survey, true).reason, "user_typing");
+        let empty_prompt_multiline_survey = "> \nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip";
+        assert_eq!(classify_screen_for_harness(empty_prompt_multiline_survey, true).reason, "user_typing_multiline");
+        let boxed_draft_survey = format!("{rule}\n> \nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n{rule}");
+        assert_eq!(classify_screen_for_harness(&boxed_draft_survey, true).reason, "user_typing_multiline");
+        let paste_pill_survey = "[Pasted text #1 +3 lines]\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip";
+        assert_eq!(classify_screen_for_harness(paste_pill_survey, true).reason, "user_typing_multiline");
+        let cursor_opt_survey = "> 1. Yes, proceed\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip";
+        let r_cursor = classify_screen_for_harness(cursor_opt_survey, true);
+        assert_eq!((r_cursor.reason, r_cursor.is_agy_survey_modal, r_cursor.survey_modal_only), ("modal_menu", false, false));
+
+        // P1-2: balanced fenced example inside a Unicode box border MUST be suppressed!
+        let boxed_fenced_survey = "│ ```                                           │\n│ How's the CLI experience so far?              │\n│ [1] Good   [2] Fine   [3] Bad   [0] Skip      │\n│ ```                                           │";
+        let r_box_fence = classify_screen_for_harness(boxed_fenced_survey, true);
+        assert_eq!((r_box_fence.reason, r_box_fence.is_agy_survey_modal), ("no_prompt_found", false));
+
+        // Post-5-step completed spinner strictly above survey + `? for shortcuts` footer.
+        let post_steps_survey = format!(
+            "⣾  ✓ 5/5 steps\nAll done.\n{rule}\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n{rule}\n? for shortcuts   auto · Gemini 4 Neon · xhigh"
+        );
+        let r = classify_screen_for_harness(&post_steps_survey, true);
+        assert_eq!(
+            (r.ready, r.reason, r.requires_quiescence, r.is_agy_survey_modal, r.survey_modal_only),
+            (false, "modal_menu", true, true, true)
+        );
+        // Without `? for shortcuts` footer, completed-step spinner + survey stays `agent_generating`.
+        let post_steps_no_footer = "⣾  ✓ 5/5 steps\nHow's the CLI experience so far?\n[1] Good   [2] Fine   [3] Bad   [0] Skip";
+        assert_eq!(
+            classify_screen_for_harness(post_steps_no_footer, true).reason,
+            "agent_generating"
+        );
+
+        // Negative: fragments, missing/reordered choices, prose gaps, diff/fenced,
+        // above-prompt transcript spoof, active generation, `esc to cancel`.
+        let above_idle_prompt = format!(
+            "How's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n{rule}\n> \n{rule}\n? for shortcuts"
+        );
+        let r_above = classify_screen_for_harness(&above_idle_prompt, true);
+        assert_eq!((r_above.ready, r_above.reason, r_above.is_agy_survey_modal), (true, "input_empty", false));
+
+        for non_modal in [
+            "How's the CLI experience so far? Help us improve:",
+            "[1] Good   [2] Fine   [3] Bad   [0] Skip",
+            "How's the CLI experience so far?\n[1] Good   [0] Skip",
+            "How's the CLI experience so far?\n[0] Skip   [1] Good   [2] Fine   [3] Bad",
+            "How's the CLI experience so far?\n[1] Good extra words [2] Fine [3] Bad [0] Skip",
+            "+ How's the CLI experience so far?\n+ [1] Good   [2] Fine   [3] Bad   [0] Skip",
+            "```\nHow's the CLI experience so far?\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n```",
+            "How's the CLI experience so far?\n1\n2\n3\n4\n5\n6\n[1] Good   [2] Fine   [3] Bad   [0] Skip",
+        ] {
+            let r = classify_screen_for_harness(non_modal, true);
+            assert_eq!(
+                (r.reason, r.is_agy_survey_modal),
+                ("no_prompt_found", false),
+                "non-modal {non_modal:?} must not trigger survey modal"
+            );
+        }
+        let with_active = format!("⠋ Working...\n{horizontal}");
+        assert_eq!(classify_screen_for_harness(&with_active, true).reason, "agent_generating");
+        let with_cancel = format!("{horizontal}\nesc to cancel");
+        assert_eq!(classify_screen_for_harness(&with_cancel, true).reason, "agent_generating");
+        let with_incomplete = format!("⣾  ✓ 3/5 steps\n{horizontal}");
+        assert_eq!(classify_screen_for_harness(&with_incomplete, true).reason, "agent_generating");
+
+        // Cross-harness spoofing guard: codex raw update banner + agy survey text
+        // (without Enter to confirm) MUST stay `no_prompt_found` on codex!
+        let codex_mixed = format!("Update available\n1. Update now\n2. Skip\n{horizontal}");
+        assert_eq!(
+            classify_screen_for_harness(&codex_mixed, false).reason,
+            "no_prompt_found"
+        );
+
+        // Engine gating + immutable provenance (`P1-4`) + immutable trust/safety (`P1-5`/`P1-6`)
+        // + provisional retry rollback (`P2-1`).
+        let custom = r#"{"rules":[{"id":"custom-any-keys","harness":"*","match":"How's the CLI experience","action":"keys","payload":"y\n","cooldown_ms":1000,"max_retries":3,"match_when_modal":true}]}"#;
+        let mut engine = engine_with(dir.path(), "custom.json", Some(custom))?;
+        let now = Instant::now();
+        let status_scan = Scan {
+            window: &horizontal,
+            safety_window: &horizontal,
+            trust_screen: None,
+            only_modal: false,
+            allow_inject: true,
+            is_modal_menu: false,
+            is_agy_survey_modal: false,
+            survey_modal_only: false,
+            allow_agy_survey_inject: true,
+            survey_matched_text: None,
+        };
+        let mut builtin_engine = engine_with(dir.path(), "absent.json", None)?;
+        assert!(
+            builtin_engine.evaluate_screen("agy", status_scan, true, now).is_none(),
+            "built-in survey rule must never fire on input_empty status-window scan"
+        );
+        let survey_blocked_scan = Scan {
+            window: &horizontal,
+            safety_window: &horizontal,
+            trust_screen: Some(&horizontal),
+            only_modal: true,
+            allow_inject: true,
+            is_modal_menu: true,
+            is_agy_survey_modal: true,
+            survey_modal_only: true,
+            allow_agy_survey_inject: false,
+            survey_matched_text: None,
+        };
+        assert!(
+            engine.evaluate_screen("agy", survey_blocked_scan, true, now).is_none(),
+            "survey_modal_only must not unlock competing custom injecting rule"
+        );
+        let survey_ok_scan = Scan {
+            allow_agy_survey_inject: true,
+            allow_inject: false,
+            ..survey_blocked_scan
+        };
+        // P2-1: reserve + rollback restores retry budget cleanly.
+        let (reserved, undo) = engine
+            .evaluate_screen_reserving("agy", survey_ok_scan, true, now)
+            .ok_or("expected reserved built-in survey match")?;
+        assert_eq!((reserved.rule_id.as_str(), reserved.attempt, reserved.is_builtin_survey), (AGY_SURVEY_RULE_ID, 1, true));
+        engine.rollback_attempt(undo);
+        let hit = engine
+            .evaluate_screen("agy", survey_ok_scan, true, now)
+            .ok_or("expected attempt 1 again after rollback")?;
+        assert_eq!(
+            (
+                hit.rule_id.as_str(),
+                hit.action.as_str(),
+                hit.payload.as_str(),
+                hit.attempt,
+                hit.notify_supervisor,
+                hit.is_builtin_survey
+            ),
+            (AGY_SURVEY_RULE_ID, ACTION_KEYS, "0", 1, false, true)
+        );
+        // P2-3: Engine matches 120-col vertical boxed survey cleanly.
+        let v120_scan = Scan {
+            window: &vertical_120,
+            safety_window: &vertical_120,
+            trust_screen: Some(&vertical_120),
+            ..survey_ok_scan
+        };
+        let hit120 = builtin_engine
+            .evaluate_screen("agy", v120_scan, true, now)
+            .ok_or("expected 120-col survey match in engine")?;
+        assert_eq!((hit120.rule_id.as_str(), hit120.payload.as_str(), hit120.is_builtin_survey), (AGY_SURVEY_RULE_ID, "0", true));
+
+        // P1-4: exact field-for-field operator copy of built-in survey rule loses
+        // `unmodified_builtin` provenance and MUST NOT match under `allow_inject = false`!
+        let exact_copy_json = serde_json::json!({
+            "rules": [{
+                "id": AGY_SURVEY_RULE_ID,
+                "harness": "agy",
+                "match": AGY_SURVEY_MATCH,
+                "action": "keys",
+                "payload": "0",
+                "cooldown_ms": 3000,
+                "max_retries": 3,
+                "notify_supervisor": false,
+                "match_when_modal": true,
+                "suggested_action": "operator-note"
+            }]
+        })
+        .to_string();
+        let mut copy_engine = engine_with(dir.path(), "copy.json", Some(&exact_copy_json))?;
+        assert!(
+            copy_engine.evaluate_screen("agy", survey_ok_scan, true, now).is_none(),
+            "operator copy of built-in survey rule must not inherit unmodified_builtin authority"
+        );
+
+        // P1-6 & P1-5: immutable built-in trust & full-screen safety recognizers
+        // remain true even when operator opted into trust keys or safety line is >16 lines above!
+        let opt_in_engine = engine_with(dir.path(), "optin.json", Some(OPT_IN_TRUST_KEYS))?;
+        assert!(!opt_in_engine.trust_visible("agy", "Do you trust the files in this folder?"));
+        assert!(builtin_trust_visible("agy", "Do you trust the files in this folder?"));
+        let mut tall_safety = String::from("API Error: Safety policy violation\n");
+        for i in 0..22 {
+            tall_safety.push_str(&format!("transcript line {i}\n"));
+        }
+        tall_safety.push_str(&horizontal);
+        assert!(builtin_safety_visible("agy", &tall_safety));
+
+        // Non-agy harness gets nothing.
+        assert!(
+            builtin_engine
+                .evaluate_screen("codex", survey_ok_scan, true, now + Duration::from_secs(10))
+                .is_none()
+        );
+        // Co-occurring workspace-trust prompt strictly dominates over survey!
+        let trust_and_survey = format!("Do you trust the files in this folder?\n{horizontal}");
+        let trust_scan = Scan {
+            window: &trust_and_survey,
+            safety_window: &trust_and_survey,
+            trust_screen: Some(&trust_and_survey),
+            ..survey_ok_scan
+        };
+        let trust_hit = builtin_engine
+            .evaluate_screen("agy", trust_scan, true, now + Duration::from_secs(20))
+            .ok_or("expected trust match")?;
+        assert_notify_only(&trust_hit, "workspace-trust-confirm", "trust beats survey");
+
+        // R2 closures:
+        // (1) R1 P1-1: corner box with internal `├────┤` divider & scrolled vertical draft
+        //     without top corner MUST NOT match survey; clean boxed survey DOES match.
+        let corner_internal_divider = "╭──────────────────────────────────────────────╮\n\
+             │ > unfinished draft                           │\n\
+             ├──────────────────────────────────────────────┤\n\
+             │ How's the CLI experience so far?             │\n\
+             │ [1] Good   [2] Fine   [3] Bad   [0] Skip     │\n\
+             ╰──────────────────────────────────────────────╯";
+        let r_div = classify_screen_for_harness(corner_internal_divider, true);
+        assert_ne!(r_div.reason, "modal_menu", "internal divider in corner box must not close draft");
+        assert!(!r_div.is_agy_survey_modal);
+        let scrolled_vertical_draft = "│ scrolled draft line 2                        │\n\
+             │ How's the CLI experience so far?             │\n\
+             │ [1] Good   [2] Fine   [3] Bad   [0] Skip     │\n\
+             ╰──────────────────────────────────────────────╯";
+        assert!(!classify_screen_for_harness(scrolled_vertical_draft, true).is_agy_survey_modal);
+        let clean_corner_survey = "╭──────────────────────────────────────────────╮\n\
+             │ How's the CLI experience so far?             │\n\
+             │ [1] Good   [2] Fine   [3] Bad   [0] Skip     │\n\
+             ╰──────────────────────────────────────────────╯";
+        let r_clean_box = classify_screen_for_harness(clean_corner_survey, true);
+        assert_eq!((r_clean_box.reason, r_clean_box.is_agy_survey_modal, r_clean_box.survey_modal_only), ("modal_menu", true, true));
+
+        // (2) R1 P1-2: balanced `~~~` example containing `⣾ ✓ 5/5 steps`, `>`, and
+        //     `? for shortcuts` MUST stay `agent_generating` (never `input_empty`).
+        let tilde_example = "~~~\n⣾ ✓ 5/5 steps\n>\n? for shortcuts\n~~~";
+        let r_tilde = classify_screen_for_harness(tilde_example, true);
+        assert_eq!((r_tilde.ready, r_tilde.reason), (false, "agent_generating"));
+
+        // (3) R1 P1-3: `Esc to cancel · auto   │ Enter to confirm` AND wrong-order
+        //     `Esc to cancel · Enter to confirm` MUST classify as `agent_generating`.
+        let sidebar_cancel = format!(
+            "{horizontal}\nEsc to cancel · auto   │ Enter to confirm"
+        );
+        assert_eq!(classify_screen_for_harness(&sidebar_cancel, true).reason, "agent_generating");
+        let reversed_cancel = "Quick check\nEsc to cancel · Enter to confirm";
+        assert_eq!(classify_screen_for_harness(reversed_cancel, true).reason, "agent_generating");
+
+        // (4) R2 P1-8: intervening documentation prose between question and `[1] Good`
+        //     MUST be rejected by both classifier and `test_text`.
+        let doc_prose_survey = "How's the CLI experience so far?\nThis is a documentation example.\n[1] Good   [2] Fine   [3] Bad   [0] Skip";
+        assert!(!classify_screen_for_harness(doc_prose_survey, true).is_agy_survey_modal);
+        assert!(test_text(Some(&absent), "agy", doc_prose_survey)?.is_none());
+
+        // (5) R2 P1-9: competing permission/confirmation dialog suppresses survey keys.
+        let competing_confirm = format!(
+            "{horizontal}\nAllow this action? [Y/n]\nEnter to confirm"
+        );
+        let r_comp = classify_screen_for_harness(&competing_confirm, true);
+        assert_eq!((r_comp.reason, r_comp.is_agy_survey_modal, r_comp.survey_modal_only), ("modal_menu", false, false));
+        let competing_above = format!(
+            "Allow this action? [Y/n]\n{horizontal}"
+        );
+        let comp_scan = Scan {
+            window: &competing_above,
+            safety_window: &competing_above,
+            trust_screen: Some(&competing_above),
+            ..survey_ok_scan
+        };
+        let comp_hit = builtin_engine
+            .evaluate_screen("agy", comp_scan, true, now + Duration::from_secs(30))
+            .ok_or("expected competing harness-system-dialog notify rule")?;
+        assert_eq!(comp_hit.rule_id, "harness-system-dialog");
+        assert_eq!(comp_hit.action, ACTION_NOTIFY);
+
+        // (6) R2 P1-10: undelimited `? for shortcutsXYZ` or unexplained continuation
+        //     below `? for shortcuts` MUST stay `user_typing_multiline` (not ready!).
+        let bad_footer_suffix = "⣾  ✓ 5/5 steps\n>\n? for shortcutsXYZ\ndraft continuation";
+        assert_eq!(classify_screen_for_harness(bad_footer_suffix, true).reason, "user_typing_multiline");
+        let trailing_after_footer = "⣾  ✓ 5/5 steps\n>\n? for shortcuts\ndraft continuation";
+        assert_eq!(classify_screen_for_harness(trailing_after_footer, true).reason, "user_typing_multiline");
+
+        // (7) R2 P1-11 & R2 P1-12: heavy box border `┃` safety error IS detected;
+        //     3-space-indented `│`-guttered balanced fenced safety example IS suppressed.
+        let heavy_safety = "┃ API Error: Safety policy violation ┃\n> ";
+        assert!(builtin_safety_visible("agy", heavy_safety));
+        assert!(builtin_engine.safety_visible("agy", &screen_error_window(heavy_safety)));
+        let indented_fenced_safety = "   │ ```\n   │ API Error: Safety policy violation\n   │ ```\n";
+        assert!(!builtin_safety_visible("agy", indented_fenced_safety));
+        assert!(!builtin_engine.safety_visible("agy", &modal_error_window(indented_fenced_safety)));
+
+        // (8) R2 P1-2: field-identical operator copy of `agy-cli-experience-survey-skip`
+        //     MUST NOT match an `input_empty` status window containing survey text!
+        let status_copy_scan = Scan {
+            window: &horizontal,
+            safety_window: &horizontal,
+            trust_screen: Some(&above_idle_prompt),
+            only_modal: false,
+            allow_inject: true,
+            is_modal_menu: false,
+            is_agy_survey_modal: false,
+            survey_modal_only: false,
+            allow_agy_survey_inject: false,
+            survey_matched_text: None,
+        };
+        assert!(
+            copy_engine.evaluate_screen("agy", status_copy_scan, true, now + Duration::from_secs(40)).is_none(),
+            "operator copy of reserved survey ID must never match input_empty status window"
+        );
+
+        // (9) R1 P2-3: full-screen validated `survey_matched_text` matches cleanly even
+        //     when a prior 14-line balanced fenced block's closing fence sits inside
+        //     the raw 16-line modal tail window.
+        let mut prior_fenced = String::from("```\n");
+        for i in 1..=14 {
+            prior_fenced.push_str(&format!("filler {i}\n"));
+        }
+        prior_fenced.push_str("```\n");
+        prior_fenced.push_str(&horizontal);
+        let r_fenced = classify_screen_for_harness(&prior_fenced, true);
+        assert_eq!((r_fenced.reason, r_fenced.is_agy_survey_modal, r_fenced.survey_modal_only), ("modal_menu", true, true));
+        assert!(r_fenced.survey_matched_text.is_some());
+        let mut fresh_engine = engine_with(dir.path(), "absent.json", None)?;
+        let tail_clip = modal_tail_window(&prior_fenced);
+        let fenced_scan = Scan {
+            window: &tail_clip,
+            safety_window: &tail_clip,
+            trust_screen: Some(&prior_fenced),
+            only_modal: true,
+            allow_inject: false,
+            is_modal_menu: true,
+            is_agy_survey_modal: r_fenced.is_agy_survey_modal,
+            survey_modal_only: r_fenced.survey_modal_only,
+            allow_agy_survey_inject: true,
+            survey_matched_text: r_fenced.survey_matched_text.as_deref(),
+        };
+        let hit_fenced = fresh_engine
+            .evaluate_screen("agy", fenced_scan, true, now)
+            .ok_or("expected full-screen validated survey span to match cleanly")?;
+        assert_eq!(hit_fenced.rule_id, AGY_SURVEY_RULE_ID);
+
+        // (10) R2 P2-1: `commit_attempt_time` anchors cooldown to confirmed delivery.
+        let t_confirmed = now + Duration::from_secs(4);
+        fresh_engine.commit_attempt_time(AGY_SURVEY_RULE_ID, t_confirmed);
+        assert!(
+            fresh_engine
+                .evaluate_screen("agy", fenced_scan, true, t_confirmed + Duration::from_millis(2500))
+                .is_none(),
+            "cooldown must be measured from committed delivery timestamp"
+        );
+        // (11) R3 closures:
+        // R1 P1-1: scrolled vertical draft rejected even when preceded by blank or transcript row.
+        let scrolled_after_blank = format!("\n{scrolled_vertical_draft}");
+        assert!(!classify_screen_for_harness(&scrolled_after_blank, true).is_agy_survey_modal);
+        let scrolled_after_text = format!("Assistant output\n{scrolled_vertical_draft}");
+        assert!(!classify_screen_for_harness(&scrolled_after_text, true).is_agy_survey_modal);
+
+        // R1 P1-2: balanced fenced example >32 lines spanning visible 40-row screen still masked.
+        let mut tall_fence = String::from("```\n");
+        for i in 1..=33 {
+            tall_fence.push_str(&format!("code line {i}\n"));
+        }
+        tall_fence.push_str("⣾  ✓ 5/5 steps\n```\n");
+        tall_fence.push_str(&format!("{rule}\n> \n{rule}\n? for shortcuts"));
+        assert_eq!(classify_screen_for_harness(&tall_fence, true).reason, "agent_generating");
+
+        // R2 P1-8: masked comment row between question and choices rejects survey.
+        let masked_gap = "How's the CLI experience so far?\n/* documentation example */\n[1] Good   [2] Fine   [3] Bad   [0] Skip";
+        assert!(!classify_screen_for_harness(masked_gap, true).is_agy_survey_modal);
+
+        // R2 P1-9: non-word boundary (`Skip_me`, `Skipé`) and trailing text on final choice row rejected.
+        for bad_tail in [
+            "How's the CLI experience so far?\n[1] Good   [2] Fine   [3] Bad   [0] Skip_me",
+            "How's the CLI experience so far?\n[1] Good   [2] Fine   [3] Bad   [0] Skipé",
+            "How's the CLI experience so far?\n[1] Good   [2] Fine   [3] Bad   [0] Skip  Allow this action? [Y/n]",
+        ] {
+            assert!(!classify_screen_for_harness(bad_tail, true).is_agy_survey_modal, "{bad_tail:?}");
+        }
+
+        // R2 P1-10: arbitrary continuation words after `? for shortcuts` rejected.
+        let footer_draft = "⣾  ✓ 5/5 steps\n>\n? for shortcuts is part of my draft";
+        assert_eq!(classify_screen_for_harness(footer_draft, true).reason, "user_typing_multiline");
+
+        // R2 P1-7: Phase-2 draft matcher accepts exact/wrapped/pill echo and rejects unrelated draft.
+        let echoed = format!("⣾  ✓ 5/5 steps\n{rule}\n> deploy build now\n{rule}\n? for shortcuts");
+        assert!(screen_draft_matches_paste(&echoed, "deploy build now"));
+        let pill_echo = format!("⣾  ✓ 5/5 steps\n{rule}\n> [Pasted text #1 +4 lines]\n{rule}\n? for shortcuts");
+        assert!(screen_draft_matches_paste(&pill_echo, "deploy build now"));
+        let unrelated_draft = format!("⣾  ✓ 5/5 steps\n{rule}\n> wait stop production first\n{rule}\n? for shortcuts");
+        assert!(!screen_draft_matches_paste(&unrelated_draft, "deploy build now"));
+
+        // R3 P1-3: `active_status_window` anchors to boxed `│ > │` prompt, not obsolete unboxed `>`.
+        let boxed_prompt_screen = "stream disconnected\n> old transcript prompt\nline 1\nline 2\nline 3\nline 4\nline 5\nClean completion.\n╭────────────────────────╮\n│ >                      │\n╰────────────────────────╯";
+        let win = active_status_window(boxed_prompt_screen);
+        assert!(win.contains("Clean completion."), "expected window above boxed prompt, got {win:?}");
+        assert!(!win.contains("stream disconnected"), "obsolete window above earlier prompt leaked: {win:?}");
+
+        // R3 P1-4: headless streaming `ExampleBlock::outside` strips heavy box chrome consistently.
+        let mut tracker = ExampleBlock::default();
+        assert!(!tracker.outside("┃ ``` ┃"));
+        assert!(!tracker.outside("┃ API Error: Safety policy violation ┃"));
+        assert!(!tracker.outside("┃ ``` ┃"));
+        assert!(tracker.outside("┃ API Error: Safety policy violation ┃"));
+        Ok(())
     }
 }

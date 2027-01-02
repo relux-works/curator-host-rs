@@ -3,7 +3,7 @@
 > Generated directly from published Axiloom `knowledge` nodes (`accepted`, `superseded`, `deprecated`, `retired`). Do not hand-edit; refresh via `axiloom spec sync --commit`.
 
 - **Project:** `Curator Host` (`proj_pg3qxlk52nvedglyx4mlqix3di`)
-- **Board Sequence (`board_seq`):** `1292`
+- **Board Sequence (`board_seq`):** `1307`
 - **Published Nodes:** `25` (`25` epistemic edges)
 - **Artifacts:** [SPEC-COMPILED.md](./SPEC-COMPILED.md) · [spec-graph.json](./spec-graph.json) · `./specs/<KEY>.md`
 
@@ -16,7 +16,7 @@
 | [PROOF-001](./specs/PROOF-001.md) | `proof` | `accepted` | `supported` | r5 (`rev_ekvu2f5kji74mqerjw6df3l4t4`) | PROOF-001: Lean 4.36.0 Formal Proof Suite for `sanctuary-core` (`FSPEC-001`) |
 | [SPEC-001](./specs/SPEC-001.md) | `spec` | `accepted` | `supported` | r15 (`rev_vgrkhyldu7aseuzb7xf5h7rj3m`) | SPEC-001: Independent Host-Runner Core, Crash-Durable State Journal & Debug-Attach Contract |
 | [SPEC-003](./specs/SPEC-003.md) | `spec` | `accepted` | `supported` | r21 (`rev_qpabryzagmbhkp5yzkz2thes24`) | SPEC-003: Quiescence-Aware GoalChains, Hot-Reloadable Auto-Unstuck, Reminders, Dual-Mode Switch, Freeze/Unfreeze & 3-Mode Access Control |
-| [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r11 (`rev_2u42o6w5w7qw3yjmv4v3ykivy4`) | SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe |
+| [SPEC-004](./specs/SPEC-004.md) | `spec` | `accepted` | `supported` | r12 (`rev_46nq3f3iew65u62wnohkwpzywe`) | SPEC-004: Supervisor Escalation Subscriptions (WakeHooks), Modal Dialog Scanning & Refusal Auto-Reframe |
 | [SPEC-005](./specs/SPEC-005.md) | `spec` | `accepted` | `supported` | r6 (`rev_oby2ne34obmt6twczmpflgcpii`) | SPEC-005: Two-Tier Interactive Notice Delivery (Out-of-Band Wait + Mediated Native Paste), Urgent Preemption, and Large-Payload Framing |
 | [SPEC-006](./specs/SPEC-006.md) | `spec` | `accepted` | `supported` | r8 (`rev_exehie6zef6yqcwitkbobbwlry`) | SPEC-006: Interactive Terminal Backend Abstraction (Native PTY Multiplexer vs Tmux vs ACP), Streaming Attach/Resize/Detach, and Feature Toggle |
 | [SPEC-007](./specs/SPEC-007.md) | `spec` | `accepted` | `supported` | r6 (`rev_skkx7rtyj5346jlbdbmw6te2qe`) | SPEC-007: Post-Reboot WakeHook Resilience (Bounded Backoff Retry) and Sanctuary Doctor (HS-RES-001..005) |
@@ -29,7 +29,7 @@
 | [REG-001](./specs/REG-001.md) | `registry` | `accepted` | `supported` | r13 (`rev_4yg6u63fsz5w44wbwawpd4r2cq`) | REG-001: Haligward Sanctuary Closed FSM, UDS Operation & Refusal Code Registry |
 | [CONF-001](./specs/CONF-001.md) | `conformance` | `accepted` | `supported` | r8 (`rev_kxjnkazm5cejlv7ymkdzw3td7i`) | CONF-001: SPEC-005 Two-Tier Delivery, Preemption, Large-Payload Framing & WakeHook Conformance Suite |
 | [CONF-002](./specs/CONF-002.md) | `conformance` | `accepted` | `supported` | r8 (`rev_rk4wig3bdczunf5fs3wab6w3wy`) | CONF-002: SPEC-006 InteractiveBackend, Native PTY Multiplexer, Streaming Attach & Feature Toggle Conformance Suite |
-| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r10 (`rev_azwpd5hzdm4jtdc6nwlmg23yre`) | CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004) |
+| [CONF-003](./specs/CONF-003.md) | `conformance` | `accepted` | `supported` | r11 (`rev_edvp6omd34ogac2o2452stilcq`) | CONF-003: Host-Runner Core, Debug-Attach, Supervision, Unstuck & WakeHook Conformance Suite (SPEC-001, SPEC-003, SPEC-004) |
 | [CONF-004](./specs/CONF-004.md) | `conformance` | `accepted` | `supported` | r10 (`rev_olfu6kcnlu4dmevq4z23m446km`) | CONF-004: Cross-UID 0660 Socket ACL, LOCAL_PEERCRED & MaxRecords Compaction Conformance Suite (SPEC-008) |
 | [CONF-005](./specs/CONF-005.md) | `conformance` | `accepted` | `supported` | r9 (`rev_esiuvfdtvctsrtlpvevsw2w2lq`) | CONF-005: SessionHost CLI/UDS Wire Contract, Abstract Attachments Observability & RuntimeProvider Suite (SPEC-009) |
 | [CONF-006](./specs/CONF-006.md) | `conformance` | `accepted` | `supported` | r7 (`rev_cl26hsgkseawz3z5if26nevtaq`) | CONF-006: Verified Sanctuary Core FSM & Lean 4.36.0 Kernel Axiom Conformance Suite (SPEC-010) |

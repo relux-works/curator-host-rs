@@ -54,7 +54,7 @@ pub use tls::{
 };
 pub use unstuck::{
     INPUT_GUARD_ACTION_BLOCK, INPUT_GUARD_ACTION_WARN, InputGuardConfig, InputGuardEngine,
-    InputGuardMatch, InputGuardRule, is_input_ready,
+    InputGuardMatch, InputGuardRule, is_input_ready, is_input_ready_for_harness,
     resolve_config_for_home as resolve_unstuck_config_for_home,
 };
 

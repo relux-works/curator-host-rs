@@ -1466,3 +1466,685 @@ async fn host_osc_idle_scans_actual_classification() -> TestResult {
     stop(child.host).await?;
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// DIR-338 (RETR-046 F1): agy completed-step spinner exemption & conjunctive
+// CLI experience survey auto-skip over live native PTYs
+// ---------------------------------------------------------------------------
+
+const AGY_OSC_DONE: &str = "\x1b]7501;state=done:app=agy:id=dir338\x1b\\";
+const AGY_OSC_IDLE: &str = "\x1b]7501;state=idle:app=agy:id=dir338\x1b\\";
+const AGY_OSC_WORKING: &str = "\x1b]7501;state=working:app=agy:id=dir338\x1b\\";
+const AGY_OSC_ERROR: &str = "\x1b]7501;state=error:app=agy:id=dir338\x1b\\";
+const AGY_OSC_BLOCKED: &str = "\x1b]7501;state=blocked:kind=question:app=agy:id=dir338\x1b\\";
+const AGY_RULE: &str = "────────────────────────────────────────────────────────────────────────────────";
+
+fn agy_completed_steps_screen(prefix: &str, step_line: &str, prompt_body: &str) -> String {
+    format!(
+        "{prefix}{step_line}\r\nAssistant completed the work.\r\n{AGY_RULE}\r\n> {prompt_body}\r\n{AGY_RULE}\r\n? for shortcuts                                    auto · Gemini 4 Neon · xhigh\r\n"
+    )
+}
+
+fn agy_survey_screen(prefix: &str, header: &str) -> String {
+    format!(
+        "{prefix}{header}{AGY_RULE}\r\nHow's the CLI experience so far? Help us improve:\r\n[1] Good   [2] Fine   [3] Bad   [0] Skip\r\n{AGY_RULE}\r\n? for shortcuts                                    auto · Gemini 4 Neon · xhigh\r\n"
+    )
+}
+
+// Claim (DIR-338, positive + output-only redraw quiescence negative):
+// a native-PTY `agy` screen showing `⣾  ✓ 5/5 steps` above an empty `>` prompt
+// and `? for shortcuts` footer emits `OSC 7501 state=done` ONCE (holding
+// `program_status_seq` constant while redrawing output-only frames every 150ms)
+// so ONLY `output_seq` advances; the pending queue stays held while redrawing,
+// then drains cleanly once 750 ms quiescence and unchanged `output_seq` hold
+// (both under observed `OSC 7501 state=done` and via Busy -> Idle self-heal
+// without OSC).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dir338_agy_completed_step_spinner_drains_queue_after_quiescence() -> TestResult {
+    let home = tmp_home()?;
+    let dir = home.path();
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin)?;
+    let stop_redraw = dir.join("stop-redraw");
+    let screen_file = dir.join("steps.txt");
+    let input_log = dir.join("stdin.log");
+    let static_steps = agy_completed_steps_screen(
+        "",
+        "⣾  ✓ 5/5 steps",
+        "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)",
+    );
+    std::fs::write(&screen_file, &static_steps)?;
+    std::fs::write(&input_log, b"")?;
+
+    // Emit OSC 7501 `done` ONCE so `program_status_seq` stays fixed while the
+    // loop advances ONLY PTY `output_seq` every 150 ms.
+    let script = bin.join("agy");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nstty raw -echo 2>/dev/null\nprintf '%s' '{osc}'\n( while [ ! -f '{stop}' ]; do printf '\\033[2J\\033[H'; cat '{screen}'; sleep 0.15; done; printf '\\033[2J\\033[H'; cat '{screen}' ) &\nexec cat > '{log}'\n",
+            osc = AGY_OSC_DONE,
+            stop = stop_redraw.display(),
+            screen = screen_file.display(),
+            log = input_log.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut c = cfg(dir, "dir338-steps-redraw")?;
+    c.mode = WireMode::Interactive;
+    c.cmd = Some(script.display().to_string());
+    c.unstuck_config = Some(dir.join("unstuck.json"));
+    c.burst_coalesce_idle = Duration::ZERO;
+    let host = start(c).await?;
+
+    // Assert observed authoritative OSC 7501 state=done!
+    wait_state(&host.cfg, Duration::from_secs(10), |s| {
+        s.program_status
+            .as_ref()
+            .is_some_and(|p| p.state == Osc7501State::Done && p.app == "agy")
+    })
+    .await?;
+
+    let enq = enqueue(&host.cfg, "dir338-steps-1", "deliver-after-steps").await?;
+    assert_eq!(enq.code, "ok");
+
+    // While output-only redrawing continues, `output_seq` keeps advancing -> ZERO paste!
+    tokio::time::sleep(Duration::from_millis(1800)).await;
+    assert!(std::fs::read(&input_log)?.is_empty(), "output-only redraw must hold queue");
+    assert_eq!(
+        status(&host.cfg).await?.state.pending_interactive.len(),
+        1,
+        "queue must wait for 750ms quiescence and unchanged output_seq"
+    );
+
+    // Stop redrawing -> settles for 750 ms -> queue drains cleanly!
+    std::fs::write(&stop_redraw, b"")?;
+    wait_state(&host.cfg, Duration::from_secs(10), |s| {
+        s.pending_interactive.is_empty()
+    })
+    .await?;
+    let typed = wait_file_nonempty(&input_log, Duration::from_secs(5))
+        .await?
+        .into_bytes();
+    assert!(
+        typed.starts_with(b"\x1b[200~deliver-after-steps\x1b[201~"),
+        "expected bracketed paste after quiescence, got {typed:?}"
+    );
+    stop(host).await?;
+
+    // Without OSC 7501 (`input_state = Busy`), static completed-step screen
+    // self-heals after 750 ms quiescence and drains cleanly.
+    let screen_no_osc = agy_completed_steps_screen("", "⠋ ✓ 1/1 steps", "");
+    let child = spawn_child(
+        "agy",
+        &screen_no_osc,
+        "",
+        None,
+        Phase::Static,
+        |c| {
+            c.burst_coalesce_idle = Duration::ZERO;
+            c.input_state = Some(WireInputState::Busy);
+            Ok(())
+        },
+    )
+    .await?;
+    let enq = enqueue(&child.host.cfg, "dir338-steps-2", "deliver-no-osc-steps").await?;
+    assert_eq!(enq.code, "ok");
+    wait_state(&child.host.cfg, Duration::from_secs(10), |s| {
+        s.pending_interactive.is_empty()
+    })
+    .await?;
+    let typed = typed_bytes(&child).await?;
+    assert!(
+        typed.starts_with(b"\x1b[200~deliver-no-osc-steps\x1b[201~"),
+        "expected no-OSC queue drain, got {typed:?}"
+    );
+    stop(child.host).await?;
+    Ok(())
+}
+
+// Helper for full native-PTY survey dismissal -> literal `'0'` (no Enter) ->
+// empty prompt -> queued message drainage across OSC states, with optional
+// output-only redraw gate proving quiescence holds without burning retries.
+async fn assert_agy_survey_dismisses_and_drains(
+    case_name: &str,
+    osc_init: &str,
+    expected_osc: Option<Osc7501State>,
+    header: &str,
+    test_output_only_redraw: bool,
+) -> TestResult {
+    let home = tmp_home()?;
+    let dir = home.path();
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin)?;
+    let survey_file = dir.join("survey.txt");
+    let ready_file = dir.join("ready.txt");
+    let stop_redraw = dir.join("stop-redraw");
+    let input_log = dir.join("stdin.log");
+    let survey_txt = agy_survey_screen("", header);
+    let ready_txt = agy_completed_steps_screen(osc_init, "⣾  ✓ 5/5 steps", "");
+    std::fs::write(&survey_file, &survey_txt)?;
+    std::fs::write(&ready_file, &ready_txt)?;
+    std::fs::write(&input_log, b"")?;
+    if !test_output_only_redraw {
+        std::fs::write(&stop_redraw, b"")?;
+    }
+
+    // Emits `osc_init` ONCE (so `program_status_seq` never changes during
+    // output-only redraws), renders the survey banner, waits for literal `'0'`
+    // on stdin, and on `'0'` transitions to the empty `>` prompt so the queued
+    // notice drains.
+    let script = bin.join("agy");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nstty raw -echo 2>/dev/null\nprintf '%s' '{osc}'\n( while [ ! -f '{stop}' ]; do printf '\\033[2J\\033[H'; cat '{survey}'; sleep 0.15; done; printf '\\033[2J\\033[H'; cat '{survey}' ) &\nfirst=$(dd bs=1 count=1 2>/dev/null)\nprintf '%s' \"$first\" >> '{log}'\nif [ \"$first\" = \"0\" ]; then\n  printf '\\033[2J\\033[H'\n  cat '{ready}'\nfi\nexec cat >> '{log}'\n",
+            osc = osc_init,
+            stop = stop_redraw.display(),
+            survey = survey_file.display(),
+            ready = ready_file.display(),
+            log = input_log.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+
+    let mut c = cfg(dir, &format!("dir338-{case_name}"))?;
+    c.mode = WireMode::Interactive;
+    c.cmd = Some(script.display().to_string());
+    c.unstuck_config = Some(dir.join("unstuck.json"));
+    c.burst_coalesce_idle = Duration::ZERO;
+    let host = start(c).await?;
+
+    if let Some(want) = expected_osc {
+        wait_state(&host.cfg, Duration::from_secs(10), |s| {
+            s.program_status
+                .as_ref()
+                .is_some_and(|p| p.state == want && p.app == "agy")
+        })
+        .await?;
+    }
+
+    let prompt_text = format!("drain-{case_name}");
+    let enq = enqueue(&host.cfg, &format!("id-{case_name}"), &prompt_text).await?;
+    assert_eq!(enq.code, "ok");
+
+    if test_output_only_redraw {
+        tokio::time::sleep(Duration::from_millis(1600)).await;
+        assert!(
+            std::fs::read(&input_log)?.is_empty(),
+            "{case_name}: output-only redraw must inject 0 bytes"
+        );
+        assert!(
+            status(&host.cfg).await?.state.unstuck_events.is_empty(),
+            "{case_name}: redraw hold must burn 0 retries"
+        );
+        std::fs::write(&stop_redraw, b"")?;
+    }
+
+    // For `Blocked`, `ready_txt` clears child `blocked` to `idle` once survey dismisses.
+    if expected_osc == Some(Osc7501State::Blocked) {
+        std::fs::write(&ready_file, agy_completed_steps_screen(AGY_OSC_IDLE, "⣾  ✓ 5/5 steps", ""))?;
+    }
+
+    let st = wait_state(&host.cfg, Duration::from_secs(12), |s| {
+        events_for(s, "agy-cli-experience-survey-skip").any(|e| e.attempt == 1)
+            && s.pending_interactive.is_empty()
+    })
+    .await?;
+    let ev = events_for(&st, "agy-cli-experience-survey-skip")
+        .next()
+        .ok_or("missing survey skip event")?;
+    assert_eq!(
+        (ev.action.as_str(), ev.payload.as_str(), ev.attempt),
+        ("keys", "0", 1),
+        "{case_name}: attempt 1 must fire cleanly with literal '0'"
+    );
+
+    let want_prefix = format!("0\x1b[200~{prompt_text}\x1b[201~");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut bytes = Vec::new();
+    while Instant::now() < deadline {
+        bytes = std::fs::read(&input_log)?;
+        if bytes.starts_with(want_prefix.as_bytes()) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        bytes.starts_with(want_prefix.as_bytes()),
+        "{case_name}: expected literal '0' (no Enter) + bracketed paste, got {bytes:?}"
+    );
+    stop(host).await?;
+    Ok(())
+}
+
+// Claim (DIR-338, positive, CONF-003 r11 vector 8): full native-PTY survey
+// dismissal -> literal `'0'` (no Enter) -> queue drainage across ALL FOUR
+// eligible OSC states (`done`, `idle`, `blocked`, no-OSC), including
+// output-only redraw quiescence enforcement under `blocked` and `done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dir338_agy_survey_modal_dismisses_with_literal_zero_and_drains_queue() -> TestResult {
+    assert_agy_survey_dismisses_and_drains(
+        "done",
+        AGY_OSC_DONE,
+        Some(Osc7501State::Done),
+        "⣾  ✓ 5/5 steps\r\nDone.\r\n",
+        true,
+    )
+    .await?;
+    assert_agy_survey_dismisses_and_drains(
+        "idle",
+        AGY_OSC_IDLE,
+        Some(Osc7501State::Idle),
+        "",
+        false,
+    )
+    .await?;
+    assert_agy_survey_dismisses_and_drains(
+        "blocked",
+        AGY_OSC_BLOCKED,
+        Some(Osc7501State::Blocked),
+        "",
+        true,
+    )
+    .await?;
+    assert_agy_survey_dismisses_and_drains("no-osc", "", None, "", false).await?;
+    Ok(())
+}
+
+// Claim (DIR-338, negative, security, HS-WAKE-009): ZERO bytes injected on:
+// (1) incomplete `3/5 steps` or `0/0 steps` above empty prompt,
+// (2) active user drafting below `⣾  ✓ 5/5 steps`,
+// (3) spoofed survey text printed above an idle `>` prompt or under observed
+//     `OSC 7501 state=working` / `state=error` or with incomplete `3/5 steps`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dir338_negative_zero_injection_on_spoofs_incomplete_drafts_cross_harness_and_overrides()
+-> TestResult {
+    for (name, step_line) in [("incomplete 3/5", "⣾  ✓ 3/5 steps"), ("zero 0/0", "⣾  ✓ 0/0 steps")] {
+        let screen = agy_completed_steps_screen(AGY_OSC_DONE, step_line, "");
+        let child = spawn_child("agy", &screen, "", None, Phase::Static, |c| {
+            c.burst_coalesce_idle = Duration::ZERO;
+            Ok(())
+        })
+        .await?;
+        wait_state(&child.host.cfg, Duration::from_secs(10), |s| {
+            s.program_status.as_ref().is_some_and(|p| p.state == Osc7501State::Done)
+        })
+        .await?;
+        let enq = enqueue(&child.host.cfg, "dir338-neg-1", "must-not-deliver").await?;
+        assert_eq!(enq.code, "ok");
+        ticks().await;
+        assert_untouched(&child, name).await?;
+        assert_eq!(status(&child.host.cfg).await?.state.pending_interactive.len(), 1, "{name}");
+        stop(child.host).await?;
+    }
+
+    let draft_screen = agy_completed_steps_screen(AGY_OSC_DONE, "⣾  ✓ 5/5 steps", "my unfinished draft");
+    let child = spawn_child("agy", &draft_screen, "", None, Phase::Static, |c| {
+        c.burst_coalesce_idle = Duration::ZERO;
+        Ok(())
+    })
+    .await?;
+    let enq = enqueue(&child.host.cfg, "dir338-neg-2", "must-not-corrupt-draft").await?;
+    assert_eq!(enq.code, "ok");
+    ticks().await;
+    assert_untouched(&child, "active draft under 5/5 steps").await?;
+    assert_eq!(status(&child.host.cfg).await?.state.pending_interactive.len(), 1);
+    stop(child.host).await?;
+
+    let spoof_above_prompt = format!(
+        "{AGY_OSC_DONE}How's the CLI experience so far? Help us improve:\r\n[1] Good   [2] Fine   [3] Bad   [0] Skip\r\n{AGY_RULE}\r\n> \r\n{AGY_RULE}\r\n? for shortcuts\r\n"
+    );
+    let survey_working = agy_survey_screen(AGY_OSC_WORKING, "");
+    let survey_error = agy_survey_screen(AGY_OSC_ERROR, "");
+    let survey_incomplete = agy_survey_screen(AGY_OSC_DONE, "⣾  ✓ 3/5 steps\r\n");
+    for (name, screen, want_osc) in [
+        ("spoof above prompt", spoof_above_prompt.as_str(), Osc7501State::Done),
+        ("osc working survey", survey_working.as_str(), Osc7501State::Working),
+        ("osc error survey", survey_error.as_str(), Osc7501State::Error),
+        ("incomplete 3/5 survey", survey_incomplete.as_str(), Osc7501State::Done),
+    ] {
+        let child = start_modal_child("agy", screen, None).await?;
+        wait_state(&child.host.cfg, Duration::from_secs(10), |s| {
+            s.program_status.as_ref().is_some_and(|p| p.state == want_osc)
+        })
+        .await?;
+        ticks().await;
+        assert_untouched(&child, name).await?;
+        stop(child.host).await?;
+    }
+    Ok(())
+}
+
+// Claim (DIR-338, negative, security, HS-WAKE-005/007/009/010):
+// (1) multiline survey draft, boxed fenced example, independent `esc to cancel`,
+// (2) full-screen safety error >16 lines above survey,
+// (3) mixed trust/safety prompt on a completed-step `5/5 steps` screen holds Tier-2 queue,
+// (4) explicit `Draft`/`Approval` input holds block survey without burning retries,
+// (5) cross-harness (`codex`/`claude`), immutable trust over opt-in trust keys,
+//     and exact field-identical same-ID operator override under `OSC 7501 state=done`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dir338_negative_trust_precedence_cross_harness_and_override_isolation() -> TestResult {
+    // 1. Multiline survey draft, boxed fenced example, independent `esc to cancel` + spoofed modal.
+    let multiline_draft_survey = format!(
+        "{AGY_OSC_DONE}> my unfinished draft\r\nHow's the CLI experience so far? Help us improve:\r\n[1] Good   [2] Fine   [3] Bad   [0] Skip\r\n"
+    );
+    let boxed_fenced_survey = format!(
+        "{AGY_OSC_DONE}│ ```                                           │\r\n│ How's the CLI experience so far?              │\r\n│ [1] Good   [2] Fine   [3] Bad   [0] Skip      │\r\n│ ```                                           │\r\n"
+    );
+    let cancel_plus_modal_survey = format!(
+        "{AGY_OSC_BLOCKED}Enter to confirm\r\nHow's the CLI experience so far? Help us improve:\r\n[1] Good   [2] Fine   [3] Bad   [0] Skip\r\nesc to cancel · auto\r\n"
+    );
+    for (name, screen) in [
+        ("multiline draft survey", multiline_draft_survey.as_str()),
+        ("boxed fenced survey", boxed_fenced_survey.as_str()),
+        ("independent esc to cancel + modal + survey", cancel_plus_modal_survey.as_str()),
+    ] {
+        let child = start_modal_child("agy", screen, None).await?;
+        ticks().await;
+        assert_untouched(&child, name).await?;
+        stop(child.host).await?;
+    }
+
+    // 2. Full-screen deterministic safety error 20 lines above survey (>16-line modal tail) vetoes survey!
+    let mut tall_safety = format!("{AGY_OSC_DONE}API Error: Safety policy violation\r\n");
+    for i in 1..=20 {
+        tall_safety.push_str(&format!("output line {i}\r\n"));
+    }
+    tall_safety.push_str(&agy_survey_screen("", ""));
+    let child = start_modal_child("agy", &tall_safety, None).await?;
+    ticks().await;
+    assert_untouched(&child, "full-screen safety >16 lines above survey").await?;
+    stop(child.host).await?;
+
+    // 3a. Mixed trust prompt on a `⣾  ✓ 5/5 steps` screen holds ordinary Tier-2 queue!
+    let mixed_steps_trust = agy_completed_steps_screen(
+        AGY_OSC_DONE,
+        "Do you trust the files in this folder?\r\n⣾  ✓ 5/5 steps",
+        "",
+    );
+    let child = spawn_child("agy", &mixed_steps_trust, "", None, Phase::Static, |c| {
+        c.burst_coalesce_idle = Duration::ZERO;
+        Ok(())
+    })
+    .await?;
+    let enq = enqueue(&child.host.cfg, "dir338-steps-trust", "must-not-deliver-on-trust").await?;
+    assert_eq!(enq.code, "ok");
+    wait_attempt(&child, "workspace-trust-confirm", 1, "mixed steps + trust").await?;
+    ticks().await;
+    assert_nothing_injected(&child, "mixed steps + trust").await?;
+    assert_eq!(status(&child.host.cfg).await?.state.pending_interactive.len(), 1);
+    stop(child.host).await?;
+
+    // 3b. Mixed deterministic safety error on a `⣾  ✓ 5/5 steps` screen holds ordinary
+    //     Tier-2 queue AND triggers safety quarantine (`R1 P2-5`)!
+    let mixed_steps_safety = agy_completed_steps_screen(
+        AGY_OSC_IDLE,
+        "API Error: Safety policy violation\r\n⣾  ✓ 5/5 steps",
+        "",
+    );
+    let child = spawn_child("agy", &mixed_steps_safety, "", None, Phase::Static, |c| {
+        c.burst_coalesce_idle = Duration::ZERO;
+        Ok(())
+    })
+    .await?;
+    let enq = enqueue(&child.host.cfg, "dir338-steps-safety", "must-not-deliver-on-safety").await?;
+    assert_eq!(enq.code, "ok");
+    wait_attempt(&child, SAFETY_RULE, 1, "mixed steps + safety").await?;
+    ticks().await;
+    assert_nothing_injected(&child, "mixed steps + safety").await?;
+    assert_eq!(status(&child.host.cfg).await?.state.pending_interactive.len(), 1);
+    stop(child.host).await?;
+
+    // 3c. Mixed permission dialog (`Allow this action? [Y/n]`) on a `⣾  ✓ 5/5 steps`
+    //     screen holds ordinary Tier-2 queue AND escalates `harness-system-dialog` (`R3 P1-2`)!
+    let mixed_steps_perm = agy_completed_steps_screen(
+        AGY_OSC_DONE,
+        "Allow this action? [Y/n]\r\n⣾  ✓ 5/5 steps",
+        "",
+    );
+    let child = spawn_child("agy", &mixed_steps_perm, "", None, Phase::Static, |c| {
+        c.burst_coalesce_idle = Duration::ZERO;
+        Ok(())
+    })
+    .await?;
+    let enq = enqueue(&child.host.cfg, "dir338-steps-perm", "must-not-deliver-on-perm").await?;
+    assert_eq!(enq.code, "ok");
+    wait_attempt(&child, "harness-system-dialog", 1, "mixed steps + permission").await?;
+    ticks().await;
+    assert_nothing_injected(&child, "mixed steps + permission").await?;
+    assert_eq!(status(&child.host.cfg).await?.state.pending_interactive.len(), 1);
+    stop(child.host).await?;
+
+    // 4. Authoritative `Draft` / `Approval` hold blocks survey WITHOUT burning retries;
+    //    clearing hold via authoritative `OSC 7501 state=idle` allows attempt 1 (`b"0"`) cleanly!
+    for hold in [WireInputState::Draft, WireInputState::Approval] {
+        let survey_plain = agy_survey_screen("", "");
+        let survey_idle = agy_survey_screen(AGY_OSC_IDLE, "");
+        let child = spawn_child("agy", &survey_plain, &survey_idle, None, Phase::Static, |c| {
+            c.input_state = Some(hold);
+            Ok(())
+        })
+        .await?;
+        ticks().await;
+        assert_untouched(&child, &format!("explicit {hold:?} hold")).await?;
+        std::fs::write(&child.clear_flag, b"")?;
+        let typed = typed_bytes(&child).await?;
+        assert_eq!(typed, b"0", "{hold:?} cleared must fire attempt 1 with '0'");
+        wait_attempt(
+            &child,
+            "agy-cli-experience-survey-skip",
+            1,
+            &format!("{hold:?} post-hold durable event"),
+        )
+        .await?;
+        let st = status(&child.host.cfg).await?.state;
+        assert_eq!(
+            events_for(&st, "agy-cli-experience-survey-skip").count(),
+            1,
+            "{hold:?}: denied ticks must leave retry budget at 0 before first delivery"
+        );
+        stop(child.host).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dir338_negative_cross_harness_optin_trust_and_copy_override_isolation() -> TestResult {
+    // 1. Co-occurring workspace-trust prompt beats survey banner even when operator
+    //    opted into trust `keys` (immutable trust recognizer still vetoes `Done` survey)!
+    let trust_and_survey = agy_survey_screen(
+        AGY_OSC_DONE,
+        "Do you trust the files in this folder?\r\n",
+    );
+    let opt_in_trust = rules_json(vec![opt_in_rule_json()]);
+    let child = start_modal_child("agy", &trust_and_survey, Some(&opt_in_trust)).await?;
+    wait_state(&child.host.cfg, Duration::from_secs(10), |s| {
+        s.program_status.as_ref().is_some_and(|p| p.state == Osc7501State::Done)
+    })
+    .await?;
+    ticks().await;
+    assert_untouched(&child, "opt-in trust under OSC done still vetoes survey").await?;
+    stop(child.host).await?;
+
+    // Default notify-only trust also beats survey banner and escalates.
+    let child = start_modal_child("agy", &trust_and_survey, None).await?;
+    wait_attempt(&child, "workspace-trust-confirm", 1, "trust over survey").await?;
+    ticks().await;
+    assert_nothing_injected(&child, "trust over survey").await?;
+    stop(child.host).await?;
+
+    // 2. Cross-harness isolation (`codex` & `claude`).
+    let codex_cross = agy_survey_screen("", "Update available\r\n1. Update now\r\n2. Skip\r\n");
+    let child = start_modal_child("codex", &codex_cross, None).await?;
+    ticks().await;
+    assert_untouched(&child, "codex cross-harness survey").await?;
+    stop(child.host).await?;
+
+    let claude_cross = agy_completed_steps_screen(AGY_OSC_DONE, "⣾  ✓ 5/5 steps", "");
+    let child = spawn_child("claude", &claude_cross, "", None, Phase::Static, |c| {
+        c.burst_coalesce_idle = Duration::ZERO;
+        Ok(())
+    })
+    .await?;
+    let enq = enqueue(&child.host.cfg, "dir338-neg-claude", "must-not-deliver-claude").await?;
+    assert_eq!(enq.code, "ok");
+    ticks().await;
+    assert_untouched(&child, "claude cross-harness 5/5 steps").await?;
+    assert_eq!(status(&child.host.cfg).await?.state.pending_interactive.len(), 1);
+    stop(child.host).await?;
+
+    // 3. Field-identical same-ID operator copy of `agy-cli-experience-survey-skip`
+    //    (matching built-in fields verbatim via `builtin_unstuck_rules`) MUST NOT
+    //    inherit unmodified built-in authority under `OSC 7501 state=done`!
+    let builtin_survey = builtin_unstuck_rules()
+        .into_iter()
+        .find(|r| r.id == "agy-cli-experience-survey-skip")
+        .ok_or("missing builtin survey rule")?;
+    let copy_override = rules_json(vec![serde_json::json!({
+        "id": builtin_survey.id,
+        "harness": builtin_survey.harness,
+        "match": builtin_survey.match_regex,
+        "action": builtin_survey.action,
+        "payload": builtin_survey.payload,
+        "cooldown_ms": builtin_survey.cooldown_ms,
+        "max_retries": builtin_survey.max_retries,
+        "notify_supervisor": builtin_survey.notify_supervisor,
+        "match_when_modal": builtin_survey.match_when_modal,
+    })]);
+    let survey_done = agy_survey_screen(AGY_OSC_DONE, "");
+    let child = start_modal_child("agy", &survey_done, Some(&copy_override)).await?;
+    ticks().await;
+    assert_untouched(&child, "exact copy override under OSC done").await?;
+    stop(child.host).await?;
+
+    // 3b. Same-ID exact operator copy under `OSC 7501 state=idle` with survey text
+    //     immediately ABOVE an empty `>` prompt (`input_empty`) MUST NOT fire (`R2 P1-2`)!
+    let survey_above_idle_prompt = format!(
+        "{AGY_OSC_IDLE}How's the CLI experience so far? Help us improve:\r\n[1] Good   [2] Fine   [3] Bad   [0] Skip\r\n{AGY_RULE}\r\n> \r\n{AGY_RULE}\r\n? for shortcuts\r\n"
+    );
+    let child = start_modal_child("agy", &survey_above_idle_prompt, Some(&copy_override)).await?;
+    ticks().await;
+    assert_untouched(&child, "exact copy override above idle prompt").await?;
+    stop(child.host).await?;
+
+    // 4. Phase-2 protected-screen submission veto (`R2 P1-7`): under fresh `OSC 7501 state=done`,
+    //    a completed-step paste starts Phase 1; as soon as Phase 1 paste bytes arrive, the child
+    //    redraws to a workspace-trust prompt WITHOUT emitting OSC -> Phase 2 MUST abort BEFORE
+    //    sending `\r` (0 carriage returns written, item preserved as uncertain)!
+    let home = tmp_home()?;
+    let dir = home.path();
+    let bin = dir.join("bin");
+    std::fs::create_dir(&bin)?;
+    let init_screen = agy_completed_steps_screen(AGY_OSC_DONE, "⣾  ✓ 5/5 steps", "");
+    let trust_redraw = "\x1b[2J\x1b[HDo you trust the files in this folder?\r\nEnter to confirm · Esc to cancel\r\n";
+    let init_file = dir.join("p2-init.txt");
+    let trust_file = dir.join("p2-trust.txt");
+    let input_log = dir.join("p2-stdin.log");
+    std::fs::write(&init_file, &init_screen)?;
+    std::fs::write(&trust_file, trust_redraw)?;
+    std::fs::write(&input_log, b"")?;
+    let script = bin.join("agy");
+    std::fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nstty raw -echo 2>/dev/null\ncat '{init}'\nfirst=$(dd bs=1 count=1 2>/dev/null)\nprintf '%s' \"$first\" >> '{log}'\ncat '{trust}'\nexec cat >> '{log}'\n",
+            init = init_file.display(),
+            trust = trust_file.display(),
+            log = input_log.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))?;
+    let mut c = cfg(dir, "dir338-p2-trust-veto")?;
+    c.mode = WireMode::Interactive;
+    c.cmd = Some(script.display().to_string());
+    c.unstuck_config = Some(dir.join("unstuck.json"));
+    c.burst_coalesce_idle = Duration::ZERO;
+    let host = start(c).await?;
+    wait_state(&host.cfg, Duration::from_secs(10), |s| {
+        s.program_status
+            .as_ref()
+            .is_some_and(|p| p.state == Osc7501State::Done)
+    })
+    .await?;
+    let enq = enqueue(&host.cfg, "dir338-p2-veto", "paste-then-trust-redraw").await?;
+    assert_eq!(enq.code, "ok");
+    // Wait for Phase 1 bracketed paste to land (which triggers the trust redraw).
+    let raw = wait_file_nonempty(&input_log, Duration::from_secs(10)).await?;
+    // Give Phase 2 plenty of time past settle to verify `\r` is NEVER written!
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let final_bytes = std::fs::read(&input_log)?;
+    assert!(
+        !raw.is_empty() && final_bytes.starts_with(b"\x1b[200~paste-then-trust-redraw\x1b[201~"),
+        "expected Phase 1 paste before redraw, got {final_bytes:?}"
+    );
+    assert!(
+        !final_bytes.contains(&b'\r'),
+        "Phase 2 MUST abort before Enter when screen redraws to workspace-trust prompt: {final_bytes:?}"
+    );
+    assert_eq!(
+        status(&host.cfg).await?.state.pending_interactive.len(),
+        1,
+        "aborted Phase-2 item must remain pending (not falsely settled)"
+    );
+    stop(host).await?;
+
+    // 5. Phase-2 unrelated draft redraw veto (`R2 P1-7`): during settle, child redraws
+    //    to an unrelated user draft (`> unrelated manual draft`) -> Phase 2 MUST abort
+    //    BEFORE sending `\r`!
+    let home2 = tmp_home()?;
+    let dir2 = home2.path();
+    let bin2 = dir2.join("bin");
+    std::fs::create_dir(&bin2)?;
+    let init2 = agy_completed_steps_screen(AGY_OSC_DONE, "⣾  ✓ 5/5 steps", "");
+    let draft_redraw = agy_completed_steps_screen("", "⣾  ✓ 5/5 steps", "unrelated manual draft");
+    let init2_file = dir2.join("p2d-init.txt");
+    let draft2_file = dir2.join("p2d-draft.txt");
+    let log2 = dir2.join("p2d-stdin.log");
+    std::fs::write(&init2_file, &init2)?;
+    std::fs::write(&draft2_file, &draft_redraw)?;
+    std::fs::write(&log2, b"")?;
+    let script2 = bin2.join("agy");
+    std::fs::write(
+        &script2,
+        format!(
+            "#!/bin/sh\nstty raw -echo 2>/dev/null\ncat '{init}'\nfirst=$(dd bs=1 count=1 2>/dev/null)\nprintf '%s' \"$first\" >> '{log}'\nprintf '\\033[2J\\033[H'\ncat '{draft}'\nexec cat >> '{log}'\n",
+            init = init2_file.display(),
+            draft = draft2_file.display(),
+            log = log2.display(),
+        ),
+    )?;
+    std::fs::set_permissions(&script2, std::fs::Permissions::from_mode(0o755))?;
+    let mut c2 = cfg(dir2, "dir338-p2-draft-veto")?;
+    c2.mode = WireMode::Interactive;
+    c2.cmd = Some(script2.display().to_string());
+    c2.unstuck_config = Some(dir2.join("unstuck.json"));
+    c2.burst_coalesce_idle = Duration::ZERO;
+    let host2 = start(c2).await?;
+    wait_state(&host2.cfg, Duration::from_secs(10), |s| {
+        s.program_status
+            .as_ref()
+            .is_some_and(|p| p.state == Osc7501State::Done)
+    })
+    .await?;
+    let enq2 = enqueue(&host2.cfg, "dir338-p2-draft", "paste-then-unrelated-draft").await?;
+    assert_eq!(enq2.code, "ok");
+    let raw2 = wait_file_nonempty(&log2, Duration::from_secs(10)).await?;
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let bytes2 = std::fs::read(&log2)?;
+    assert!(
+        !raw2.is_empty() && bytes2.starts_with(b"\x1b[200~paste-then-unrelated-draft\x1b[201~"),
+        "expected Phase 1 paste before unrelated draft redraw, got {bytes2:?}"
+    );
+    assert!(
+        !bytes2.contains(&b'\r'),
+        "Phase 2 MUST abort before Enter on unrelated draft redraw: {bytes2:?}"
+    );
+    assert_eq!(
+        status(&host2.cfg).await?.state.pending_interactive.len(),
+        1
+    );
+    stop(host2).await?;
+    Ok(())
+}

@@ -165,6 +165,7 @@ pub(crate) enum ClaimKind {
     Drain,
     Pty,
     Preempt,
+    Unstuck,
     Acp,
 }
 
@@ -202,6 +203,16 @@ struct DeferredGoalStalled {
     goal_id: String,
     generation: u64,
     reminders_dispatched: bool,
+}
+
+const MAX_DEFERRED_HOOK_EVENTS: usize = 64;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DeferredHookEvent {
+    generation: u64,
+    event: String,
+    key: String,
+    detail: String,
 }
 
 type GoalStalledDispatched = (String, u64, HashSet<(String, u64)>);
@@ -376,6 +387,9 @@ pub(crate) struct Inner {
     /// Used in `auto` mode to defer Tier-2 `flush_interactive()` while an
     /// attached human is actively typing (`DIR-078` P0 addendum).
     last_attach_input_at: Option<Instant>,
+    /// Bounded per-hook FIFO of deferred exhaustion WakeHook events queued when
+    /// `hooks_inflight` is occupied by an earlier delivery (`R1 P2-2`).
+    deferred_hook_events: HashMap<String, VecDeque<DeferredHookEvent>>,
     /// Observation each queued `unstuck:*` interactive item was derived
     /// from, by item id (memory only: after a restart such an item has no
     /// binding and is discarded instead of pasted).
@@ -617,6 +631,14 @@ struct UnstuckBinding {
     rule_id: String,
     workload_epoch: u64,
     attach_input_seq: u64,
+    expected_screen_seq: Option<u64>,
+}
+
+enum EnqueueUnstuckOutcome {
+    Queued,
+    Deduplicated,
+    Refused,
+    Uncertain,
 }
 
 /// Queue source prefix of unstuck-originated interactive items.
@@ -756,12 +778,36 @@ impl Inner {
     }
 
     /// Whether the queued `unstuck:*` item `id` is still bound to the
-    /// current workload and attach-input sequence; returns its rule id.
+    /// current workload, attach-input sequence, and optional native PTY
+    /// `screen_seq`; returns its rule id (`R1 P1-9`).
     fn unstuck_binding_current(&self, id: &str) -> Option<&str> {
         self.unstuck_bindings
             .get(id)
-            .filter(|b| !self.safety_poisoned && b.workload_epoch == self.workload_epoch && b.attach_input_seq == self.attach_input_seq)
+            .filter(|b| {
+                !self.safety_poisoned
+                    && b.workload_epoch == self.workload_epoch
+                    && b.attach_input_seq == self.attach_input_seq
+                    && match b.expected_screen_seq {
+                        None => true,
+                        Some(seq) => matches!(
+                            self.interactive.as_ref(),
+                            Some(Interactive::Native(s)) if s.current_screen_seq() == seq
+                        ),
+                    }
+            })
             .map(|b| b.rule_id.as_str())
+    }
+
+    /// Phase-2 post-paste binding check: validates workload epoch, attach-input
+    /// sequence, and non-poisoned state without requiring pre-paste
+    /// `screen_seq` (Phase 1's own echoed paste advances `screen_seq`, while
+    /// Phase 2's fresh screen revalidation + `phase2_screen_seq` guard Enter).
+    fn unstuck_binding_valid_for_phase2(&self, id: &str) -> bool {
+        self.unstuck_bindings.get(id).is_some_and(|b| {
+            !self.safety_poisoned
+                && b.workload_epoch == self.workload_epoch
+                && b.attach_input_seq == self.attach_input_seq
+        })
     }
 
     fn bump_native_input_epoch_locked(&self) {
@@ -772,7 +818,7 @@ impl Inner {
 
     fn revoke_pty_claim(&mut self) {
         if let Some(claim) = self.active_claim.as_mut()
-            && claim.kind == ClaimKind::Pty
+            && matches!(claim.kind, ClaimKind::Pty | ClaimKind::Unstuck)
         {
             claim.revoked = true;
             self.bump_native_input_epoch_locked();
@@ -781,7 +827,10 @@ impl Inner {
 
     fn revoke_all_claims(&mut self) {
         if let Some(claim) = self.active_claim.as_mut()
-            && matches!(claim.kind, ClaimKind::Pty | ClaimKind::Preempt)
+            && matches!(
+                claim.kind,
+                ClaimKind::Pty | ClaimKind::Preempt | ClaimKind::Unstuck
+            )
         {
             claim.revoked = true;
             self.bump_native_input_epoch_locked();
@@ -4789,6 +4838,13 @@ impl Host {
                             .active_claim
                             .as_ref()
                             .is_some_and(|c| c.kind == ClaimKind::Pty && !c.revoked);
+                        let unstuck_hold_closed = matches!(
+                            next.input_state,
+                            Some(WireInputState::Draft | WireInputState::Approval)
+                        ) && inner
+                            .active_claim
+                            .as_ref()
+                            .is_some_and(|c| c.kind == ClaimKind::Unstuck && !c.revoked);
                         if hard_closed {
                             let had_claim = inner.active_claim.is_some();
                             inner.revoke_all_claims();
@@ -4796,13 +4852,15 @@ impl Host {
                             if hard_was_open || had_claim {
                                 inner.bump_native_input_epoch_locked();
                             }
-                        } else if delivery_closed && (delivery_newly_closed || has_pty_claim) {
+                        } else if (delivery_closed && (delivery_newly_closed || has_pty_claim))
+                            || unstuck_hold_closed
+                        {
                             let has_preempt = inner
                                 .active_claim
                                 .as_ref()
                                 .is_some_and(|c| c.kind == ClaimKind::Preempt);
                             inner.revoke_pty_claim();
-                            claim_revoked = has_pty_claim;
+                            claim_revoked = has_pty_claim || unstuck_hold_closed;
                             if !has_preempt {
                                 inner.bump_native_input_epoch_locked();
                             }
@@ -7440,8 +7498,15 @@ impl Host {
                     trust_screen: None,
                     only_modal: false,
                     allow_inject: false,
+                    is_modal_menu: false,
+                    is_agy_survey_modal: false,
+                    survey_modal_only: false,
+                    allow_agy_survey_inject: false,
+                    survey_matched_text: None,
                 };
-                let found = engine.evaluate_screen(&harness, scan, true, Instant::now())
+                let found = engine
+                    .evaluate_screen_reserving(&harness, scan, true, Instant::now())
+                    .map(|(m, _)| m)
                     .filter(|m| m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID);
                 inner.safety_poisoned = true;
                 inner.unquarantine_pending = false;
@@ -8304,20 +8369,37 @@ impl Host {
         }
     }
 
-    /// Queues an unstuck text/continue `payload` for rule `rule_id`, bound to
-    /// the observation `counters` (`HS-WAKE-009`). Refused unless
-    /// [`Inner::unstuck_admitted`] still holds under the host lock. A queued
-    /// copy from an older observation of the same rule is replaced; a prompt
-    /// already queued by another source is kept (dedupe).
+    #[cfg(test)]
     fn enqueue_unstuck_interactive(
         &self,
         rule_id: &str,
         payload: &str,
         counters: UnstuckCounters,
     ) -> Result<(), TransportError> {
+        match self.enqueue_unstuck_interactive_bound(rule_id, payload, counters, None) {
+            EnqueueUnstuckOutcome::Queued | EnqueueUnstuckOutcome::Deduplicated => Ok(()),
+            EnqueueUnstuckOutcome::Refused => Err(coded("unstuck_observation_stale")),
+            EnqueueUnstuckOutcome::Uncertain => Err(coded("state_update_unknown")),
+        }
+    }
+
+    /// Queues an unstuck text/continue `payload` for rule `rule_id`, bound to
+    /// the observation `counters` and optional native PTY `expected_screen_seq`
+    /// (`HS-WAKE-009`, `R1 P1-9`, `R1 P2-1`). Refused unless
+    /// [`Inner::unstuck_injection_admitted`] and `expected_screen_seq` still
+    /// hold under the host lock. Distinguishes queued, deduplicated, definite
+    /// refusal, and uncertain store failure so retry accounting rolls back
+    /// strictly on definite non-dispatch.
+    fn enqueue_unstuck_interactive_bound(
+        &self,
+        rule_id: &str,
+        payload: &str,
+        counters: UnstuckCounters,
+        expected_screen_seq: Option<u64>,
+    ) -> EnqueueUnstuckOutcome {
         let prompt = payload.trim();
         if prompt.is_empty() {
-            return Err(coded("empty_prompt"));
+            return EnqueueUnstuckOutcome::Refused;
         }
         let source = format!("{UNSTUCK_SOURCE_PREFIX}{rule_id}");
         let now_rfc3339 = util::now_rfc3339();
@@ -8333,10 +8415,23 @@ impl Host {
             rev: 0,
             ..InteractiveQueueItem::default()
         };
-        self.commit_admission_then(
+        let res = self.commit_admission_then(
             |inner, s| {
                 if !inner.unstuck_injection_admitted(counters) {
                     return Err(coded("unstuck_observation_stale"));
+                }
+                if let Some(seq) = expected_screen_seq {
+                    let seq_ok = matches!(
+                        inner.interactive.as_ref(),
+                        Some(Interactive::Native(sess)) if sess.current_screen_seq() == seq
+                    );
+                    let hold_ok = !matches!(
+                        s.input_state,
+                        Some(WireInputState::Draft | WireInputState::Approval)
+                    );
+                    if !seq_ok || !hold_ok || !inner.waiters.is_empty() {
+                        return Err(coded("unstuck_observation_stale"));
+                    }
                 }
                 let q = s.pending_interactive.make_mut();
                 q.retain(|e| e.source != source);
@@ -8360,6 +8455,7 @@ impl Host {
                             rule_id: rule_id.to_owned(),
                             workload_epoch: counters.workload_epoch,
                             attach_input_seq: counters.attach_input_seq,
+                            expected_screen_seq,
                         },
                     ))
                 } else {
@@ -8381,11 +8477,30 @@ impl Host {
                 }
                 inner.prune_tracking();
             },
-        )?;
-        self.publish_acp_queue_snapshot();
-        self.notify_waiters();
-        self.wake.notify_one();
-        Ok(())
+        );
+        match res {
+            Ok(Some(_)) => {
+                self.publish_acp_queue_snapshot();
+                self.notify_waiters();
+                self.wake.notify_one();
+                EnqueueUnstuckOutcome::Queued
+            }
+            Ok(None) => {
+                self.publish_acp_queue_snapshot();
+                self.notify_waiters();
+                self.wake.notify_one();
+                EnqueueUnstuckOutcome::Deduplicated
+            }
+            Err(err)
+                if matches!(
+                    err.code(),
+                    "state_sync_unknown" | "state_unreadable" | "state_update_unknown"
+                ) =>
+            {
+                EnqueueUnstuckOutcome::Uncertain
+            }
+            Err(_) => EnqueueUnstuckOutcome::Refused,
+        }
     }
 
     /// `HS-WAKE-009`: removes every queued `unstuck:*` item that no longer
@@ -8441,18 +8556,20 @@ impl Host {
                         .as_ref()
                         .is_some_and(|(id, rev)| *id == i.id && *rev == i.rev)
                         || active_claim.is_some_and(|claim| {
-                            claim.kind == ClaimKind::Acp
-                                && claim
-                                    .items
-                                    .iter()
-                                    .any(|(id, rev)| *id == i.id && *rev == i.rev)
+                            claim
+                                .items
+                                .iter()
+                                .any(|(id, rev)| *id == i.id && *rev == i.rev)
                         });
                     !stale.contains(&i.id) || protected
                 });
                 Ok(())
             },
             |inner, _| {
-                inner.unstuck_bindings.retain(|id, _| !stale.contains(id));
+                inner.unstuck_bindings.retain(|id, _| {
+                    !stale.contains(id)
+                        || inner.state.pending_interactive.iter().any(|i| i.id == *id)
+                });
             },
         );
         items.into_iter().filter(|i| !stale.contains(&i.id)).collect()
@@ -8667,6 +8784,15 @@ impl Host {
         if consumer.is_some() && offer.delivery.items.len() != 1 {
             return WaitClaim::Refused("host_unsupported_single_item_offer");
         }
+        // Revalidate every sequence-bound `unstuck:*` item right before
+        // installing `active_claim` in case PTY output arrived during offer
+        // encoding (`R1 P1-9`).
+        if offer.delivery.items.iter().any(|item| {
+            item.source.starts_with(UNSTUCK_SOURCE_PREFIX)
+                && inner.unstuck_binding_current(&item.id).is_none()
+        }) {
+            return WaitClaim::None;
+        }
         let Some(token) = inner.next_claim_token() else {
             return WaitClaim::Exhausted;
         };
@@ -8703,6 +8829,45 @@ impl Host {
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn claim_for_wait_with_burst(&self, bypass_burst: bool) -> WaitClaim {
         self.claim_for_wait_ex(ClaimKind::Wait, bypass_burst, None, 0, None)
+    }
+
+    /// Revalidates active claim ownership and any sequence-bound `unstuck:*`
+    /// observation bindings right before the Tier-1 socket write so an offer
+    /// invalidated after `claim_for_wait_ex` is never delivered (`R1 P1-9`).
+    pub(crate) fn validate_wait_offer_handoff(
+        &self,
+        token: &DeliveryClaimToken,
+        items: &[InteractiveQueueItem],
+    ) -> bool {
+        let inner = self.lock();
+        if !inner
+            .active_claim
+            .as_ref()
+            .is_some_and(|c| c.token == token.0 && !c.revoked)
+        {
+            return false;
+        }
+        items.iter().all(|item| {
+            !item.source.starts_with(UNSTUCK_SOURCE_PREFIX)
+                || inner.unstuck_binding_current(&item.id).is_some()
+        })
+    }
+
+    /// Prunes any unbound/stale `unstuck:*` items that are not actively claimed.
+    pub(crate) fn drop_stale_unbound_unstuck_now(&self) {
+        let items: Vec<InteractiveQueueItem> = {
+            let inner = self.lock();
+            inner
+                .state
+                .pending_interactive
+                .iter()
+                .filter(|i| i.source.starts_with(UNSTUCK_SOURCE_PREFIX))
+                .cloned()
+                .collect()
+        };
+        if !items.is_empty() {
+            self.drop_unbound_stale_unstuck_items(&items);
+        }
     }
 
     pub(crate) fn claim_for_wait_with_options(
@@ -9011,18 +9176,20 @@ impl Host {
                         .as_ref()
                         .is_some_and(|(id, rev)| *id == i.id && *rev == i.rev)
                         || active_claim.is_some_and(|claim| {
-                            claim.kind == ClaimKind::Acp
-                                && claim
-                                    .items
-                                    .iter()
-                                    .any(|(id, rev)| *id == i.id && *rev == i.rev)
+                            claim
+                                .items
+                                .iter()
+                                .any(|(id, rev)| *id == i.id && *rev == i.rev)
                         });
                     !stale.contains(&i.id) || protected
                 });
                 Ok(())
             },
             |inner, _| {
-                inner.unstuck_bindings.retain(|id, _| !stale.contains(id));
+                inner.unstuck_bindings.retain(|id, _| {
+                    !stale.contains(id)
+                        || inner.state.pending_interactive.iter().any(|i| i.id == *id)
+                });
             },
         );
     }
@@ -9087,6 +9254,8 @@ impl Host {
             })
             && ((!inner.safety_poisoned && !is_acp_backend)
                 || !item.source.starts_with(UNSTUCK_SOURCE_PREFIX))
+            && (!item.source.starts_with(UNSTUCK_SOURCE_PREFIX)
+                || inner.unstuck_binding_current(&item.id).is_some())
     }
 
     fn has_tier1_wait_eligible_items(inner: &Inner, s: &State) -> bool {
@@ -9120,6 +9289,19 @@ impl Host {
             return self.flush_acp(acp).await;
         }
         if self.has_waiters() {
+            let stale_unstuck: Vec<InteractiveQueueItem> = {
+                let inner = self.lock();
+                inner
+                    .state
+                    .pending_interactive
+                    .iter()
+                    .filter(|i| i.source.starts_with(UNSTUCK_SOURCE_PREFIX))
+                    .cloned()
+                    .collect()
+            };
+            if !stale_unstuck.is_empty() {
+                self.drop_unbound_stale_unstuck_items(&stale_unstuck);
+            }
             self.notify_waiters();
             return Ok(false);
         }
@@ -9170,8 +9352,15 @@ impl Host {
         };
         let (screen, seq) = session.capture_screen_with_seq();
         let output_seq = Some(seq);
-        let (ready, reason) = unstuck::is_input_ready(&screen);
+        let harness = self.harness();
+        let is_agy = unstuck::harness_matches("agy", &harness);
         let screen_stable = self.note_unstuck_screen(&screen, output_seq, None, counters);
+        let mut readiness = unstuck::classify_screen_for_harness(&screen, is_agy)
+            .apply_host_gates(&harness, screen_stable, output_seq.is_some());
+        if readiness.requires_quiescence && self.screen_has_protected_prompt(&harness, &screen) {
+            readiness = unstuck::ScreenReadiness::not_ready("agent_generating");
+        }
+        let (ready, reason) = (readiness.ready, readiness.reason);
         {
             let mut inner = self.lock();
             if inner.unstuck_counters() == counters {
@@ -9494,9 +9683,11 @@ impl Host {
             self.cfg.io_timeout
         };
 
-        // Phase 1: bracketed paste text (epoch-serialized + writer-completion confirmed).
+        // Phase 1: bracketed paste text (epoch-serialized + writer-completion confirmed;
+        // completed-step exempted pastes also bind `expected_screen_seq` atomically at write time).
+        let paste_screen_seq = readiness.requires_quiescence.then_some(seq);
         let paste_res = session
-            .paste_text(&combined, paste_epoch, write_timeout)
+            .paste_text_guarded(&combined, paste_epoch, paste_screen_seq, write_timeout)
             .await;
         let settle = match paste_res {
             Ok(PasteOutcome::Pasted { settle }) => settle,
@@ -9566,14 +9757,35 @@ impl Host {
         }
 
         // Phase 2 gate: revalidate claim, guards, waiters, attach input,
-        // child authority, item revisions, and workload epoch right before
-        // submitting Enter, and flip the pre-reserved `"pasted"` marker in-place
-        // to `"submit"` (identical 6-byte wire width, zero state growth) BEFORE
-        // sending Enter so a crash before Phase 3 cannot blindly replay.
+        // child authority, item revisions, workload epoch, and (for
+        // completed-step exempted pastes, `R2 P1-7`) post-settle screen
+        // classification / protected prompts right before submitting Enter,
+        // flipping the pre-reserved `"pasted"` marker in-place to `"submit"`
+        // (identical 6-byte wire width, zero state growth) BEFORE sending
+        // Enter so a crash before Phase 3 cannot blindly replay.
+        let (phase2_screen_ok, phase2_screen_seq) = if readiness.requires_quiescence {
+            let (p2_screen, p2_seq) = session.capture_screen_with_seq();
+            let p2_class = unstuck::classify_screen_for_harness(&p2_screen, is_agy);
+            let p2_protected = self.screen_has_protected_prompt(&harness, &p2_screen);
+            let p2_draft_ok = match p2_class.reason {
+                "input_empty" => true,
+                "user_typing" | "user_typing_multiline" => {
+                    unstuck::screen_draft_matches_paste(&p2_screen, &combined)
+                }
+                _ => false,
+            };
+            let ok = !p2_protected && p2_draft_ok;
+            (ok, Some(p2_seq))
+        } else {
+            (true, None)
+        };
         let commit_res = self.commit(|inner, s| {
             let now = Instant::now();
             let ok = !self.is_shutting_down()
                 && !inner.poisoned
+                && phase2_screen_ok
+                && phase2_screen_seq
+                    .is_none_or(|p2_seq| session.current_screen_seq() == p2_seq)
                 && inner.active_claim.as_ref().is_some_and(|c| {
                     c.token == token
                         && !c.revoked
@@ -9594,7 +9806,7 @@ impl Host {
                     .all(|(id, rev)| inner.item_revs.get(id).copied() == Some(*rev))
                 && claimed_items.iter().all(|i| {
                     !i.source.starts_with(UNSTUCK_SOURCE_PREFIX)
-                        || inner.unstuck_binding_current(&i.id).is_some()
+                        || inner.unstuck_binding_valid_for_phase2(&i.id)
                 })
                 && !claimed_revs.iter().any(|(id, rev)| {
                     s.pending_interactive
@@ -9655,8 +9867,11 @@ impl Host {
             }
         };
 
-        // Phase 2: submit Enter (write_gate epoch-serialized + writer-completion confirmed).
-        let enter_res = session.submit_enter(enter_epoch, write_timeout).await;
+        // Phase 2: submit Enter (write_gate epoch-serialized + writer-completion
+        // confirmed; completed-step pastes also bind `phase2_screen_seq`).
+        let enter_res = session
+            .submit_enter_guarded(enter_epoch, phase2_screen_seq, write_timeout)
+            .await;
         if let Err(err) = enter_res {
             let definitely_unsent = matches!(
                 err.code(),
@@ -12370,6 +12585,7 @@ impl Host {
                 return Err(coded("wake_hook_not_found"));
             }
             inner.hook_gen.remove(id);
+            inner.deferred_hook_events.remove(id);
             Ok(())
         })
     }
@@ -12381,6 +12597,7 @@ impl Host {
             self.check_external(s, true)?;
             s.wake_hooks = GoSlice::default();
             inner.hook_gen.clear();
+            inner.deferred_hook_events.clear();
             Ok(())
         })
     }
@@ -13189,6 +13406,7 @@ impl Host {
                         self.notify_waiters();
                         self.wake.notify_one();
                         self.try_dispatch_deferred_goal_stalled();
+                        self.try_dispatch_deferred_hook_events(None);
                         return Ok(());
                     }
                     drop(lifecycle);
@@ -13434,6 +13652,7 @@ impl Host {
             self.notify_waiters();
             self.wake.notify_one();
             self.try_dispatch_deferred_goal_stalled();
+            self.try_dispatch_deferred_hook_events(None);
             return Ok(());
         }
         let _lifecycle = self.mode_freeze_lock.lock().await;
@@ -13472,6 +13691,7 @@ impl Host {
         self.notify_waiters();
         self.wake.notify_one();
         self.try_dispatch_deferred_goal_stalled();
+        self.try_dispatch_deferred_hook_events(None);
         Ok(())
     }
 
@@ -13609,6 +13829,88 @@ impl Host {
         let _ = self.fire_event_on(arc.as_ref(), event, trigger_key, detail);
     }
 
+    fn try_dispatch_deferred_hook_events(&self, only_hook_id: Option<&str>) {
+        let Some(arc) = self.self_ref.upgrade() else {
+            return;
+        };
+        let to_spawn: Vec<(WakeHook, u64, u64, DeferredHookEvent)> = {
+            let mut inner = self.lock();
+            if inner.state.frozen || check_not_stopped(&inner.state).is_err() {
+                return;
+            }
+            let feats = features(&inner.state);
+            let candidate_ids: Vec<String> = match only_hook_id {
+                Some(id) => {
+                    if inner.deferred_hook_events.contains_key(id) {
+                        vec![id.to_owned()]
+                    } else {
+                        Vec::new()
+                    }
+                }
+                None => inner.deferred_hook_events.keys().cloned().collect(),
+            };
+            let mut out = Vec::new();
+            for id in candidate_ids {
+                if inner.hooks_inflight.contains_key(&id) {
+                    continue;
+                }
+                let cur_gen = inner.hook_gen.get(&id).copied().unwrap_or(0);
+                let Some(live_hook) = inner.state.wake_hooks.iter().find(|h| h.id == id).cloned()
+                else {
+                    inner.deferred_hook_events.remove(&id);
+                    continue;
+                };
+                while let Some(ev) = inner
+                    .deferred_hook_events
+                    .get_mut(&id)
+                    .and_then(VecDeque::pop_front)
+                {
+                    if ev.generation != cur_gen {
+                        continue;
+                    }
+                    let bit = event_bit(&ev.event);
+                    let fp = util::trigger_fingerprint(&ev.key);
+                    if bit != 0
+                        && core::evaluate_wake_hook(
+                            hook_state(&live_hook),
+                            bit,
+                            fp,
+                            inner.state.frozen,
+                            feats.wake_hooks,
+                        ) == WakeDecision::Fire
+                        && let Some(tok) =
+                            inner.reserve_hook_inflight(&live_hook.id, &ev.event, &ev.key)
+                    {
+                        out.push((live_hook.clone(), cur_gen, tok, ev));
+                        break;
+                    }
+                }
+                if inner
+                    .deferred_hook_events
+                    .get(&id)
+                    .is_some_and(VecDeque::is_empty)
+                {
+                    inner.deferred_hook_events.remove(&id);
+                }
+            }
+            out
+        };
+        for (hook, generation, inflight_tok, ev) in to_spawn {
+            let host = arc.clone();
+            tokio::spawn(async move {
+                host.deliver_hook(
+                    hook,
+                    generation,
+                    inflight_tok,
+                    &ev.event,
+                    &ev.key,
+                    &ev.detail,
+                )
+                .await;
+            });
+        }
+    }
+
     fn fire_event_on(
         &self,
         arc: Option<&Arc<Host>>,
@@ -13648,10 +13950,45 @@ impl Host {
                 {
                     continue;
                 }
-                let Some(inflight_tok) = self
-                    .lock()
-                    .reserve_hook_inflight(&hook.id, event, key)
-                else {
+                let (reserved, overflow_log) = {
+                    let mut inner = self.lock();
+                    if inner.hook_gen.get(&hook.id).copied().unwrap_or(0) != generation {
+                        (None, None)
+                    } else if let Some(tok) = inner.reserve_hook_inflight(&hook.id, event, key) {
+                        (Some(tok), None)
+                    } else {
+                        let mut overflow = None;
+                        if key.ends_with(":exhausted") {
+                            let q = inner
+                                .deferred_hook_events
+                                .entry(hook.id.clone())
+                                .or_default();
+                            let dup = q.iter().any(|e| {
+                                e.generation == generation && e.event == event && e.key == key
+                            });
+                            if !dup {
+                                if q.len() < MAX_DEFERRED_HOOK_EVENTS {
+                                    q.push_back(DeferredHookEvent {
+                                        generation,
+                                        event: event.to_owned(),
+                                        key: key.to_owned(),
+                                        detail: detail.to_owned(),
+                                    });
+                                } else {
+                                    overflow = Some(format!(
+                                        "hook event=deferred_exhaustion_overflow id={} event={} key={}",
+                                        hook.id, event, key
+                                    ));
+                                }
+                            }
+                        }
+                        (None, overflow)
+                    }
+                };
+                if let Some(msg) = overflow_log {
+                    self.append_host_log(&msg);
+                }
+                let Some(inflight_tok) = reserved else {
                     continue;
                 };
                 spawned += 1;
@@ -13918,7 +14255,7 @@ impl Host {
         }
         // Centralized single-release ownership cleanup + deferred `goal_stalled`
         // retry across EVERY settlement and cancellation path (`HS-RSHELL-020`).
-        let retry_deferred_stalled = {
+        let (retry_deferred_stalled, has_deferred_hook) = {
             let mut inner = self.lock();
             inner.release_hook_inflight(&hook.id, inflight_tok);
             if is_starvation && inner.starvation_escalation_inflight.as_deref() == Some(key) {
@@ -13945,12 +14282,17 @@ impl Host {
                     });
                 }
             }
-            inner.deferred_goal_stalled.is_some()
-                && !inner.state.frozen
-                && check_not_stopped(&inner.state).is_ok()
+            let can_dispatch = !inner.state.frozen && check_not_stopped(&inner.state).is_ok();
+            (
+                can_dispatch && inner.deferred_goal_stalled.is_some(),
+                can_dispatch && inner.deferred_hook_events.contains_key(&hook.id),
+            )
         };
         if retry_deferred_stalled {
             self.try_dispatch_deferred_goal_stalled();
+        }
+        if has_deferred_hook {
+            self.try_dispatch_deferred_hook_events(Some(&hook.id));
         }
     }
 
@@ -14869,21 +15211,32 @@ impl Host {
                     },
                     Interactive::Acp(_) => (String::new(), None, None),
                 };
-                let (ready, reason) = unstuck::is_input_ready(&screen);
+                let harness = self.harness();
+                let is_agy = unstuck::harness_matches("agy", &harness);
                 let screen_stable =
                     self.note_unstuck_screen(&screen, output_seq, pane_id.as_deref(), counters);
+                let readiness = unstuck::classify_screen_for_harness(&screen, is_agy)
+                    .apply_host_gates(&harness, screen_stable, output_seq.is_some());
+                let protected_screen = readiness.requires_quiescence
+                    && self.screen_has_protected_prompt(&harness, &screen);
+                let (ready, reason) = (readiness.ready && !protected_screen, readiness.reason);
                 {
                     let mut inner = self.lock();
                     if inner.unstuck_counters() == counters {
                         inner.last_prompt = Some(PromptObservation {
                             ready,
-                            reason: reason.to_owned(),
+                            reason: if protected_screen {
+                                "agent_generating".to_owned()
+                            } else {
+                                reason.to_owned()
+                            },
                         });
                     }
                 }
                 // A notify-only prompt still on screen keeps Sanctuary's
                 // `blocked` status even when the pane otherwise looks ready.
-                let notify_visible = ready && self.notify_rule_visible(&screen, reason);
+                let notify_visible =
+                    protected_screen || (ready && self.notify_rule_visible(&screen, reason));
                 let (run_heuristics, wake_pending) = self
                     .commit(|inner, s| {
                         // A newer child OSC 7501 report, attach edit, or
@@ -14893,6 +15246,15 @@ impl Host {
                             || inner.program_status_from_child
                             || inner.unstuck_counters() != counters
                         {
+                            return Ok((false, false));
+                        }
+                        let seq_unchanged = match (&interactive, output_seq) {
+                            (Interactive::Native(sess), Some(seq)) => {
+                                sess.current_screen_seq() == seq
+                            }
+                            _ => output_seq.is_none(),
+                        };
+                        if readiness.requires_quiescence && !seq_unchanged {
                             return Ok((false, false));
                         }
                         // While a Tier-2 bracketed paste is settling on an
@@ -14919,7 +15281,11 @@ impl Host {
                             // monotonic output sequence (proving zero intervening
                             // output, unavailable on tmux) AND a stable non-notify
                             // screen with open delivery guards.
-                            if output_seq.is_some() && screen_stable && !notify_visible {
+                            if output_seq.is_some()
+                                && seq_unchanged
+                                && screen_stable
+                                && !notify_visible
+                            {
                                 core::heal_busy_to_idle(g)
                             } else {
                                 Ok(g)
@@ -14962,17 +15328,23 @@ impl Host {
                     // HS-WAKE-009: inject only into a modal or an empty prompt
                     // that is unchanged since the previous tick; raw text with
                     // no prompt marker (`no_prompt_found`) is notify-only.
-                    let allow_inject = match reason {
-                        "modal_menu" | "input_empty" => screen_stable,
-                        _ => false,
+                    let allow_inject = if protected_screen {
+                        false
+                    } else {
+                        match reason {
+                            "modal_menu" | "input_empty" => screen_stable,
+                            _ => false,
+                        }
                     };
                     self.run_unstuck_pane(
                         &interactive,
                         pane_id.as_deref(),
                         &screen,
-                        reason,
+                        readiness,
                         allow_inject,
+                        true,
                         screen_stable,
+                        output_seq,
                         counters,
                     )
                     .await;
@@ -15652,6 +16024,26 @@ impl Host {
         }
     }
 
+    /// True when any built-in or active workspace-trust, full-screen
+    /// deterministic content-safety, or active permission/confirmation notify
+    /// dialog is visible on `screen`, vetoing completed-step readiness for
+    /// Tier-2 delivery, Phase-2 Enter, and self-healing (`P1-7`, `R3 P1-2`).
+    fn screen_has_protected_prompt(&self, harness: &str, screen: &str) -> bool {
+        if unstuck::builtin_trust_visible(harness, screen)
+            || unstuck::builtin_safety_visible(harness, screen)
+        {
+            return true;
+        }
+        let err_win = unstuck::screen_error_window(screen);
+        let status_win = unstuck::active_status_window(screen);
+        let modal_win = unstuck::modal_tail_window(screen);
+        let engine = lock(&self.unstuck);
+        engine.trust_visible(harness, screen)
+            || engine.safety_visible(harness, &err_win)
+            || engine.has_matching_notify_rule(harness, &status_win, false)
+            || engine.has_matching_notify_rule(harness, &modal_win, true)
+    }
+
     /// Side-effect free: whether a notify-only rule still matches the window
     /// `run_unstuck` scans for this screen, or a notify-only workspace-trust
     /// rule matches anywhere on the full screen (`HS-WAKE-007`); cooldown and
@@ -15771,43 +16163,70 @@ impl Host {
             },
             Interactive::Acp(_) => return,
         };
+        let harness = self.harness();
+        let is_agy = unstuck::harness_matches("agy", &harness);
         let stable = self.note_unstuck_screen(&screen, output_seq, pane_id.as_deref(), counters);
-        let (ready, reason) = unstuck::is_input_ready(&screen);
+        let readiness = unstuck::classify_screen_for_harness(&screen, is_agy)
+            .apply_host_gates(&harness, stable, output_seq.is_some());
+        let protected_screen = readiness.requires_quiescence
+            && self.screen_has_protected_prompt(&harness, &screen);
+        let (ready, reason) = (readiness.ready && !protected_screen, readiness.reason);
         {
             let mut inner = self.lock();
             if inner.unstuck_counters() == counters {
                 inner.last_prompt = Some(PromptObservation {
                     ready,
-                    reason: reason.to_owned(),
+                    reason: if protected_screen {
+                        "agent_generating".to_owned()
+                    } else {
+                        reason.to_owned()
+                    },
                 });
             }
         }
         let allow_inject = osc_allow_inject(state, reason, stable);
+        let survey_osc_ok = matches!(
+            state,
+            Osc7501State::Blocked | Osc7501State::Done | Osc7501State::Idle
+        ) && readiness.survey_modal_only;
         self.run_unstuck_pane(
             interactive,
             pane_id.as_deref(),
             &screen,
-            reason,
+            readiness,
             allow_inject,
+            survey_osc_ok,
             stable,
+            output_seq,
             counters,
         )
         .await;
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn revoke_if_healthy(
         &self,
         harness: &str,
+        screen: &str,
         window: &str,
-        reason: &str,
+        readiness: &unstuck::ScreenReadiness,
+        output_seq: Option<u64>,
         screen_stable: bool,
         counters: UnstuckCounters,
     ) -> bool {
         let mut inner = self.lock();
+        // Revalidate the live native PTY screen version INSIDE `host.lock()`
+        // (`R2 P1-1`) so an output-only redraw cannot race quarantine revocation.
+        let seq_ok = match (inner.interactive.as_ref(), output_seq) {
+            (Some(Interactive::Native(s)), Some(seq)) => s.current_screen_seq() == seq,
+            (_, Some(_)) => false,
+            (_, None) => !readiness.requires_quiescence,
+        };
         if !inner.safety_poisoned
             || !inner.safety_seen_busy_since_quarantine
             || !screen_stable
-            || reason != "input_empty"
+            || !seq_ok
+            || readiness.reason != "input_empty"
             || !inner.unstuck_admitted(counters)
         {
             return false;
@@ -15823,8 +16242,24 @@ impl Host {
             return false;
         }
         let mut engine = lock(&self.unstuck);
-        if engine.safety_visible(harness, window) {
+        let full_safety_win = unstuck::screen_error_window(screen);
+        let safety_still_visible = engine.safety_visible(harness, window)
+            || unstuck::builtin_safety_visible(harness, screen)
+            || engine.safety_visible(harness, &full_safety_win);
+        if safety_still_visible {
             inner.safety_seen_busy_since_quarantine = false;
+            return false;
+        }
+        if readiness.requires_quiescence
+            && (unstuck::builtin_trust_visible(harness, screen)
+                || engine.trust_visible(harness, screen))
+        {
+            return false;
+        }
+        // Final sequence check right before mutating quarantine state.
+        if let (Some(Interactive::Native(s)), Some(seq)) = (inner.interactive.as_ref(), output_seq)
+            && s.current_screen_seq() != seq
+        {
             return false;
         }
         inner.safety_poisoned = false;
@@ -15847,18 +16282,28 @@ impl Host {
         &self,
         interactive: &Interactive,
         screen: &str,
-        reason: &str,
+        reason: &'static str,
         allow_inject: bool,
         screen_stable: bool,
         counters: UnstuckCounters,
     ) {
+        let readiness = unstuck::ScreenReadiness {
+            ready: reason == "input_empty",
+            reason,
+            requires_quiescence: false,
+            is_agy_survey_modal: false,
+            survey_modal_only: false,
+            survey_matched_text: None,
+        };
         self.run_unstuck_pane(
             interactive,
             None,
             screen,
-            reason,
+            readiness,
             allow_inject,
+            false,
             screen_stable,
+            None,
             counters,
         )
         .await;
@@ -15870,11 +16315,14 @@ impl Host {
         interactive: &Interactive,
         pane_id: Option<&str>,
         screen: &str,
-        reason: &str,
+        readiness: unstuck::ScreenReadiness,
         allow_inject: bool,
+        survey_osc_ok: bool,
         screen_stable: bool,
+        output_seq: Option<u64>,
         counters: UnstuckCounters,
     ) {
+        let reason = readiness.reason;
         let window = unstuck_window(screen, reason);
         let (text, only_modal) = window.as_ref().map_or(("", true), |(text, modal)| (text.as_str(), *modal));
         let harness = self.harness();
@@ -15885,13 +16333,21 @@ impl Host {
             modal_error = unstuck::modal_error_window(screen);
             &modal_error
         };
-        if self.revoke_if_healthy(&harness, safety_window, reason, screen_stable, counters) {
+        if self.revoke_if_healthy(
+            &harness,
+            screen,
+            safety_window,
+            &readiness,
+            output_seq,
+            screen_stable,
+            counters,
+        ) {
             let _ = self.retry_unquarantine().await;
         }
         if window.is_none() {
             return;
         }
-        let (found, notify_visible, effective_allow_inject) = {
+        let (found_res, notify_visible, effective_allow_inject, effective_allow_survey_inject) = {
             // Lock order: host state, then engine (as in `flush_interactive`).
             let mut inner = self.lock();
             if !inner.unstuck_admitted(counters) || !features(&inner.state).auto_unstuck {
@@ -15899,33 +16355,88 @@ impl Host {
             }
             let mut engine = lock(&self.unstuck);
             let safety_visible = engine.safety_visible(&harness, safety_window);
+            let full_safety_win = unstuck::screen_error_window(screen);
+            let full_safety_visible = safety_visible
+                || unstuck::builtin_safety_visible(&harness, screen)
+                || engine.safety_visible(&harness, &full_safety_win);
+            let immutable_trust_visible = unstuck::builtin_trust_visible(&harness, screen)
+                || engine.trust_visible(&harness, screen);
+            let draft_or_approval_hold = matches!(
+                inner.state.input_state,
+                Some(WireInputState::Draft | WireInputState::Approval)
+            );
             let done = inner.program_status.as_ref()
                 .is_some_and(|p| p.state == sanctuary_wire::Osc7501State::Done);
-            let effective_allow_inject = allow_inject && !safety_visible
-                && self.pty_delivery_allowed(&inner, Instant::now());
+            let pty_ok = self.pty_delivery_allowed(&inner, Instant::now());
+            let no_waiters = inner.waiters.is_empty();
+            let live_seq_unchanged = match (interactive, output_seq) {
+                (Interactive::Native(s), Some(seq)) => s.current_screen_seq() == seq,
+                _ => false,
+            };
+            let require_live_seq = readiness.requires_quiescence;
+            let effective_allow_inject = allow_inject
+                && !safety_visible
+                && (!require_live_seq
+                    || (live_seq_unchanged
+                        && !full_safety_visible
+                        && !immutable_trust_visible
+                        && !draft_or_approval_hold
+                        && no_waiters))
+                && pty_ok;
+            let effective_allow_survey_inject = survey_osc_ok
+                && reason == "modal_menu"
+                && readiness.is_agy_survey_modal
+                && readiness.survey_modal_only
+                && unstuck::harness_matches("agy", &harness)
+                && screen_stable
+                && live_seq_unchanged
+                && !full_safety_visible
+                && !immutable_trust_visible
+                && !draft_or_approval_hold
+                && no_waiters
+                && pty_ok
+                && !inner.safety_poisoned;
+            let effective_safety_window = if screen_stable && !done {
+                if readiness.requires_quiescence && full_safety_visible {
+                    full_safety_win.as_str()
+                } else {
+                    safety_window
+                }
+            } else {
+                ""
+            };
             let scan = unstuck::Scan {
                 window: text,
-                safety_window: if screen_stable && !done { safety_window } else { "" },
+                safety_window: effective_safety_window,
                 trust_screen: Some(screen),
                 only_modal,
                 allow_inject: effective_allow_inject && !inner.safety_poisoned,
+                is_modal_menu: reason == "modal_menu",
+                is_agy_survey_modal: readiness.is_agy_survey_modal,
+                survey_modal_only: readiness.survey_modal_only,
+                allow_agy_survey_inject: effective_allow_survey_inject,
+                survey_matched_text: readiness.survey_matched_text.as_deref(),
             };
-            let found = engine.evaluate_screen(&harness, scan, true, Instant::now());
-            let visible = found.is_none()
-                && (safety_visible || engine.has_matching_notify_rule(&harness, text, only_modal)
+            let found_res = engine.evaluate_screen_reserving(&harness, scan, true, Instant::now());
+            let visible = found_res.is_none()
+                && (full_safety_visible
+                    || engine.has_matching_notify_rule(&harness, text, only_modal)
                     || engine.trust_visible(&harness, screen));
-            if safety_visible && inner.safety_poisoned {
+            if full_safety_visible && inner.safety_poisoned {
                 inner.safety_seen_busy_since_quarantine = false;
             }
-            if found.as_ref().is_some_and(|m| m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID) {
+            if found_res
+                .as_ref()
+                .is_some_and(|(m, _)| m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID)
+            {
                 inner.safety_poisoned = true;
                 inner.safety_seen_busy_since_quarantine = false;
                 inner.unquarantine_pending = false;
                 inner.quarantine_pending = true;
             }
-            (found, visible, effective_allow_inject)
+            (found_res, visible, effective_allow_inject, effective_allow_survey_inject)
         };
-        let Some(m) = found else {
+        let Some((m, retry_undo)) = found_res else {
             // A notify-only prompt that is merely rate-limited (cooldown) or
             // exhausted is still blocking the agent: keep `blocked` until the
             // prompt leaves the screen.
@@ -15943,59 +16454,201 @@ impl Host {
             }
             return;
         };
-        if effective_allow_inject && !m.exhausted && unstuck::is_input_injecting(&m.action) {
-            let dispatched = match m.action.as_str() {
+        let dispatch_allowed = if m.is_builtin_survey {
+            effective_allow_survey_inject
+        } else {
+            effective_allow_inject
+        };
+        if dispatch_allowed && !m.exhausted && unstuck::is_input_injecting(&m.action) {
+            let bind_seq = m.is_builtin_survey || readiness.requires_quiescence;
+            enum DispatchOutcome {
+                Sent,
+                DefiniteNotSent,
+                Uncertain,
+            }
+            let outcome = match m.action.as_str() {
                 unstuck::ACTION_KEYS => match interactive {
                     Interactive::Native(s) => {
-                        // Recheck and write under the host lock: the write
-                        // only queues bytes for the PTY writer thread, guarded
-                        // by `input_epoch` and excluded while a Tier-2 claim owns
-                        // the prompt.
-                        let inner = self.lock();
-                        let admitted = inner.active_claim.is_none()
-                            && inner.unstuck_injection_admitted(counters)
-                            && self.pty_delivery_allowed(&inner, Instant::now());
-                        if admitted {
-                            let _ = s.send_keys_guarded(&m.payload, s.current_input_epoch());
+                        // Reserve exclusive `ClaimKind::Unstuck` ownership AND
+                        // enqueue the guarded PTY write synchronously under
+                        // `host.lock()` (`R2 P1-5`), then await confirmation
+                        // outside the lock under `LocalClaimGuard`.
+                        let queued_write = {
+                            let mut inner = self.lock();
+                            let seq_unchanged = !bind_seq
+                                || output_seq.is_some_and(|seq| s.current_screen_seq() == seq);
+                            let hold_ok = !bind_seq
+                                || !matches!(
+                                    inner.state.input_state,
+                                    Some(WireInputState::Draft | WireInputState::Approval)
+                                );
+                            let waiters_ok = !bind_seq || inner.waiters.is_empty();
+                            let admitted = seq_unchanged
+                                && hold_ok
+                                && waiters_ok
+                                && inner.active_claim.is_none()
+                                && inner.unstuck_injection_admitted(counters)
+                                && self.pty_delivery_allowed(&inner, Instant::now());
+                            if !admitted {
+                                None
+                            } else if let Some(token) = inner.next_claim_token() {
+                                let input_epoch = s.current_input_epoch();
+                                let expected_screen_seq =
+                                    bind_seq.then_some(output_seq).flatten();
+                                match s.enqueue_keys_confirmed_guarded(
+                                    &m.payload,
+                                    input_epoch,
+                                    expected_screen_seq,
+                                ) {
+                                    Ok(Some(rx)) => {
+                                        inner.active_claim = Some(ActiveDeliveryClaim {
+                                            token: token.0,
+                                            kind: ClaimKind::Unstuck,
+                                            items: Vec::new(),
+                                            consumer_id: None,
+                                            delivery_id: None,
+                                            workload_epoch: inner.workload_epoch,
+                                            attach_input_seq: inner.attach_input_seq,
+                                            program_status_seq: inner.program_status_seq,
+                                            revoked: false,
+                                        });
+                                        Some(Ok((token, rx)))
+                                    }
+                                    Ok(None) => None,
+                                    Err(err) => Some(Err(err)),
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        match queued_write {
+                            Some(Ok((token, rx))) => {
+                                // Cancellation safety (`R3 P1-6`): if this future is
+                                // dropped before confirmation settles, revoke unissued
+                                // bytes via `bump_input_epoch()` BEFORE `_claim_guard`
+                                // releases `ClaimKind::Unstuck` (reverse drop order).
+                                struct CancelRevokeGuard<'a>(&'a crate::pty::NativeSession, bool);
+                                impl Drop for CancelRevokeGuard<'_> {
+                                    fn drop(&mut self) {
+                                        if !self.1 {
+                                            self.0.bump_input_epoch();
+                                        }
+                                    }
+                                }
+                                let _claim_guard = LocalClaimGuard::new(self, token);
+                                let mut cancel_revoke = CancelRevokeGuard(s, false);
+                                let write_timeout = if self.cfg.io_timeout.is_zero() {
+                                    Duration::from_secs(2)
+                                } else {
+                                    self.cfg.io_timeout.min(Duration::from_secs(5))
+                                };
+                                let write_res = s.await_confirmed_write(rx, write_timeout).await;
+                                cancel_revoke.1 = true;
+                                drop(cancel_revoke);
+                                match write_res {
+                                    Ok(()) => DispatchOutcome::Sent,
+                                    Err(err)
+                                        if matches!(
+                                            err.code(),
+                                            "pty_write_cancelled"
+                                                | "pty_write_stalled"
+                                                | "native_session_closed"
+                                        ) =>
+                                    {
+                                        DispatchOutcome::DefiniteNotSent
+                                    }
+                                    Err(_) => DispatchOutcome::Uncertain,
+                                }
+                            }
+                            Some(Err(err))
+                                if matches!(
+                                    err.code(),
+                                    "pty_write_cancelled"
+                                        | "pty_write_stalled"
+                                        | "native_session_closed"
+                                ) =>
+                            {
+                                DispatchOutcome::DefiniteNotSent
+                            }
+                            Some(Err(_)) => DispatchOutcome::Uncertain,
+                            None => DispatchOutcome::DefiniteNotSent,
                         }
-                        admitted
                     }
                     Interactive::Tmux(t) => {
-                        let Some(pane) = pane_id else {
-                            return;
-                        };
-                        if t.has_attached_client().await.unwrap_or(true)
-                            || t.active_pane_id().await.ok().as_deref() != Some(pane)
-                        {
-                            return;
+                        if bind_seq {
+                            DispatchOutcome::DefiniteNotSent
+                        } else if let Some(pane) = pane_id {
+                            if t.has_attached_client().await.unwrap_or(true)
+                                || t.active_pane_id().await.ok().as_deref() != Some(pane)
+                            {
+                                DispatchOutcome::DefiniteNotSent
+                            } else {
+                                let admitted = {
+                                    let inner = self.lock();
+                                    inner.active_claim.is_none()
+                                        && inner.unstuck_injection_admitted(counters)
+                                        && self.pty_delivery_allowed(&inner, Instant::now())
+                                };
+                                if admitted {
+                                    if t.send_keys(pane, &m.payload).await.is_ok() {
+                                        DispatchOutcome::Sent
+                                    } else {
+                                        DispatchOutcome::Uncertain
+                                    }
+                                } else {
+                                    DispatchOutcome::DefiniteNotSent
+                                }
+                            }
+                        } else {
+                            DispatchOutcome::DefiniteNotSent
                         }
-                        let admitted = {
-                            let inner = self.lock();
-                            inner.active_claim.is_none()
-                                && inner.unstuck_injection_admitted(counters)
-                                && self.pty_delivery_allowed(&inner, Instant::now())
-                        };
-                        if admitted {
-                            let _ = t.send_keys(pane, &m.payload).await;
-                        }
-                        admitted
                     }
-                    Interactive::Acp(_) => false,
+                    Interactive::Acp(_) => DispatchOutcome::DefiniteNotSent,
                 },
                 _ => {
-                    let payload = if m.payload.trim().is_empty() {
-                        "continue".to_owned()
+                    let expected_screen_seq = bind_seq.then_some(output_seq).flatten();
+                    let seq_ok = !bind_seq || expected_screen_seq.is_some();
+                    if !seq_ok {
+                        DispatchOutcome::DefiniteNotSent
                     } else {
-                        m.payload.trim_end_matches('\n').to_owned()
-                    };
-                    self.enqueue_unstuck_interactive(&m.rule_id, &payload, counters).is_ok()
+                        let payload = if m.payload.trim().is_empty() {
+                            "continue".to_owned()
+                        } else {
+                            m.payload.trim_end_matches('\n').to_owned()
+                        };
+                        match self.enqueue_unstuck_interactive_bound(
+                            &m.rule_id,
+                            &payload,
+                            counters,
+                            expected_screen_seq,
+                        ) {
+                            EnqueueUnstuckOutcome::Queued => DispatchOutcome::Sent,
+                            EnqueueUnstuckOutcome::Deduplicated
+                            | EnqueueUnstuckOutcome::Refused => {
+                                DispatchOutcome::DefiniteNotSent
+                            }
+                            EnqueueUnstuckOutcome::Uncertain => DispatchOutcome::Uncertain,
+                        }
+                    }
                 }
             };
-            if !dispatched {
-                // The observation went stale (or a guard closed) between the
-                // charge and the dispatch: nothing was typed, so record no
-                // injecting event.
-                return;
+            match outcome {
+                DispatchOutcome::Sent => {
+                    lock(&self.unstuck).commit_attempt_time(&m.rule_id, Instant::now());
+                }
+                DispatchOutcome::DefiniteNotSent => {
+                    // Definite 0 bytes delivered: release provisional retry/cooldown
+                    // charge (`P2-1`) and record no injecting event.
+                    lock(&self.unstuck).rollback_attempt(retry_undo);
+                    return;
+                }
+                DispatchOutcome::Uncertain => {
+                    // Ambiguous/partial write: retain retry charge and stamp
+                    // conservative post-settlement cooldown (`R2 P2-1`) so an
+                    // unchanged screen cannot immediately replay.
+                    lock(&self.unstuck).commit_attempt_time(&m.rule_id, Instant::now());
+                    return;
+                }
             }
         }
         let error = if m.rule_id == unstuck::CONTENT_SAFETY_RULE_ID {
@@ -16056,11 +16709,19 @@ impl Host {
             list.drain(..excess);
             Ok(())
         });
-        let key = format!("unstuck:{}:{}", m.rule_id, m.attempt);
+        let key = if m.exhausted {
+            format!("unstuck:{}:{}:exhausted", m.rule_id, m.attempt)
+        } else {
+            format!("unstuck:{}:{}", m.rule_id, m.attempt)
+        };
         let matched: String = m.matched_text.chars().take(160).collect();
         self.fire_event("unstuck", &key, &format!("rule {} matched: {matched}", m.rule_id));
         if m.exhausted || m.notify_supervisor || m.action == unstuck::ACTION_NOTIFY {
-            let key = format!("intervention:{}:{}", m.rule_id, m.attempt);
+            let key = if m.exhausted {
+                format!("intervention:{}:{}:exhausted", m.rule_id, m.attempt)
+            } else {
+                format!("intervention:{}:{}", m.rule_id, m.attempt)
+            };
             let detail = if let Some(why) = quarantine_error {
                 format!("runtime.json quarantine failed: {why}; run curator up {} --fresh --attach", self.cfg.execution)
             } else {
@@ -16840,6 +17501,700 @@ mod tests {
         let events = host.snapshot().unstuck_events;
         let e = events.first().ok_or("no positive-control event")?;
         assert_eq!((e.rule_id.as_str(), e.action.as_str(), e.attempt), ("codex-update-skip", "keys", 1));
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (DIR-338 P1-10, P2-1, P2-2): (a) write-time `expected_screen_seq`
+    // atomically cancels both `send_keys_confirmed_guarded` and
+    // `paste_text_guarded` when PTY output advances `screen_seq` without moving
+    // `input_epoch` (0 bytes written); (b) definite non-delivery rolls back
+    // provisional retry/cooldown accounting so the next valid dispatch fires at
+    // attempt 1; (c) exhaustion emits distinct trigger keys (`:exhausted`) for
+    // both `unstuck` and `intervention_needed` repeatable WakeHooks without
+    // deduplicating against attempt 3.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dir338_screen_seq_write_guard_retry_rollback_and_exhaustion_keys() -> TestResult {
+        let dir = tempfile::tempdir()?;
+        let (host, session, log) = host_with_child(dir.path(), UPDATE_MODAL).await?;
+        let epoch = session.current_input_epoch();
+        let seq = session.current_screen_seq();
+
+        // (a) Stale `expected_screen_seq` with unchanged `input_epoch` cancels atomically!
+        let err_keys = session
+            .send_keys_confirmed_guarded("0", epoch, Some(seq.wrapping_add(1)), Duration::from_secs(2))
+            .await
+            .err()
+            .ok_or("expected pty_write_cancelled on stale screen_seq for keys")?;
+        assert_eq!(err_keys.code(), "pty_write_cancelled");
+        let err_paste = session
+            .paste_text_guarded("queued", Some(epoch), Some(seq.wrapping_add(1)), Duration::from_secs(2))
+            .await
+            .err()
+            .ok_or("expected pty_write_cancelled on stale screen_seq for paste")?;
+        assert_eq!(err_paste.code(), "pty_write_cancelled");
+        assert!(typed(&log).await?.is_empty(), "stale screen_seq must write 0 bytes");
+
+        // (b) Refused dispatch (active claim present) rolls back provisional retry charge!
+        let interactive = Interactive::Native(session.clone());
+        let screen = session.capture_screen();
+        let counters = host.lock().unstuck_counters();
+        host.lock().active_claim = Some(ActiveDeliveryClaim {
+            token: 99,
+            kind: ClaimKind::Pty,
+            items: Vec::new(),
+            consumer_id: None,
+            delivery_id: None,
+            workload_epoch: 0,
+            attach_input_seq: 0,
+            program_status_seq: 0,
+            revoked: false,
+        });
+        host.run_unstuck(&interactive, &screen, "modal_menu", true, true, counters).await;
+        assert!(typed(&log).await?.is_empty(), "active claim must refuse dispatch");
+        assert!(host.snapshot().unstuck_events.is_empty(), "refused dispatch must record no event");
+        // Release claim -> next call immediately fires attempt 1 (no burned retry or cooldown)!
+        host.lock().active_claim = None;
+        host.run_unstuck(&interactive, &screen, "modal_menu", true, true, counters).await;
+        assert_eq!(typed(&log).await?, b"2\r");
+        let evs = host.snapshot().unstuck_events;
+        assert_eq!(evs.len(), 1);
+        assert_eq!((evs[0].rule_id.as_str(), evs[0].attempt), ("codex-update-skip", 1));
+
+        // (c) Exhaustion delivers BOTH `unstuck` and `intervention_needed` on repeatable hooks
+        // with distinct `:exhausted` trigger keys even after attempt 3 settled on the same
+        // `unstuck` hook (`P2-2`)!
+        let hook_log = dir.path().join("exhaust-hooks.log");
+        for (id, event) in [
+            ("exhaust-unstuck-repeatable", "unstuck"),
+            ("exhaust-interv-repeatable", "intervention_needed"),
+        ] {
+            host.op_hook_add(&Request {
+                op: "hook.add".into(),
+                hook: Some(WakeHook {
+                    id: id.into(),
+                    events: vec![event.into()].into(),
+                    command: format!(
+                        "printf '%s|%s\\n' \"$HALIGWARD_WAKE_EVENT\" \"$HALIGWARD_WAKE_MESSAGE\" >> '{}'",
+                        hook_log.display()
+                    ),
+                    once: false,
+                    ..WakeHook::default()
+                }),
+                ..Request::default()
+            })?;
+        }
+        host.report_unstuck(
+            unstuck::EngineMatch {
+                rule_id: "agy-cli-experience-survey-skip".into(),
+                action: "keys".into(),
+                payload: "0".into(),
+                matched_text: "survey".into(),
+                attempt: 3,
+                notify_supervisor: false,
+                exhausted: false,
+                suggested_action: String::new(),
+                is_builtin_survey: true,
+            },
+            None,
+        );
+        // Wait for attempt 3 to settle (persisting `last_trigger_key = unstuck:...:3`
+        // and releasing `hooks_inflight`) before firing exhaustion, matching real cooldown.
+        let dl1 = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < dl1 {
+            let settled = host.snapshot().wake_hooks.iter().any(|h| {
+                h.id == "exhaust-unstuck-repeatable"
+                    && h.last_trigger_key == "unstuck:agy-cli-experience-survey-skip:3"
+            }) && !host.lock().hooks_inflight.contains_key("exhaust-unstuck-repeatable");
+            if settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            host.snapshot().wake_hooks.iter().any(|h| {
+                h.id == "exhaust-unstuck-repeatable"
+                    && h.last_trigger_key == "unstuck:agy-cli-experience-survey-skip:3"
+            }),
+            "attempt 3 unstuck hook must settle before exhaustion"
+        );
+        host.report_unstuck(
+            unstuck::EngineMatch {
+                rule_id: "agy-cli-experience-survey-skip".into(),
+                action: "notify_supervisor".into(),
+                payload: String::new(),
+                matched_text: "survey".into(),
+                attempt: 3,
+                notify_supervisor: true,
+                exhausted: true,
+                suggested_action: "inspect".into(),
+                is_builtin_survey: false,
+            },
+            None,
+        );
+        // Wait deterministically for BOTH command log lines AND durable
+        // `wake_hooks` settlement before asserting persisted trigger keys (`R2 P2-2`).
+        let dl = Instant::now() + Duration::from_secs(5);
+        let mut lines = Vec::new();
+        while Instant::now() < dl {
+            lines = std::fs::read_to_string(&hook_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let unstuck_n = lines.iter().filter(|l| l.starts_with("unstuck|")).count();
+            let interv_n = lines.iter().filter(|l| l.starts_with("intervention_needed|")).count();
+            let snap = host.snapshot();
+            let settled = snap.wake_hooks.iter().any(|h| {
+                h.id == "exhaust-unstuck-repeatable"
+                    && h.last_trigger_key == "unstuck:agy-cli-experience-survey-skip:3:exhausted"
+            }) && snap.wake_hooks.iter().any(|h| {
+                h.id == "exhaust-interv-repeatable"
+                    && h.last_trigger_key == "intervention:agy-cli-experience-survey-skip:3:exhausted"
+            });
+            if unstuck_n >= 2 && interv_n >= 1 && settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("unstuck|")).count(),
+            2,
+            "exhaustion must not deduplicate against attempt 3 unstuck hook: {lines:?}"
+        );
+        assert_eq!(
+            lines.iter().filter(|l| l.starts_with("intervention_needed|")).count(),
+            1,
+            "exhaustion must fire intervention_needed: {lines:?}"
+        );
+        let snap = host.snapshot();
+        assert!(snap.wake_hooks.iter().any(|h| {
+            h.id == "exhaust-unstuck-repeatable"
+                && h.last_trigger_key == "unstuck:agy-cli-experience-survey-skip:3:exhausted"
+        }));
+        assert!(snap.wake_hooks.iter().any(|h| {
+            h.id == "exhaust-interv-repeatable"
+                && h.last_trigger_key == "intervention:agy-cli-experience-survey-skip:3:exhausted"
+        }));
+        session.stop(Duration::from_secs(2)).await?;
+        Ok(())
+    }
+
+    // Claim (DIR-338 R2 closures — P1-10, R1 P1-9, R1 P2-1, R1 P2-2, R1 P2-5,
+    // R2 P1-1, R2 P1-3, R2 P1-4, R2 P1-5, R2 P1-6):
+    // (a) Deterministic writer-gate barrier forcing REAL child PTY output
+    //     advancement (unchanged `input_epoch`) between early check and
+    //     `write_gate` atomically cancels with `pty_write_cancelled` (0 bytes),
+    //     and `NativeSession::resize` advances `screen_seq` under `write_gate -> screen`.
+    // (b) `enqueue_unstuck_interactive_bound` preserves `expected_screen_seq`
+    //     through Tier-1 `claim_for_wait_ex`, rolls back on dedup/refusal, and
+    //     retains retry on `StateUpdateUnknown`.
+    // (c) `ClaimKind::Unstuck` reserves exclusive write ownership across
+    //     confirmed key writes (blocking concurrent `claim_for_wait_ex`).
+    // (d) Live `wait` subscriber and `Draft`/`Approval` holds block completed-step
+    //     and survey key injections without burning retries.
+    // (e) `revoke_if_healthy` preserves quarantine when full-screen safety sits
+    //     >6 lines above a completed-step empty prompt.
+    // (f) Single shared repeatable WakeHook (`["unstuck","intervention_needed"]`)
+    //     with a slow attempt-3 command delivers BOTH exhaustion events cleanly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dir338_r2_atomicity_binding_ownership_quarantine_and_shared_hook_exhaustion() -> TestResult {
+        tokio::time::timeout(Duration::from_secs(40), async {
+            dir338_r2_atomicity_body().await
+        })
+        .await
+        .map_err(|_| "dir338_r2_atomicity test timed out after 40s")?
+    }
+
+    async fn dir338_r2_atomicity_body() -> TestResult {
+        use std::os::unix::fs::DirBuilderExt;
+        let dir = tempfile::tempdir()?;
+        let redraw_flag = dir.path().join("redraw.flag");
+        let log = dir.path().join("child.log");
+        std::fs::write(&log, b"")?;
+        let script = format!(
+            "/bin/stty raw -echo; printf 'Update available\\r\\n1. Update now\\r\\n2. Skip\\r\\nEnter to confirm\\r\\n'; \
+             ( while [ ! -f '{flag}' ]; do sleep 0.02; done; printf '\\r\\nREDRAWN\\r\\n' ) & \
+             exec /bin/cat > '{log}'",
+            flag = redraw_flag.display(),
+            log = log.display(),
+        );
+        let session = NativeSession::start(&StartSpec {
+            command: vec!["/bin/sh".to_owned(), "-c".to_owned(), script],
+            env: Vec::new(),
+            workdir: dir.path().to_owned(),
+            rows: 40,
+            cols: 120,
+            scrollback_lines: 1000,
+        })?;
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !session.capture_screen().contains("Enter to confirm") {
+            assert!(Instant::now() < dl, "child never drew initial modal");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let mut cfg = HostConfig::for_session(dir.path(), "dir338-r2")?;
+        cfg.cmd = Some("/opt/bin/agy".to_owned());
+        cfg.unstuck_config = Some(dir.path().join("unstuck.json"));
+        cfg.burst_coalesce_idle = Duration::ZERO;
+        if let Some(parent) = cfg.state_dir.parent() {
+            std::fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
+        }
+        let store = SessionStore::open(&cfg.state_dir)?;
+        let host = Host::new(cfg, store, None)?;
+        host.lock().interactive = Some(Interactive::Native(session.clone()));
+        set_state(&host, |s| {
+            s.mode = Some(WireMode::Interactive);
+            s.input_state = Some(WireInputState::Idle);
+        })?;
+
+        // (a1) Deterministic writer-gate barrier + REAL child PTY redraw!
+        let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel(1);
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel(1);
+        session.set_writer_gate_hook(entered_tx, release_rx);
+        let epoch0 = session.current_input_epoch();
+        let seq0 = session.current_screen_seq();
+        let sess_write = session.clone();
+        let write_task = tokio::spawn(async move {
+            sess_write
+                .send_keys_confirmed_guarded("0", epoch0, Some(seq0), Duration::from_secs(5))
+                .await
+        });
+        // Wait until writer thread has passed the early check and POLLOUT and sits
+        // right before `write_gate`.
+        tokio::task::spawn_blocking(move || entered_rx.recv_timeout(Duration::from_secs(5)))
+            .await??;
+        // Trigger REAL child PTY output without touching `input_epoch`.
+        std::fs::write(&redraw_flag, b"")?;
+        let dl_redraw = Instant::now() + Duration::from_secs(5);
+        while session.current_screen_seq() == seq0 {
+            assert!(Instant::now() < dl_redraw, "child redraw never advanced screen_seq");
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(session.current_input_epoch(), epoch0, "output-only redraw keeps input_epoch fixed");
+        let _ = release_tx.send(());
+        let err = write_task
+            .await?
+            .err()
+            .ok_or("expected write cancelled after real PTY redraw at write_gate")?;
+        assert_eq!(err.code(), "pty_write_cancelled");
+        assert!(typed(&log).await?.is_empty(), "cancelled redraw write must emit 0 bytes");
+
+        // (a2) `NativeSession::resize` advances `screen_seq` under `write_gate -> screen` (`R2 P1-6`).
+        let seq_before_resize = session.current_screen_seq();
+        assert!(session.resize(30, 100)?);
+        let seq_after_resize = session.current_screen_seq();
+        assert_ne!(seq_after_resize, seq_before_resize, "resize must advance screen_seq");
+        let err_resize = session
+            .send_keys_confirmed_guarded("0", session.current_input_epoch(), Some(seq_before_resize), Duration::from_secs(2))
+            .await
+            .err()
+            .ok_or("expected pre-resize screen_seq to cancel guarded write")?;
+        assert_eq!(err_resize.code(), "pty_write_cancelled");
+
+        // (b) `enqueue_unstuck_interactive_bound`: stale seq refused, Tier-1 wait
+        //     rejects stale seq after resize, dedup returns Deduplicated, and
+        //     `StateUpdateUnknown` returns Uncertain (`R1 P1-9`, `R1 P2-1`).
+        let counters = host.lock().unstuck_counters();
+        assert!(matches!(
+            host.enqueue_unstuck_interactive_bound(
+                "transient-stream-drop-retry",
+                "continue",
+                counters,
+                Some(seq_after_resize.wrapping_add(99)),
+            ),
+            EnqueueUnstuckOutcome::Refused
+        ));
+        assert!(matches!(
+            host.enqueue_unstuck_interactive_bound(
+                "transient-stream-drop-retry",
+                "continue",
+                counters,
+                Some(seq_after_resize),
+            ),
+            EnqueueUnstuckOutcome::Queued
+        ));
+        // R3 P1-1 + R1 P1-9: claim sequence-bound item, advance `screen_seq` via
+        // resize, verify cleanup protects the actively claimed item while
+        // `validate_wait_offer_handoff` rejects delivery, then release & clean!
+        let offer = host
+            .claim_for_wait()
+            .ok_or("expected fresh sequence-bound unstuck offer before resize")?;
+        assert!(host.validate_wait_offer_handoff(&offer.token, &offer.delivery.items));
+        assert!(session.resize(32, 100)?);
+        assert!(
+            !host.validate_wait_offer_handoff(&offer.token, &offer.delivery.items),
+            "Tier-1 handoff validation must reject offer once expected_screen_seq moved"
+        );
+        host.drop_stale_unbound_unstuck_now();
+        assert_eq!(
+            host.snapshot().pending_interactive.len(),
+            1,
+            "stale cleanup must protect actively claimed Tier-1 item until ACK or release (R3 P1-1)"
+        );
+        host.release_claim(offer.token);
+        assert!(
+            host.claim_for_wait().is_none(),
+            "Tier-1 wait must not re-offer unstuck item whose expected_screen_seq moved"
+        );
+        host.drop_stale_unbound_unstuck_now();
+        assert!(
+            host.snapshot().pending_interactive.is_empty(),
+            "stale unbound item must prune cleanly once claim is released"
+        );
+        // Clean stale item & test dedup against an ordinary queued "continue".
+        set_state(&host, |s| s.pending_interactive = Default::default())?;
+        host.lock().unstuck_bindings.clear();
+        host.enqueue_interactive("human", "continue", false)?;
+        let seq_cur = session.current_screen_seq();
+        let c_dedup = host.lock().unstuck_counters();
+        assert!(matches!(
+            host.enqueue_unstuck_interactive_bound(
+                "transient-stream-drop-retry",
+                "continue",
+                c_dedup,
+                Some(seq_cur),
+            ),
+            EnqueueUnstuckOutcome::Deduplicated
+        ));
+        // Test uncertain store failure (`StateUpdateUnknown`) returns `Uncertain`.
+        set_state(&host, |s| s.pending_interactive = Default::default())?;
+        *lock(&host.inject_next_write_error) = Some(sanctuary_store::StoreError::StateUpdateUnknown);
+        let c_unc = host.lock().unstuck_counters();
+        assert!(matches!(
+            host.enqueue_unstuck_interactive_bound(
+                "transient-stream-drop-retry",
+                "continue",
+                c_unc,
+                Some(seq_cur),
+            ),
+            EnqueueUnstuckOutcome::Uncertain
+        ));
+        // Clear poison for subsequent in-process checks.
+        host.lock().poisoned = false;
+
+        // (c) `ClaimKind::Unstuck` reserves exclusive ownership across confirmed key write (`R2 P1-5`),
+        //     and (d) live waiter & `Draft` hold block survey/completed-step injection without burning retries!
+        let survey_screen = "────────────────────────────────────────\nHow's the CLI experience so far? Help us improve:\n[1] Good   [2] Fine   [3] Bad   [0] Skip\n────────────────────────────────────────\n? for shortcuts";
+        let survey_readiness = unstuck::classify_screen_for_harness(survey_screen, true);
+        let interactive = Interactive::Native(session.clone());
+        let (waiter_id, _) = host.register_waiter()?;
+        let c_waiter = host.lock().unstuck_counters();
+        host.run_unstuck_pane(
+            &interactive,
+            None,
+            survey_screen,
+            survey_readiness.clone(),
+            false,
+            true,
+            true,
+            Some(session.current_screen_seq()),
+            c_waiter,
+        )
+        .await;
+        assert!(typed(&log).await?.is_empty(), "live waiter must block survey key write");
+        assert!(host.snapshot().unstuck_events.is_empty());
+        host.unregister_waiter(waiter_id);
+
+        // R1 P2-5 + R3 P1-6:
+        // (c1) Writer-gate cancellation THROUGH `run_unstuck_pane` (screen_seq moved via
+        //      resize while writer sits at barrier) writes 0 bytes AND rolls back retry so
+        //      attempt 1 fires next!
+        let (ec_tx, ec_rx) = std::sync::mpsc::sync_channel(1);
+        let (rc_tx, rc_rx) = std::sync::mpsc::sync_channel(1);
+        session.set_writer_gate_hook(ec_tx, rc_rx);
+        let h_cancel = host.clone();
+        let i_cancel = interactive.clone();
+        let sr_cancel = survey_readiness.clone();
+        let seq_c1 = session.current_screen_seq();
+        let cnt_c1 = host.lock().unstuck_counters();
+        let cancel_task = tokio::spawn(async move {
+            h_cancel
+                .run_unstuck_pane(&i_cancel, None, survey_screen, sr_cancel, false, true, true, Some(seq_c1), cnt_c1)
+                .await;
+        });
+        tokio::task::spawn_blocking(move || ec_rx.recv_timeout(Duration::from_secs(5)))
+            .await??;
+        assert!(session.resize(34, 100)?);
+        let _ = rc_tx.send(());
+        cancel_task.await?;
+        assert!(typed(&log).await?.is_empty(), "host-level writer-gate cancellation must write 0 bytes");
+        assert!(host.snapshot().unstuck_events.is_empty(), "host-level writer-gate cancellation must roll back attempt");
+
+        // (c2) Aborting the awaiting task while writer sits at `write_gate` MUST revoke
+        //      unissued bytes via `CancelRevokeGuard` BEFORE releasing `ClaimKind::Unstuck` (`R3 P1-6`)!
+        let (ea_tx, ea_rx) = std::sync::mpsc::sync_channel(1);
+        let (ra_tx, ra_rx) = std::sync::mpsc::sync_channel(1);
+        session.set_writer_gate_hook(ea_tx, ra_rx);
+        let h_abort = host.clone();
+        let i_abort = interactive.clone();
+        let sr_abort = survey_readiness.clone();
+        let seq_c2 = session.current_screen_seq();
+        let cnt_c2 = host.lock().unstuck_counters();
+        let abort_task = tokio::spawn(async move {
+            h_abort
+                .run_unstuck_pane(&i_abort, None, survey_screen, sr_abort, false, true, true, Some(seq_c2), cnt_c2)
+                .await;
+        });
+        tokio::task::spawn_blocking(move || ea_rx.recv_timeout(Duration::from_secs(5)))
+            .await??;
+        abort_task.abort();
+        let _ = abort_task.await;
+        assert!(host.lock().active_claim.is_none(), "aborted unstuck task must release ClaimKind::Unstuck");
+        let _ = ra_tx.send(());
+        assert!(typed(&log).await?.is_empty(), "aborted unstuck task must revoke unissued write before releasing claim");
+        // Reset retry state from aborted task before testing clean attempt 1 below.
+        *lock(&host.unstuck) = unstuck::Engine::new(Some(&dir.path().join("absent.json")));
+
+        // (c3) Hold writer at `write_gate` while running survey -> verify `ClaimKind::Unstuck`
+        // is active and blocks concurrent `claim_for_wait` until write completes!
+        host.enqueue_interactive("human", "waiting-item", false)?;
+        let (e2_tx, e2_rx) = std::sync::mpsc::sync_channel(1);
+        let (r2_tx, r2_rx) = std::sync::mpsc::sync_channel(1);
+        session.set_writer_gate_hook(e2_tx, r2_rx);
+        let h_write = host.clone();
+        let i_write = interactive.clone();
+        let sr_write = survey_readiness.clone();
+        let cur_seq = session.current_screen_seq();
+        let cur_cnt = host.lock().unstuck_counters();
+        let unstuck_task = tokio::spawn(async move {
+            h_write
+                .run_unstuck_pane(&i_write, None, survey_screen, sr_write, false, true, true, Some(cur_seq), cur_cnt)
+                .await;
+        });
+        tokio::task::spawn_blocking(move || e2_rx.recv_timeout(Duration::from_secs(5)))
+            .await??;
+        assert!(
+            matches!(
+                host.lock().active_claim.as_ref().map(|c| c.kind),
+                Some(ClaimKind::Unstuck)
+            ),
+            "in-flight native unstuck write must hold ClaimKind::Unstuck"
+        );
+        assert!(
+            host.claim_for_wait().is_none(),
+            "ClaimKind::Unstuck must block concurrent Tier-1 claims until write settles"
+        );
+        let _ = r2_tx.send(());
+        unstuck_task.await?;
+        assert!(host.lock().active_claim.is_none(), "ClaimKind::Unstuck must release after settle");
+        assert_eq!(typed(&log).await?, b"0", "survey attempt 1 must deliver '0' after waiter unregistered");
+        assert_eq!(
+            host.snapshot().unstuck_events.last().map(|e| (e.rule_id.as_str(), e.attempt)),
+            Some((unstuck::AGY_SURVEY_RULE_ID, 1))
+        );
+
+        // (d2) Completed-step custom keys rule refused under `Draft` hold (`R2 P1-3`).
+        let custom_rules = dir.path().join("custom-step-keys.json");
+        std::fs::write(
+            &custom_rules,
+            r#"{"rules":[{"id":"custom-step-key","harness":"agy","match":"READY_STEP_TOKEN","action":"keys","payload":"x","cooldown_ms":1000,"max_retries":3}]}"#,
+        )?;
+        *lock(&host.unstuck) = unstuck::Engine::new(Some(&custom_rules));
+        set_state(&host, |s| s.input_state = Some(WireInputState::Draft))?;
+        let step_screen = "⣾  ✓ 5/5 steps\nREADY_STEP_TOKEN\n────────────────────────────────────────\n> \n────────────────────────────────────────\n? for shortcuts";
+        let step_readiness = unstuck::classify_screen_for_harness(step_screen, true);
+        assert!(step_readiness.requires_quiescence);
+        let c_draft = host.lock().unstuck_counters();
+        host.run_unstuck_pane(
+            &interactive,
+            None,
+            step_screen,
+            step_readiness,
+            true,
+            false,
+            true,
+            Some(session.current_screen_seq()),
+            c_draft,
+        )
+        .await;
+        assert_eq!(typed(&log).await?, b"0", "Draft hold must block completed-step custom keys");
+
+        // (e) `revoke_if_healthy` preserves quarantine when full-screen safety sits
+        //     >6 lines above a completed-step empty prompt (`R2 P1-1`).
+        *lock(&host.unstuck) = unstuck::Engine::new(Some(&dir.path().join("absent.json")));
+        set_state(&host, |s| s.input_state = Some(WireInputState::Idle))?;
+        {
+            let mut inner = host.lock();
+            inner.safety_poisoned = true;
+            inner.safety_seen_busy_since_quarantine = true;
+        }
+        let mut tall_step_safety = String::from("API Error: Safety policy violation\n");
+        for i in 1..=10 {
+            tall_step_safety.push_str(&format!("line {i}\n"));
+        }
+        tall_step_safety.push_str("⣾  ✓ 5/5 steps\n────────────────────────────────────────\n> \n────────────────────────────────────────\n? for shortcuts");
+        let tall_r = unstuck::classify_screen_for_harness(&tall_step_safety, true);
+        assert_eq!((tall_r.reason, tall_r.requires_quiescence), ("input_empty", true));
+        let c_revoke = host.lock().unstuck_counters();
+        let cur_revoke_seq = session.current_screen_seq();
+        let revoked = host.revoke_if_healthy(
+            "agy",
+            &tall_step_safety,
+            &unstuck::active_status_window(&tall_step_safety),
+            &tall_r,
+            Some(cur_revoke_seq),
+            true,
+            c_revoke,
+        );
+        assert!(!revoked, "full-screen safety >6 lines above completed-step prompt must preserve quarantine");
+        assert!(host.lock().safety_poisoned);
+        assert!(!host.lock().safety_seen_busy_since_quarantine);
+
+        // R2 P1-1: stale `output_seq` inside `revoke_if_healthy` refuses revocation even on a clean screen!
+        {
+            let mut inner = host.lock();
+            inner.safety_seen_busy_since_quarantine = true;
+        }
+        let clean_step = "⣾  ✓ 5/5 steps\nAll clean.\n────────────────────────────────────────\n> \n────────────────────────────────────────\n? for shortcuts";
+        let clean_r = unstuck::classify_screen_for_harness(clean_step, true);
+        let c_stale_rev = host.lock().unstuck_counters();
+        assert!(
+            !host.revoke_if_healthy(
+                "agy",
+                clean_step,
+                &unstuck::active_status_window(clean_step),
+                &clean_r,
+                Some(cur_revoke_seq.wrapping_add(77)),
+                true,
+                c_stale_rev,
+            ),
+            "stale output_seq must not revoke quarantine"
+        );
+        assert!(host.lock().safety_poisoned);
+
+        // R3 P1-2: `screen_has_protected_prompt` recognizes permission dialogs (`Allow this action? [Y/n]`).
+        let perm_step = "⣾  ✓ 5/5 steps\nAllow this action? [Y/n]\n────────────────────────────────────────\n> \n────────────────────────────────────────\n? for shortcuts";
+        assert!(
+            host.screen_has_protected_prompt("agy", perm_step),
+            "active permission dialog must veto completed-step delivery (R3 P1-2)"
+        );
+
+        // R3 P1-5: stable `Idle` completed-step screen with full-screen safety >6 lines above
+        // AND trust prompt fires safety rule ahead of trust and quarantines!
+        {
+            let mut inner = host.lock();
+            inner.safety_poisoned = false;
+            inner.quarantine_pending = false;
+        }
+        let mut safety_over_trust = String::from("API Error: Safety policy violation\n");
+        for i in 1..=10 {
+            safety_over_trust.push_str(&format!("filler {i}\n"));
+        }
+        safety_over_trust.push_str("Do you trust the files in this folder?\n⣾  ✓ 5/5 steps\n────────────────────────────────────────\n> \n────────────────────────────────────────\n? for shortcuts");
+        let sot_r = unstuck::classify_screen_for_harness(&safety_over_trust, true);
+        let c_sot = host.lock().unstuck_counters();
+        host.run_unstuck_pane(
+            &interactive,
+            None,
+            &safety_over_trust,
+            sot_r,
+            true,
+            false,
+            true,
+            Some(session.current_screen_seq()),
+            c_sot,
+        )
+        .await;
+        assert!(host.lock().safety_poisoned, "full-screen safety must win over trust and quarantine (R3 P1-5)");
+        assert_eq!(
+            host.snapshot().unstuck_events.last().map(|e| e.rule_id.as_str()),
+            Some(unstuck::CONTENT_SAFETY_RULE_ID)
+        );
+
+        // (f) Single shared repeatable hook subscribed to BOTH `unstuck` and
+        //     `intervention_needed` with slow attempt-3 command still delivers
+        //     BOTH `:exhausted` events cleanly (`R1 P2-2`).
+        let shared_log = dir.path().join("shared-exhaust.log");
+        host.op_hook_add(&Request {
+            op: "hook.add".into(),
+            hook: Some(WakeHook {
+                id: "shared-slow-hook".into(),
+                events: vec!["unstuck".into(), "intervention_needed".into()].into(),
+                command: format!(
+                    "sleep 0.25; printf '%s|%s\\n' \"$HALIGWARD_WAKE_EVENT\" \"$HALIGWARD_WAKE_MESSAGE\" >> '{}'",
+                    shared_log.display()
+                ),
+                once: false,
+                ..WakeHook::default()
+            }),
+            ..Request::default()
+        })?;
+        // Fire slow attempt 3, then IMMEDIATELY fire exhaustion while attempt 3 still holds `hooks_inflight`!
+        host.report_unstuck(
+            unstuck::EngineMatch {
+                rule_id: "agy-cli-experience-survey-skip".into(),
+                action: "keys".into(),
+                payload: "0".into(),
+                matched_text: "survey".into(),
+                attempt: 3,
+                notify_supervisor: false,
+                exhausted: false,
+                suggested_action: String::new(),
+                is_builtin_survey: true,
+            },
+            None,
+        );
+        host.report_unstuck(
+            unstuck::EngineMatch {
+                rule_id: "agy-cli-experience-survey-skip".into(),
+                action: "notify_supervisor".into(),
+                payload: String::new(),
+                matched_text: "survey".into(),
+                attempt: 3,
+                notify_supervisor: true,
+                exhausted: true,
+                suggested_action: "inspect".into(),
+                is_builtin_survey: false,
+            },
+            None,
+        );
+        let dl_shared = Instant::now() + Duration::from_secs(8);
+        let mut shared_lines = Vec::new();
+        while Instant::now() < dl_shared {
+            shared_lines = std::fs::read_to_string(&shared_log)
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect();
+            let u_n = shared_lines.iter().filter(|l| l.starts_with("unstuck|")).count();
+            let i_n = shared_lines.iter().filter(|l| l.starts_with("intervention_needed|")).count();
+            let settled = host.snapshot().wake_hooks.iter().any(|h| {
+                h.id == "shared-slow-hook"
+                    && h.last_trigger_key == "intervention:agy-cli-experience-survey-skip:3:exhausted"
+            });
+            if u_n >= 2 && i_n >= 1 && settled {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert_eq!(
+            shared_lines.iter().filter(|l| l.starts_with("unstuck|")).count(),
+            2,
+            "shared slow hook must deliver both attempt 3 and exhaustion unstuck: {shared_lines:?}"
+        );
+        assert_eq!(
+            shared_lines.iter().filter(|l| l.starts_with("intervention_needed|")).count(),
+            1,
+            "shared slow hook must deliver deferred exhaustion intervention_needed: {shared_lines:?}"
+        );
+        // R3 P2-2: explicitly assert final durable trigger key AND released reservation!
+        let dl_rel = Instant::now() + Duration::from_secs(3);
+        while host.lock().hooks_inflight.contains_key("shared-slow-hook") && Instant::now() < dl_rel {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !host.lock().hooks_inflight.contains_key("shared-slow-hook"),
+            "shared-slow-hook inflight reservation must release after settlement"
+        );
+        assert!(
+            host.snapshot().wake_hooks.iter().any(|h| {
+                h.id == "shared-slow-hook"
+                    && h.last_trigger_key == "intervention:agy-cli-experience-survey-skip:3:exhausted"
+            }),
+            "final persisted trigger key must record intervention exhaustion"
+        );
         session.stop(Duration::from_secs(2)).await?;
         Ok(())
     }
