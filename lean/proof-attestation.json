@@ -624,16 +624,16 @@
   "leaves": {
     "aeneas_lean_sha256": "9fc35592d1d1fe4780bbc1367c58896be71a23d8d296b81b0081e40e435d48b4",
     "check_axioms_sha256": "a347d963716365351f61af4e0744e9a33b28c34270420d278024c411bf1f368c",
-    "inputs_sha256": "34eda2d23e233aea764e942405939e9f1a695473780fea1928aace1e09b1a5ab",
+    "inputs_sha256": "e50ffcec7a3a2268096ac1104cb074add4f60591b6998b7864fc1f897deb0d02",
     "manifest_rules_sha256": "9604e096b37015f309920947380f928bda07cdd5bf8f94932d38ca709bce1767",
     "proofs_lean_sha256": "d7f04517b97834302adb49d81180deec187ae7ee3dd5e1aae4f342df81bdb6a9",
     "rust_core_files_sha256": "e2807e9af53480c94be5ee3a1c04ed8d6cd52fc71c636861e8d24c983f94890e",
-    "shell_crates_sha256": "011d91ad7558d48f0926977345150a4887de178fb48b6a11e9ed22783123258b",
+    "shell_crates_sha256": "732afe4a2ea808d6f9d4ba154a53247ce893c2959f580d8da4b10c0f320860b0",
     "spec_revs_sha256": "293dab2dd30c0e1f100b295c54862d1da1f8533b7387c38739ab3eeb82c6233f",
-    "test_crates_sha256": "a2fa819e0fa789fbf426217977744dc9fb63934b8052b0daf8aad1b41b146f41"
+    "test_crates_sha256": "a7e8c4b74b084030c5c0b63bca727b0e608bb8a1cdbf6d977e5c83efe970c748"
   },
   "project": "curator-host",
-  "proof_tree_sha256": "d7706ab9132418db1b7d249586409954fa792482ff6169784e124482b19326b9",
+  "proof_tree_sha256": "543cc3ed1d46c5650fbe6af17fd8b4c2b65add1429d877930caa8fd60ac58ed3",
   "schema_version": 3,
   "shell_seam_audit": {
     "audited_targets": [
@@ -2045,8 +2045,8 @@
     "unresolved_possible_calls": [],
     "waived_unresolved_calls": []
   },
-  "snapshot_sha256": "17af6a9ec2d42539f973cbb806f6c3587bb3dad15f3da02fd6542b5f9abbf12d",
-  "source_rev": "0a34ed986998ac2a40fb4fbd9155ca04a11570c7",
+  "snapshot_sha256": "837f6bb9a9f4f5085a7b6e46d46fa186e368fa5a58857dd484aeb2373a3d87e1",
+  "source_rev": "fcb013336bc96af4a84f9a5c06d054a7d59bfbc1",
   "strict_fspec": true,
   "strict_shell_seam": true,
   "theorem_bindings": [
