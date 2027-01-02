@@ -765,3 +765,150 @@ async fn doctor_fails_closed_on_corrupt_runner_started_at() -> TestResult {
     );
     Ok(())
 }
+
+// Claim (`DIR-346` / `ADR-010` Phase 1 Readers First): `run_up --dry-run`
+// accepts legacy `launch.json` without `compaction` and upgraded `launch.json`
+// with valid `compaction` (`manual`/`after_goal`, `native_slash` interactive
+// and `session_rotate` headless) producing byte-identical planned args/runner
+// plans (ZERO compaction flags or Phase-2 execution side effects), while
+// refusing invalid compaction shapes, duplicate keys, and explicit empty
+// `interactive_delivery` with `invalid_seat_launch_spec`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn up_phase1_compaction_reader_is_noop_and_fails_closed() -> TestResult {
+    let home = tmp_home()?;
+    let sessions = home.path().join("sessions");
+    let make_seat = |seat: &str, raw_json: &str| -> Res<std::path::PathBuf> {
+        let dir = sessions.join(seat);
+        std::fs::create_dir_all(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(dir.join("launch.json"), raw_json)?;
+        Ok(dir)
+    };
+
+    // Fake executable for headless plan.json.
+    let runner = home.path().join("fake-runner");
+    std::fs::write(&runner, "#!/bin/sh\ntrue\n")?;
+    std::fs::set_permissions(&runner, std::fs::Permissions::from_mode(0o700))?;
+    let plan_json = serde_json::json!({
+        "binary": runner.to_string_lossy(),
+        "args": ["--mode", "fixture"],
+        "cwd": home.path().to_string_lossy(),
+        "env": ["PATH=/usr/bin:/bin"]
+    })
+    .to_string();
+
+    // 1. Legacy interactive vs compaction-bearing interactive -> identical planned args (ignoring seat name).
+    make_seat(
+        "int-old",
+        r#"{"version":"launch-spec/v1","seat":"int-old","harness":"agy","backend":"native"}"#,
+    )?;
+    make_seat(
+        "int-new",
+        r#"{"version":"launch-spec/v1","seat":"int-new","harness":"agy","backend":"native","compaction":{"policy":"manual","action":"native_slash","adapter_id":"antigravity.native-slash.v1","verified_release":"1.5.21"}}"#,
+    )?;
+    let hl_old = make_seat(
+        "hl-old",
+        r#"{"version":"launch-spec/v1","seat":"hl-old","harness":"codex","mode":"headless"}"#,
+    )?;
+    std::fs::write(hl_old.join("plan.json"), &plan_json)?;
+    let hl_new = make_seat(
+        "hl-new",
+        r#"{"version":"launch-spec/v1","seat":"hl-new","harness":"codex","mode":"headless","compaction":{"policy":"after_goal","action":"session_rotate","adapter_id":"managed-headless.v1","verified_release":"0.179.0"}}"#,
+    )?;
+    std::fs::write(hl_new.join("plan.json"), &plan_json)?;
+
+    let mut opts = up(home.path());
+    opts.seats = vec![
+        "int-old".into(),
+        "int-new".into(),
+        "hl-old".into(),
+        "hl-new".into(),
+    ];
+    opts.dry_run = true;
+    let res = run_up(opts).await?;
+    assert_eq!(res.len(), 4, "{res:?}");
+    for r in &res {
+        assert!(r.ok && r.action == "dry_run", "unexpected failure: {r:?}");
+        assert!(
+            !r.sanctuary_args.iter().any(|a| a.contains("compact"))
+                && !r.haligward_args.iter().any(|a| a.contains("compact")),
+            "Phase 1 must emit ZERO compaction flags: {r:?}"
+        );
+    }
+    let norm_seat = |args: &[String], from: &str| -> Vec<String> {
+        args.iter().map(|a| a.replace(from, "<SEAT>")).collect()
+    };
+    assert_eq!(
+        norm_seat(&res[0].sanctuary_args, "int-old"),
+        norm_seat(&res[1].sanctuary_args, "int-new")
+    );
+    assert_eq!(
+        norm_seat(&res[0].haligward_args, "int-old"),
+        norm_seat(&res[1].haligward_args, "int-new")
+    );
+    assert_eq!(
+        norm_seat(&res[2].sanctuary_args, "hl-old"),
+        norm_seat(&res[3].sanctuary_args, "hl-new")
+    );
+    assert_eq!(res[2].haligward_args, res[3].haligward_args);
+    let plan_old = res[2].runner_plan.as_ref().ok_or("missing hl-old runner_plan")?;
+    let plan_new = res[3].runner_plan.as_ref().ok_or("missing hl-new runner_plan")?;
+    let plan_old_json = serde_json::to_string(plan_old)?.replace("hl-old", "<SEAT>");
+    let plan_new_json = serde_json::to_string(plan_new)?.replace("hl-new", "<SEAT>");
+    assert_eq!(
+        plan_old_json, plan_new_json,
+        "headless runner_plan must be identical with vs without compaction"
+    );
+    assert!(
+        !plan_new_json.contains("compact"),
+        "Phase 1 headless runner_plan must contain ZERO compaction data: {plan_new_json}"
+    );
+
+    // 2. Negative compaction & strict JSON cases MUST fail closed with `invalid_seat_launch_spec`.
+    for (seat, raw) in [
+        (
+            "bad-null",
+            r#"{"version":"launch-spec/v1","seat":"bad-null","harness":"codex","compaction":null}"#,
+        ),
+        (
+            "bad-str",
+            r#"{"version":"launch-spec/v1","seat":"bad-str","harness":"codex","compaction":"after_goal"}"#,
+        ),
+        (
+            "bad-unk",
+            r#"{"version":"launch-spec/v1","seat":"bad-unk","harness":"codex","compaction":{"command":"/compact"}}"#,
+        ),
+        (
+            "bad-enum",
+            r#"{"version":"launch-spec/v1","seat":"bad-enum","harness":"codex","compaction":{"policy":"after_turns"}}"#,
+        ),
+        (
+            "bad-dup",
+            r#"{"version":"launch-spec/v1","seat":"bad-dup","harness":"codex","compaction":{"policy":"manual","policy":"after_goal"}}"#,
+        ),
+        (
+            "bad-ui-dup",
+            r#"{"version":"launch-spec/v1","seat":"bad-ui-dup","harness":"codex","ui":{"preset":"light","preset":"mono"}}"#,
+        ),
+        (
+            "bad-tmux",
+            r#"{"version":"launch-spec/v1","seat":"bad-tmux","harness":"codex","backend":"tmux","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"1.0.0"}}"#,
+        ),
+        (
+            "bad-deliv",
+            r#"{"version":"launch-spec/v1","seat":"bad-deliv","harness":"codex","mode":"headless","interactive_delivery":"","compaction":{"action":"session_rotate","adapter_id":"m.v1","verified_release":"1.0.0"}}"#,
+        ),
+    ] {
+        make_seat(seat, raw)?;
+        let mut bad_opts = up(home.path());
+        bad_opts.seats = vec![seat.into()];
+        bad_opts.dry_run = true;
+        let out = run_up(bad_opts).await?;
+        assert!(
+            out.first()
+                .is_some_and(|r| !r.ok && r.code == "invalid_seat_launch_spec"),
+            "seat {seat} expected invalid_seat_launch_spec, got {out:?}"
+        );
+    }
+    Ok(())
+}

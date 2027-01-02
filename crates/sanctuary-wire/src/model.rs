@@ -1111,6 +1111,239 @@ pub struct IngressAck {
     pub error: String,
 }
 
+/// Closed host-only context compaction trigger policy on `LaunchSpec` (`ADR-010`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionPolicy {
+    #[default]
+    Manual,
+    AfterGoal,
+}
+
+impl CompactionPolicy {
+    pub const ALL: &'static [Self] = &[Self::Manual, Self::AfterGoal];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::AfterGoal => "after_goal",
+        }
+    }
+}
+
+impl std::fmt::Display for CompactionPolicy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionPolicy {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct PolicyVisitor;
+        impl de::Visitor<'_> for PolicyVisitor {
+            type Value = CompactionPolicy;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(r#""manual" or "after_goal""#)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "manual" => Ok(CompactionPolicy::Manual),
+                    "after_goal" => Ok(CompactionPolicy::AfterGoal),
+                    _ => Err(E::custom("invalid compaction policy")),
+                }
+            }
+        }
+        d.deserialize_str(PolicyVisitor)
+    }
+}
+
+/// Closed runtime-qualified context compaction action on `LaunchSpec` (`ADR-010`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompactionAction {
+    Unsupported,
+    NativeSlash,
+    SessionRotate,
+}
+
+impl CompactionAction {
+    pub const ALL: &'static [Self] = &[Self::Unsupported, Self::NativeSlash, Self::SessionRotate];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::NativeSlash => "native_slash",
+            Self::SessionRotate => "session_rotate",
+        }
+    }
+}
+
+impl std::fmt::Display for CompactionAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for CompactionAction {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct ActionVisitor;
+        impl de::Visitor<'_> for ActionVisitor {
+            type Value = CompactionAction;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(r#""unsupported", "native_slash", or "session_rotate""#)
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                match value {
+                    "unsupported" => Ok(CompactionAction::Unsupported),
+                    "native_slash" => Ok(CompactionAction::NativeSlash),
+                    "session_rotate" => Ok(CompactionAction::SessionRotate),
+                    _ => Err(E::custom("invalid compaction action")),
+                }
+            }
+        }
+        d.deserialize_str(ActionVisitor)
+    }
+}
+
+/// Optional host-only context compaction metadata on `LaunchSpec` (`ADR-010`).
+/// Enforces a closed, duplicate-free, non-null JSON object with 1..=64 byte
+/// string fields; Phase-1 readers validate and ignore it without executing
+/// compaction or forwarding it to runtime launch argv.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct LaunchCompaction {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy: Option<CompactionPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<CompactionAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adapter_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verified_release: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for LaunchCompaction {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct CompactionVisitor;
+        impl<'de> de::Visitor<'de> for CompactionVisitor {
+            type Value = LaunchCompaction;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a compaction JSON object")
+            }
+
+            fn visit_map<M: de::MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut out = LaunchCompaction::default();
+                let mut seen_policy = false;
+                let mut seen_action = false;
+                let mut seen_adapter_id = false;
+                let mut seen_verified_release = false;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "policy" => {
+                            if seen_policy {
+                                return Err(de::Error::custom("duplicate compaction field \"policy\""));
+                            }
+                            seen_policy = true;
+                            let val: String = map.next_value()?;
+                            if val.is_empty() || val.len() > 64 {
+                                return Err(de::Error::custom(
+                                    "compaction field \"policy\" must be a 1..=64 byte string",
+                                ));
+                            }
+                            out.policy = Some(match val.as_str() {
+                                "manual" => CompactionPolicy::Manual,
+                                "after_goal" => CompactionPolicy::AfterGoal,
+                                _ => return Err(de::Error::custom("invalid compaction policy")),
+                            });
+                        }
+                        "action" => {
+                            if seen_action {
+                                return Err(de::Error::custom("duplicate compaction field \"action\""));
+                            }
+                            seen_action = true;
+                            let val: String = map.next_value()?;
+                            if val.is_empty() || val.len() > 64 {
+                                return Err(de::Error::custom(
+                                    "compaction field \"action\" must be a 1..=64 byte string",
+                                ));
+                            }
+                            out.action = Some(match val.as_str() {
+                                "unsupported" => CompactionAction::Unsupported,
+                                "native_slash" => CompactionAction::NativeSlash,
+                                "session_rotate" => CompactionAction::SessionRotate,
+                                _ => return Err(de::Error::custom("invalid compaction action")),
+                            });
+                        }
+                        "adapter_id" => {
+                            if seen_adapter_id {
+                                return Err(de::Error::custom(
+                                    "duplicate compaction field \"adapter_id\"",
+                                ));
+                            }
+                            seen_adapter_id = true;
+                            let val: String = map.next_value()?;
+                            if val.is_empty() || val.len() > 64 {
+                                return Err(de::Error::custom(
+                                    "compaction field \"adapter_id\" must be a 1..=64 byte string",
+                                ));
+                            }
+                            out.adapter_id = Some(val);
+                        }
+                        "verified_release" => {
+                            if seen_verified_release {
+                                return Err(de::Error::custom(
+                                    "duplicate compaction field \"verified_release\"",
+                                ));
+                            }
+                            seen_verified_release = true;
+                            let val: String = map.next_value()?;
+                            if val.is_empty() || val.len() > 64 {
+                                return Err(de::Error::custom(
+                                    "compaction field \"verified_release\" must be a 1..=64 byte string",
+                                ));
+                            }
+                            out.verified_release = Some(val);
+                        }
+                        _ => {
+                            return Err(de::Error::custom(format!(
+                                "unknown compaction field {key:?}"
+                            )));
+                        }
+                    }
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_map(CompactionVisitor)
+    }
+}
+
+fn deserialize_some_non_null<'de, D, T>(d: D) -> Result<Option<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    T::deserialize(d).map(Some)
+}
+
+fn deserialize_non_empty_string<'de, D>(d: D) -> Result<String, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = String::deserialize(d)?;
+    if value.trim().is_empty() {
+        return Err(de::Error::custom(
+            "interactive_delivery must not be empty when present",
+        ));
+    }
+    Ok(value)
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LaunchSpec {
@@ -1146,8 +1379,13 @@ pub struct LaunchSpec {
     pub extra_args: GoSlice<String>,
     #[serde(default, skip_serializing_if = "GoSlice::is_empty")]
     pub attachments: GoSlice<SeatAttachment>,
-    /// `""` (`auto`), `"auto"`, or `"wait_only"`; omitted when empty.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
+    /// `""` (`auto`), `"auto"`, or `"wait_only"`; omitted when empty and
+    /// refused when explicitly present as empty/whitespace in JSON.
+    #[serde(
+        default,
+        skip_serializing_if = "String::is_empty",
+        deserialize_with = "deserialize_non_empty_string"
+    )]
     pub interactive_delivery: String,
     /// Optional per-seat `"ui"` mini-brandbook override (`DIR-264`). Strictly
     /// validated by the CLI TUI theme resolver (`deny_unknown_fields`); retained
@@ -1155,6 +1393,15 @@ pub struct LaunchSpec {
     /// `deny_unknown_fields` on all other `LaunchSpec` keys.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ui: Option<serde_json::Value>,
+    /// Optional host-only context compaction policy and qualification metadata
+    /// (`ADR-010`). Strictly validated; omitted on serialization when absent so
+    /// legacy specs keep their exact byte shape.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_some_non_null"
+    )]
+    pub compaction: Option<LaunchCompaction>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

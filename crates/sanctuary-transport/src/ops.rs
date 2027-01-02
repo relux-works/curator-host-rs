@@ -4,10 +4,7 @@
 use crate::{
     ControlClient, DoctorOptions, QuarantineSkipped, TransportError, UpOptions, UpSeatResult,
     ipc::{SocketProbe, probe_socket},
-    seat_files::{
-        PLAN_FILE, clear_resume, load_headless_plan, load_runtime, read_seat_file,
-        require_json_object,
-    },
+    seat_files::{PLAN_FILE, clear_resume, load_headless_plan, load_runtime, read_seat_file},
     startup_attachments,
     util::{self, coded},
 };
@@ -2056,13 +2053,16 @@ pub(crate) async fn run_up(opts: UpOptions) -> Result<Vec<UpSeatResult>, Transpo
                 continue;
             }
         };
-        let mut spec = match require_json_object(&raw, "launch.json")
-            .and_then(|()| serde_json::from_slice::<LaunchSpec>(&raw).map_err(|e| e.to_string()))
-            .and_then(|s| s.validate().map_err(|e| e.to_string()))
-        {
+        let mut spec = match sanctuary_wire::parse_launch_spec_json(&raw) {
             Ok(spec) => spec,
             Err(e) => {
-                out.push(result(&name, "error", false, "invalid_seat_launch_spec", e));
+                out.push(result(
+                    &name,
+                    "error",
+                    false,
+                    "invalid_seat_launch_spec",
+                    e.to_string(),
+                ));
                 continue;
             }
         };
@@ -3509,6 +3509,7 @@ mod tests {
     // a positional array, a scalar and an empty document are refused.
     #[test]
     fn seat_documents_must_be_json_objects() {
+        use crate::seat_files::require_json_object;
         for ok in [&b"{}"[..], b" \r\n\t{\"seat\":\"s\"}"] {
             assert!(require_json_object(ok, "launch.json").is_ok());
         }

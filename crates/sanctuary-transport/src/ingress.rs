@@ -436,9 +436,17 @@ pub(crate) async fn resolve_seat_attachments(
             return Ok(None);
         }
     };
-    if let Ok(spec) = serde_json::from_slice::<sanctuary_wire::LaunchSpec>(&raw)
-        && spec.attachments.is_empty()
-    {
+    let spec = match sanctuary_wire::parse_launch_spec_json(&raw) {
+        Ok(spec) if spec.seat == cfg.execution => spec,
+        _ => {
+            host.append_host_log(&format!(
+                "attachment_resolve event=skipped execution={} reason=launch_spec_rejected",
+                cfg.execution
+            ));
+            return Ok(None);
+        }
+    };
+    if spec.attachments.is_empty() {
         host.append_host_log(&format!(
             "attachment_resolve event=skipped execution={} reason=no_attachments_declared",
             cfg.execution

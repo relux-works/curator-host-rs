@@ -1251,3 +1251,124 @@ JSON
 
     Ok(())
 }
+
+// Claim (`DIR-346` / `ADR-010` Phase 1 Readers First): a seat whose
+// `launch.json` carries valid `compaction` metadata and zero attachments
+// cleanly parses and skips `attachment_resolve` (`no_attachments_declared`)
+// without spawning `<curator_bin> attachment resolve`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ingress_skips_resolver_when_compaction_launch_spec_has_no_attachments() -> Res<()> {
+    let home = tmp_home()?;
+    let mut c = cfg(home.path(), "ing-comp-empty")?;
+    std::fs::create_dir_all(&c.seat_dir)?;
+    std::fs::set_permissions(&c.seat_dir, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(
+        c.seat_dir.join("launch.json"),
+        serde_json::json!({
+            "version": "launch-spec/v1",
+            "seat": "ing-comp-empty",
+            "harness": "codex",
+            "mode": "headless",
+            "compaction": {
+                "policy": "after_goal",
+                "action": "session_rotate",
+                "adapter_id": "managed-headless.v1",
+                "verified_release": "0.179.0"
+            }
+        })
+        .to_string(),
+    )?;
+    let invoked_marker = home.path().join("resolver-invoked");
+    let resolver = write_exec_script(
+        home.path(),
+        "resolver-should-not-run.sh",
+        &format!("#!/bin/sh\ntouch '{}'\nexit 1\n", invoked_marker.display()),
+    )?;
+    c.haligward_bin = Some(resolver.display().to_string());
+    let host = start(c).await?;
+    let log = std::fs::read_to_string(host.cfg.state_dir.join("host.log"))?;
+    assert!(
+        log.contains(
+            "attachment_resolve event=skipped execution=ing-comp-empty reason=no_attachments_declared"
+        ),
+        "expected no_attachments_declared skip log: {log}"
+    );
+    assert!(
+        !invoked_marker.exists(),
+        "resolver must not be spawned when compaction-bearing launch.json has no attachments"
+    );
+    stop(host).await?;
+
+    // Negative controls: rejected launch.json (malformed compaction) and seat mismatch
+    // MUST log `reason=launch_spec_rejected` and NEVER invoke `<curator_bin> attachment resolve`.
+    for (seat, raw_spec) in [
+        (
+            "ing-comp-bad",
+            r#"{"version":"launch-spec/v1","seat":"ing-comp-bad","harness":"codex","attachments":[{"slot":"comms"}],"compaction":null}"#,
+        ),
+        (
+            "ing-comp-mismatch",
+            r#"{"version":"launch-spec/v1","seat":"other-seat","harness":"codex","attachments":[{"slot":"comms"}],"compaction":{"policy":"manual"}}"#,
+        ),
+    ] {
+        let _ = std::fs::remove_file(&invoked_marker);
+        let mut c_bad = cfg(home.path(), seat)?;
+        std::fs::create_dir_all(&c_bad.seat_dir)?;
+        std::fs::set_permissions(&c_bad.seat_dir, std::fs::Permissions::from_mode(0o700))?;
+        std::fs::write(c_bad.seat_dir.join("launch.json"), raw_spec)?;
+        c_bad.haligward_bin = Some(resolver.display().to_string());
+        let host_bad = start(c_bad).await?;
+        let log_bad = std::fs::read_to_string(host_bad.cfg.state_dir.join("host.log"))?;
+        assert!(
+            log_bad.contains(&format!(
+                "attachment_resolve event=skipped execution={seat} reason=launch_spec_rejected"
+            )),
+            "expected launch_spec_rejected skip log for {seat}: {log_bad}"
+        );
+        assert!(
+            !invoked_marker.exists(),
+            "resolver must not be spawned on rejected launch.json ({seat})"
+        );
+        stop(host_bad).await?;
+    }
+
+    // Positive control: valid compaction-bearing launch.json WITH declared attachments
+    // MUST still invoke `<curator_bin> attachment resolve` cleanly.
+    let _ = std::fs::remove_file(&invoked_marker);
+    let mut c_pos = cfg(home.path(), "ing-comp-with-att")?;
+    std::fs::create_dir_all(&c_pos.seat_dir)?;
+    std::fs::set_permissions(&c_pos.seat_dir, std::fs::Permissions::from_mode(0o700))?;
+    std::fs::write(
+        c_pos.seat_dir.join("launch.json"),
+        serde_json::json!({
+            "version": "launch-spec/v1",
+            "seat": "ing-comp-with-att",
+            "harness": "codex",
+            "mode": "headless",
+            "attachments": [{ "slot": "comms", "required": false }],
+            "compaction": {
+                "policy": "after_goal",
+                "action": "session_rotate",
+                "adapter_id": "managed-headless.v1",
+                "verified_release": "0.179.0"
+            }
+        })
+        .to_string(),
+    )?;
+    let pos_resolver = write_exec_script(
+        home.path(),
+        "resolver-pos-comp.sh",
+        &format!(
+            "#!/bin/sh\ntouch '{}'\nprintf '{{\"protocol\":\"haligward-attachments-resolved/v1\",\"seat\":\"ing-comp-with-att\",\"ingress\":[]}}\\n'\n",
+            invoked_marker.display()
+        ),
+    )?;
+    c_pos.haligward_bin = Some(pos_resolver.display().to_string());
+    let host_pos = start(c_pos).await?;
+    assert!(
+        invoked_marker.exists(),
+        "resolver must be invoked when valid compaction-bearing launch.json declares attachments"
+    );
+    stop(host_pos).await?;
+    Ok(())
+}

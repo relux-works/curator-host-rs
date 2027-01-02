@@ -6,13 +6,20 @@
 //! could be mistaken for an option (leading `-`) or corrupt a terminal or log
 //! line (ASCII control characters).
 
-use crate::{ExecutionId, GoSlice, LaunchSpec, RuntimeSnapshot};
+use crate::{
+    CompactionAction, CompactionPolicy, ExecutionId, GoSlice, LaunchCompaction, LaunchSpec,
+    MAX_RUNTIME_PROVIDER_RESPONSE, RuntimeSnapshot,
+};
 use std::collections::BTreeSet;
 
 pub const LAUNCH_SPEC_VERSION: &str = "launch-spec/v1";
 pub const SEAT_RUNTIME_VERSION: &str = "seat-runtime/v1";
 pub const LAUNCH_MODE_INTERACTIVE: &str = "interactive";
 pub const LAUNCH_MODE_HEADLESS: &str = "headless";
+/// Shared 256 KiB serialized `launch.json` budget across Go and Rust readers.
+pub const MAX_LAUNCH_SPEC_BYTES: usize = MAX_RUNTIME_PROVIDER_RESPONSE;
+/// Shared maximum JSON container nesting depth for `launch.json` documents.
+pub const MAX_LAUNCH_SPEC_JSON_DEPTH: usize = 64;
 
 /// A LaunchSpec that violates the closed `launch-spec/v1` contract.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
@@ -123,6 +130,172 @@ pub fn valid_attachment_name(name: &str) -> bool {
         })
 }
 
+/// Closed compaction adapter identifier: `^[a-z][a-z0-9._-]{0,63}$`.
+/// Excludes raw slash commands, whitespace, uppercase, leading flags, and
+/// shell metacharacters (`ADR-010`).
+pub fn valid_compaction_adapter_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes.iter().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+
+/// Closed compaction release identifier: `^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$`,
+/// rejecting `"schematic"` (case-insensitive) and `".."` (`ADR-010`).
+pub fn valid_compaction_release(release: &str) -> bool {
+    let bytes = release.as_bytes();
+    (1..=64).contains(&bytes.len())
+        && !release.eq_ignore_ascii_case("schematic")
+        && !release.contains("..")
+        && bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.iter().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'+' | b'-')
+        })
+}
+
+impl LaunchCompaction {
+    /// Effective trigger policy: omitted `policy` defaults to [`CompactionPolicy::Manual`].
+    pub const fn effective_policy(&self) -> CompactionPolicy {
+        match self.policy {
+            Some(policy) => policy,
+            None => CompactionPolicy::Manual,
+        }
+    }
+
+    /// Validates `LaunchCompaction` against raw canonical `(mode, backend, interactive_delivery)`
+    /// for a built-in harness (`is_external_plugin = false`).
+    pub fn validate_for(
+        &self,
+        mode: Option<&str>,
+        backend: Option<&str>,
+        interactive_delivery: Option<&str>,
+    ) -> Result<(), LaunchSpecError> {
+        self.validate_for_harness_class(mode, backend, interactive_delivery, false)
+    }
+
+    /// Validates `LaunchCompaction` against raw canonical `(mode, backend, interactive_delivery)`
+    /// plus trusted external-harness classification (`is_external_plugin`) supplied by the
+    /// integration boundary (never a host-side hardcoded harness registry, `HS-WIRE-006`).
+    pub fn validate_for_harness_class(
+        &self,
+        mode: Option<&str>,
+        backend: Option<&str>,
+        interactive_delivery: Option<&str>,
+        is_external_plugin: bool,
+    ) -> Result<(), LaunchSpecError> {
+        let mode = mode.filter(|s| !s.is_empty());
+        let backend = backend.filter(|s| !s.is_empty());
+        match self.action {
+            None | Some(CompactionAction::Unsupported) => {
+                if self.adapter_id.is_some() || self.verified_release.is_some() {
+                    return Err(invalid(
+                        "compaction adapter_id and verified_release require a qualified action",
+                    ));
+                }
+            }
+            Some(CompactionAction::NativeSlash) => {
+                if !self
+                    .adapter_id
+                    .as_deref()
+                    .is_some_and(valid_compaction_adapter_id)
+                {
+                    return Err(invalid("invalid compaction adapter_id"));
+                }
+                if !self
+                    .verified_release
+                    .as_deref()
+                    .is_some_and(valid_compaction_release)
+                {
+                    return Err(invalid("invalid compaction verified_release"));
+                }
+                if mode.is_some_and(|m| m != LAUNCH_MODE_INTERACTIVE) {
+                    return Err(invalid(
+                        "compaction action native_slash requires interactive mode",
+                    ));
+                }
+                if backend.is_some_and(|b| b != "native") {
+                    return Err(invalid(
+                        "compaction action native_slash requires native backend",
+                    ));
+                }
+                if interactive_delivery.is_some_and(|d| d != "auto") {
+                    return Err(invalid(
+                        "compaction action native_slash is forbidden under wait_only delivery",
+                    ));
+                }
+            }
+            Some(CompactionAction::SessionRotate) => {
+                if is_external_plugin {
+                    return Err(invalid(
+                        "compaction action session_rotate is forbidden for external harness plugins",
+                    ));
+                }
+                if !self
+                    .adapter_id
+                    .as_deref()
+                    .is_some_and(valid_compaction_adapter_id)
+                {
+                    return Err(invalid("invalid compaction adapter_id"));
+                }
+                if !self
+                    .verified_release
+                    .as_deref()
+                    .is_some_and(valid_compaction_release)
+                {
+                    return Err(invalid("invalid compaction verified_release"));
+                }
+                if mode != Some(LAUNCH_MODE_HEADLESS) {
+                    return Err(invalid(
+                        "compaction action session_rotate requires headless mode",
+                    ));
+                }
+                if backend.is_some() {
+                    return Err(invalid("compaction action session_rotate forbids backend"));
+                }
+                if interactive_delivery.is_some() {
+                    return Err(invalid(
+                        "compaction action session_rotate forbids interactive_delivery",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Parses and validates a raw `launch-spec/v1` JSON document enforcing:
+/// - shared 256 KiB document cap ([`MAX_LAUNCH_SPEC_BYTES`]),
+/// - valid UTF-8 and root JSON object shape (rejecting positional arrays,
+///   scalars, empty input, and non-JSON whitespace such as `\x0c`),
+/// - recursive duplicate-key rejection and bounded nesting depth (`<= 64`),
+/// - strict schema decoding (`deny_unknown_fields`, non-null scalar/compaction
+///   fields, exact-case keys, non-empty explicit `interactive_delivery`), and
+/// - semantic [`LaunchSpec::validate`] returning the normalized spec.
+pub fn parse_launch_spec_json(raw: &[u8]) -> Result<LaunchSpec, LaunchSpecError> {
+    if raw.len() > MAX_LAUNCH_SPEC_BYTES {
+        return Err(invalid(format!(
+            "launch.json exceeds {MAX_LAUNCH_SPEC_BYTES} bytes"
+        )));
+    }
+    if std::str::from_utf8(raw).is_err() {
+        return Err(invalid("launch.json is not valid UTF-8"));
+    }
+    match raw
+        .iter()
+        .find(|b| !matches!(b, b' ' | b'\t' | b'\n' | b'\r'))
+    {
+        Some(b'{') => {}
+        _ => return Err(invalid("launch.json: document must be a JSON object")),
+    }
+    crate::reject_duplicate_json_keys_with_max_depth(raw, MAX_LAUNCH_SPEC_JSON_DEPTH)
+        .map_err(|e| invalid(format!("launch.json: {e}")))?;
+    let spec: LaunchSpec =
+        serde_json::from_slice(raw).map_err(|e| invalid(format!("launch.json: {e}")))?;
+    spec.validate()
+}
+
 fn trimmed_list(values: &GoSlice<String>, dedupe: bool) -> GoSlice<String> {
     if values.0.is_none() {
         return GoSlice::default();
@@ -161,7 +334,15 @@ impl LaunchSpec {
             attachments: self.attachments.clone(),
             interactive_delivery: self.interactive_delivery.trim().to_ascii_lowercase(),
             ui: self.ui.clone(),
+            compaction: self.compaction.clone(),
         }
+    }
+
+    /// Effective compaction trigger policy (`manual` when omitted).
+    pub fn effective_compaction_policy(&self) -> CompactionPolicy {
+        self.compaction
+            .as_ref()
+            .map_or(CompactionPolicy::Manual, LaunchCompaction::effective_policy)
     }
 
     /// `interactive` unless the spec selects `headless`.
@@ -174,7 +355,21 @@ impl LaunchSpec {
     }
 
     /// Validates the closed contract and returns the normalized spec.
+    /// Does not maintain a host-side harness registry (`HS-WIRE-006`); callers
+    /// with trusted external-plugin classification may use
+    /// [`Self::validate_with_external_plugin`].
     pub fn validate(&self) -> Result<LaunchSpec, LaunchSpecError> {
+        self.validate_with_external_plugin(false)
+    }
+
+    /// Validates the closed contract with trusted external-harness classification
+    /// supplied by an integration boundary (`is_external_plugin = true` forbids
+    /// `headless`, `acp`, and `compaction.action = session_rotate`, matching
+    /// `ADR-010` Layer 1).
+    pub fn validate_with_external_plugin(
+        &self,
+        is_external_plugin: bool,
+    ) -> Result<LaunchSpec, LaunchSpecError> {
         // Control characters are refused on the raw values: trimming must not
         // silently launder a trailing newline into an accepted value.
         let raw_scalars = [
@@ -315,6 +510,47 @@ impl LaunchSpec {
                     return Err(invalid("invalid attachment parameter value"));
                 }
             }
+        }
+        if let Some(compaction) = &self.compaction {
+            // Compaction-bearing documents require canonical raw mode, backend,
+            // and interactive_delivery values (no case-folding or whitespace
+            // padding) to match `curator-rs` and `curator-runtime-go`, while
+            // legacy non-compaction specs retain existing normalization.
+            if !matches!(
+                self.mode.as_str(),
+                "" | LAUNCH_MODE_INTERACTIVE | LAUNCH_MODE_HEADLESS
+            ) {
+                return Err(invalid(format!(
+                    "compaction requires canonical raw mode, got {:?}",
+                    self.mode
+                )));
+            }
+            if !matches!(self.backend.as_str(), "" | "native" | "tmux" | "acp") {
+                return Err(invalid(format!(
+                    "compaction requires canonical raw backend, got {:?}",
+                    self.backend
+                )));
+            }
+            if !matches!(
+                self.interactive_delivery.as_str(),
+                "" | "auto" | "wait_only"
+            ) {
+                return Err(invalid(format!(
+                    "compaction requires canonical raw interactive_delivery, got {:?}",
+                    self.interactive_delivery
+                )));
+            }
+            compaction.validate_for_harness_class(
+                (!self.mode.is_empty()).then_some(self.mode.as_str()),
+                (!self.backend.is_empty()).then_some(self.backend.as_str()),
+                (!self.interactive_delivery.is_empty()).then_some(self.interactive_delivery.as_str()),
+                is_external_plugin,
+            )?;
+        }
+        if is_external_plugin && (n.mode == LAUNCH_MODE_HEADLESS || n.backend == "acp") {
+            return Err(invalid(
+                "external harness plugins require interactive non-acp mode",
+            ));
         }
         Ok(n)
     }

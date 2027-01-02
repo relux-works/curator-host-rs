@@ -15,7 +15,10 @@ mod rpc;
 mod terminal_sanitize;
 
 pub use attachments::*;
-pub use codec::{GO_ZERO_TIME, GoBytes, GoRawJson, GoSlice, reject_duplicate_json_keys, to_go_json, to_go_json_pretty};
+pub use codec::{
+    GO_ZERO_TIME, GoBytes, GoRawJson, GoSlice, reject_duplicate_json_keys,
+    reject_duplicate_json_keys_with_max_depth, to_go_json, to_go_json_pretty,
+};
 pub use enums::*;
 pub use launch::*;
 pub use model::*;

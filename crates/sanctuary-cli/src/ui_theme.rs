@@ -15,7 +15,10 @@
 //! sibling keys outside `"ui"`, and strictly validate `"ui"` with
 //! `deny_unknown_fields` and `#RRGGBB`-only color parsing (zero raw ANSI).
 
-use sanctuary_wire::{reject_duplicate_json_keys, sanitize_terminal_text};
+use sanctuary_wire::{
+    LAUNCH_SPEC_VERSION, LaunchCompaction, MAX_LAUNCH_SPEC_JSON_DEPTH, parse_launch_spec_json,
+    reject_duplicate_json_keys_with_max_depth, sanitize_terminal_text,
+};
 use serde::{Deserialize, Deserializer};
 use std::{
     fs::OpenOptions,
@@ -798,7 +801,11 @@ fn validate_ui_patch_object_shapes(val: &serde_json::Value) -> std::result::Resu
     Ok(())
 }
 
-fn load_ui_patch_from_file(path: &Path, allow_standalone: bool) -> TierLoad {
+fn load_ui_patch_from_file(
+    path: &Path,
+    allow_standalone: bool,
+    seat_execution: Option<&str>,
+) -> TierLoad {
     let raw = match read_regular_file_bounded(path) {
         Ok(Some(bytes)) => bytes,
         // Consistent silent `NotFound` rule across all tiers (`DIR-264` Gate-2 P2).
@@ -809,7 +816,7 @@ fn load_ui_patch_from_file(path: &Path, allow_standalone: bool) -> TierLoad {
         // An existing whitespace-only file is malformed JSON across every tier!
         return TierLoad::Malformed("empty config file".to_owned());
     }
-    if let Err(err) = reject_duplicate_json_keys(&raw) {
+    if let Err(err) = reject_duplicate_json_keys_with_max_depth(&raw, MAX_LAUNCH_SPEC_JSON_DEPTH) {
         return TierLoad::Malformed(format!("invalid JSON ({err})"));
     }
     let value: serde_json::Value = match serde_json::from_slice(&raw) {
@@ -819,6 +826,50 @@ fn load_ui_patch_from_file(path: &Path, allow_standalone: bool) -> TierLoad {
     let Some(obj) = value.as_object() else {
         return TierLoad::Malformed("expected JSON object".to_owned());
     };
+    if let Some(expected_seat) = seat_execution {
+        if obj.get("version").and_then(|v| v.as_str()) == Some(LAUNCH_SPEC_VERSION) {
+            match parse_launch_spec_json(&raw) {
+                Ok(spec) if spec.seat == expected_seat => {}
+                Ok(spec) => {
+                    return TierLoad::Malformed(format!(
+                        "invalid launch.json (seat {:?} does not match {expected_seat:?})",
+                        spec.seat
+                    ));
+                }
+                Err(err) => return TierLoad::Malformed(format!("invalid launch.json ({err})")),
+            }
+        } else if let Some(comp_val) = obj.get("compaction") {
+            let compaction: LaunchCompaction = match serde_json::from_value(comp_val.clone()) {
+                Ok(c) => c,
+                Err(err) => return TierLoad::Malformed(format!("invalid compaction ({err})")),
+            };
+            let checked_str = |k: &str| -> Result<Option<&str>, String> {
+                match obj.get(k) {
+                    None => Ok(None),
+                    Some(serde_json::Value::String(s)) => Ok(Some(s.as_str())),
+                    Some(_) => Err(format!("invalid compaction ({k} must be a string)")),
+                }
+            };
+            let (mode, backend, delivery) = match (
+                checked_str("mode"),
+                checked_str("backend"),
+                checked_str("interactive_delivery"),
+            ) {
+                (Ok(m), Ok(b), Ok(d)) => (m, b, d),
+                (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => {
+                    return TierLoad::Malformed(e);
+                }
+            };
+            if delivery.is_some_and(|d| d.trim().is_empty()) {
+                return TierLoad::Malformed(
+                    "invalid compaction (interactive_delivery must not be empty)".to_owned(),
+                );
+            }
+            if let Err(err) = compaction.validate_for(mode, backend, delivery) {
+                return TierLoad::Malformed(format!("invalid compaction ({err})"));
+            }
+        }
+    }
     if let Some(ui_val) = obj.get("ui") {
         if ui_val.is_null() {
             return TierLoad::Absent;
@@ -913,7 +964,7 @@ pub fn resolve_ui_theme_with_env(
     // Tier 2: Global host default (`$CURATOR_CONFIG` or `<curator_root>/config.json` -> `<home>/config.json`).
     let global_candidates = global_config_candidates(home, curator_config_env);
     for candidate in &global_candidates {
-        let load = load_ui_patch_from_file(candidate, false);
+        let load = load_ui_patch_from_file(candidate, false, None);
         if matches!(load, TierLoad::Absent) {
             continue;
         }
@@ -929,13 +980,13 @@ pub fn resolve_ui_theme_with_env(
         let launch_path = paths.session_dir.join("launch.json");
         apply_tier(
             "seat launch.json",
-            load_ui_patch_from_file(&launch_path, false),
+            load_ui_patch_from_file(&launch_path, false, Some(execution)),
         );
     }
 
     // Tier 4a: Explicit `--ui-config <path>`.
     if let Some(cfg_path) = cli_ui_config {
-        apply_tier("--ui-config", load_ui_patch_from_file(cfg_path, true));
+        apply_tier("--ui-config", load_ui_patch_from_file(cfg_path, true, None));
     }
 
     // Tier 4b: Explicit `--ui-theme <preset>` re-bases all 21 tokens onto preset
@@ -1210,6 +1261,90 @@ mod tests {
             "existing whitespace-only global config.json must warn as malformed: {:?}",
             ws_res.warning
         );
+
+        // 8. `launch.json` carrying ADR-010 `compaction` alongside `"ui"` resolves `"ui"`
+        //    cleanly with zero warnings, while duplicate keys inside `compaction` warn safely.
+        let comp_home = tmp.path().join("comp-home");
+        let comp_paths = sanctuary_store::resolve_session_paths(
+            Some(&comp_home),
+            "seat-comp",
+            None,
+            None,
+            None,
+        )
+        .map_err(std::io::Error::other)?;
+        std::fs::create_dir_all(&comp_paths.session_dir)?;
+        std::fs::write(
+            comp_paths.session_dir.join("launch.json"),
+            r##"{
+                "version": "launch-spec/v1",
+                "seat": "seat-comp",
+                "harness": "antigravity",
+                "backend": "native",
+                "ui": { "preset": "light", "max_input_rows": 7 },
+                "compaction": {
+                    "policy": "manual",
+                    "action": "native_slash",
+                    "adapter_id": "antigravity.native-slash.v1",
+                    "verified_release": "1.5.21"
+                }
+            }"##,
+        )?;
+        let comp_ok = resolve_ui_theme_with_env(&comp_home, "seat-comp", false, None, None, None);
+        assert_eq!(comp_ok.warning, None);
+        assert_eq!(comp_ok.theme.preset, UiPreset::Light);
+        assert_eq!(comp_ok.theme.max_input_rows, 7);
+
+        std::fs::write(
+            comp_paths.session_dir.join("launch.json"),
+            r##"{
+                "version": "launch-spec/v1",
+                "seat": "seat-comp",
+                "harness": "antigravity",
+                "ui": { "preset": "light" },
+                "compaction": { "policy": "manual", "policy": "after_goal" }
+            }"##,
+        )?;
+        let comp_dup = resolve_ui_theme_with_env(&comp_home, "seat-comp", false, None, None, None);
+        assert!(comp_dup.warning.is_some());
+        assert_eq!(comp_dup.theme, UiTheme::default());
+
+        // Malformed compaction sibling (`null`, invalid policy, `tmux` + `native_slash`)
+        // and deep nesting (> 64 containers) on Tier 3 `launch.json` MUST warn & fall back safely!
+        for bad_launch in [
+            r##"{"version":"launch-spec/v1","seat":"seat-comp","harness":"antigravity","ui":{"preset":"light"},"compaction":null}"##,
+            r##"{"version":"launch-spec/v1","seat":"seat-comp","harness":"antigravity","ui":{"preset":"light"},"compaction":{"policy":"after_turns"}}"##,
+            r##"{"version":"launch-spec/v1","seat":"seat-comp","harness":"antigravity","backend":"tmux","ui":{"preset":"light"},"compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"1.0.0"}}"##,
+            r##"{"schema_version":"launch-spec/v1","seat":"seat-comp","ui":{"preset":"light"},"compaction":{"policy":"after_turns"}}"##,
+        ] {
+            std::fs::write(comp_paths.session_dir.join("launch.json"), bad_launch)?;
+            let res = resolve_ui_theme_with_env(&comp_home, "seat-comp", false, None, None, None);
+            assert!(
+                res.warning.is_some(),
+                "expected malformed warning for {bad_launch}"
+            );
+            assert_eq!(res.theme, UiTheme::default());
+        }
+        let mut deep = String::from(r#"{"version":"launch-spec/v1","seat":"seat-comp","harness":"antigravity","ui":"#);
+        for _ in 0..64 {
+            deep.push_str(r#"{"a":"#);
+        }
+        deep.push_str("{}");
+        for _ in 0..64 {
+            deep.push('}');
+        }
+        deep.push('}');
+        std::fs::write(comp_paths.session_dir.join("launch.json"), &deep)?;
+        let deep_res = resolve_ui_theme_with_env(&comp_home, "seat-comp", false, None, None, None);
+        assert!(
+            deep_res
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("depth")),
+            "depth > 64 must warn with depth error on Tier 3: {:?}",
+            deep_res.warning
+        );
+        assert_eq!(deep_res.theme, UiTheme::default());
         Ok(())
     }
 }

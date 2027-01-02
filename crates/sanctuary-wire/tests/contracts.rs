@@ -1584,3 +1584,230 @@ fn supervisor_validation_surroundings_bounds_and_ask_response_contract() -> Test
     );
     Ok(())
 }
+
+// Claim (`ADR-010` Phase 1 Readers First / `HS-WIRE-007`): `LaunchSpec` accepts
+// optional host-only `compaction` metadata matching `curator-rs` and
+// `curator-runtime-go` verbatim (omitted defaults to `None` / `manual` while
+// preserving the exact legacy 13-field wire bytes), propagates `compaction`
+// through `normalized()`, accepts valid `manual`/`after_goal` & qualified
+// `native_slash`/`session_rotate` tuples up to the shared 256 KiB / 64-byte /
+// depth-64 ceilings, and fails closed on `null`, positional arrays, non-object
+// shapes, string-only enum violations, unknown/mis-cased/duplicate keys,
+// invalid adapter/release grammars, explicit empty `interactive_delivery`,
+// incompatible mode/backend/delivery tuples, oversize docs, deep nesting,
+// trailing tokens, and invalid UTF-8.
+#[test]
+fn launch_spec_compaction_phase1_mixed_version_and_fail_closed_matrix() -> TestResult {
+    // 1. Legacy launch.json without compaction preserves exact legacy JSON & defaults to Manual.
+    const CANONICAL_13: &str = r#"{"version":"launch-spec/v1","seat":"s","environment":"e","harness":"fixture","model":"m","effort":"low","permissions":"native","cwd":"/tmp","workspaces":["/tmp/a"],"resume":"r","supervisor":"sup","backend":"native","tags":["tag"]}"#;
+    let old13 = parse_launch_spec_json(CANONICAL_13.as_bytes())?;
+    assert_eq!(old13.compaction, None);
+    assert_eq!(old13.effective_compaction_policy(), CompactionPolicy::Manual);
+    assert_eq!(to_go_json(&old13)?, CANONICAL_13);
+
+    let old = parse_launch_spec_json(
+        br#"{"version":"launch-spec/v1","seat":"lead","harness":"antigravity","backend":"native"}"#,
+    )?;
+    assert_eq!(old.compaction, None);
+    assert_eq!(old.effective_compaction_policy(), CompactionPolicy::Manual);
+    assert!(!to_go_json(&old)?.contains("compaction"));
+    assert_eq!(to_go_json(&serde_json::from_str::<LaunchSpec>(LAUNCH_13)?)?, LAUNCH_13);
+
+    // 2. Valid new launch.json variants (interactive native_slash, headless session_rotate,
+    //    empty object, policy-only, unsupported, 64B bounds, >4 KiB whitespace, exact 256 KiB).
+    let native = parse_launch_spec_json(
+        br#"{"version":"launch-spec/v1","seat":"lead","harness":"antigravity","backend":"native","compaction":{"policy":"manual","action":"native_slash","adapter_id":"antigravity.native-slash.v1","verified_release":"1.5.21"}}"#,
+    )?;
+    assert_eq!(
+        native.compaction,
+        Some(LaunchCompaction {
+            policy: Some(CompactionPolicy::Manual),
+            action: Some(CompactionAction::NativeSlash),
+            adapter_id: Some("antigravity.native-slash.v1".into()),
+            verified_release: Some("1.5.21".into()),
+        })
+    );
+    assert_eq!(native.effective_compaction_policy(), CompactionPolicy::Manual);
+    assert_eq!(native.normalized().compaction, native.compaction);
+    round_trip::<LaunchSpec>(&to_go_json(&native)?)?;
+
+    let headless = parse_launch_spec_json(
+        br#"{"version":"launch-spec/v1","seat":"lead","harness":"codex_cli","mode":"headless","compaction":{"policy":"after_goal","action":"session_rotate","adapter_id":"managed-headless.v1","verified_release":"v0.179.0-rc.1+build.4"}}"#,
+    )?;
+    assert_eq!(headless.effective_compaction_policy(), CompactionPolicy::AfterGoal);
+    assert_eq!(
+        headless.compaction.as_ref().and_then(|c| c.action),
+        Some(CompactionAction::SessionRotate)
+    );
+    assert_eq!(headless.normalized().compaction, headless.compaction);
+    round_trip::<LaunchSpec>(&to_go_json(&headless)?)?;
+
+    let ws = " ".repeat(5000);
+    let id64 = format!("a{}", "b".repeat(63));
+    let rel64 = format!("1{}", "0".repeat(63));
+    let padded = format!(
+        r#"{{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","backend":"native","compaction":{{{ws}"policy":"manual","action":"native_slash","adapter_id":"{id64}","verified_release":"{rel64}"{ws}}}}}"#
+    );
+    for valid in [
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"after_goal"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"manual","action":"unsupported"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","ui":{},"compaction":{"policy":"manual"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","interactive_delivery":"auto","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"1.0.0"}}"#,
+        &padded,
+    ] {
+        let parsed = parse_launch_spec_json(valid.as_bytes())?;
+        assert!(parsed.compaction.is_some(), "expected compaction for {valid}");
+    }
+    let empty_comp = parse_launch_spec_json(
+        br#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{}}"#,
+    )?;
+    assert_eq!(empty_comp.effective_compaction_policy(), CompactionPolicy::Manual);
+
+    // Exact 256 KiB ceiling passes; 256 KiB + 1 refuses.
+    let exact_base = r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"manual"}}"#;
+    let mut exact256 = exact_base.as_bytes().to_vec();
+    exact256.resize(MAX_LAUNCH_SPEC_BYTES, b' ');
+    parse_launch_spec_json(&exact256)?;
+    exact256.push(b' ');
+    assert!(parse_launch_spec_json(&exact256).is_err(), "256 KiB + 1 must refuse");
+
+    // Container nesting depth boundary (matching `curator-wire` CCJ `depth >= 64`):
+    // 64 nested containers (depth 0..=63) pass for scalar, empty `{}`, and empty `[]`;
+    // 65 nested containers (container at depth 64) refuse for all three leaf shapes!
+    let make_ui_depth = |extra_maps: usize, leaf: &str| -> String {
+        let mut s = String::from(r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","ui":"#);
+        for _ in 0..extra_maps {
+            s.push_str(r#"{"a":"#);
+        }
+        s.push_str(leaf);
+        for _ in 0..extra_maps {
+            s.push('}');
+        }
+        s.push('}');
+        s
+    };
+    // Root `{` is container #1 (depth 0):
+    // - scalar `1`: 63 nested `{"a":` => 64 containers (depths 0..=63), scalar at depth 64 -> PASS; 64 nested => 65th container at depth 64 -> FAIL.
+    parse_launch_spec_json(make_ui_depth(63, "1").as_bytes())?;
+    assert!(parse_launch_spec_json(make_ui_depth(64, "1").as_bytes()).is_err());
+    // - empty `{}` / `[]`: 62 nested `{"a":` + leaf container => 64 containers (depths 0..=63) -> PASS; 63 nested + leaf container => 65th container at depth 64 -> FAIL.
+    for empty_container in ["{}", "[]"] {
+        parse_launch_spec_json(make_ui_depth(62, empty_container).as_bytes())?;
+        assert!(
+            parse_launch_spec_json(make_ui_depth(63, empty_container).as_bytes()).is_err(),
+            "65th container ({empty_container}) must refuse"
+        );
+    }
+
+    // 3. Direct type, standalone validate_for, and external-plugin classification checks
+    //    (preserving both Curator plugin fixtures without adding a host harness registry).
+    let ext_ok = parse_launch_spec_json(
+        br#"{"version":"launch-spec/v1","seat":"e1","harness":"example-cli","backend":"native","compaction":{"policy":"manual","action":"native_slash","adapter_id":"example-cli.v1","verified_release":"1.0.0"}}"#,
+    )?;
+    ext_ok.validate_with_external_plugin(true)?;
+    let ext_headless_rot = parse_launch_spec_json(
+        br#"{"version":"launch-spec/v1","seat":"e1","harness":"example-cli","mode":"headless","compaction":{"policy":"after_goal","action":"session_rotate","adapter_id":"m.v1","verified_release":"1.0.0"}}"#,
+    )?;
+    assert!(
+        ext_headless_rot.validate_with_external_plugin(true).is_err(),
+        "external plugin session_rotate must fail closed when classified as external"
+    );
+
+    assert!(serde_json::from_str::<CompactionPolicy>(r#"{"manual":null}"#).is_err());
+    assert!(serde_json::from_str::<CompactionPolicy>(r#""after_turns""#).is_err());
+    assert!(serde_json::from_str::<CompactionAction>(r#"{"native_slash":null}"#).is_err());
+    assert!(serde_json::from_str::<LaunchCompaction>("[]").is_err());
+    assert!(serde_json::from_str::<LaunchCompaction>(r#"["manual",null,null,null]"#).is_err());
+    assert!(serde_json::from_str::<LaunchCompaction>(r#"{"policy":"manual","policy":"after_goal"}"#).is_err());
+    assert!(
+        LaunchCompaction {
+            policy: Some(CompactionPolicy::AfterGoal),
+            action: Some(CompactionAction::SessionRotate),
+            adapter_id: Some("m.v1".into()),
+            verified_release: Some("0.179.0".into()),
+        }
+        .validate_for(Some("headless"), None, Some(""))
+        .is_err()
+    );
+    assert!(
+        LaunchCompaction {
+            policy: Some(CompactionPolicy::Manual),
+            action: Some(CompactionAction::NativeSlash),
+            adapter_id: Some("a.v1".into()),
+            verified_release: Some("1.0.0".into()),
+        }
+        .validate_for(Some("interactive"), Some("native"), Some(""))
+        .is_err()
+    );
+
+    // 4. Exhaustive fail-closed negative matrix (parity with curator-rs & curator-runtime-go).
+    let arr19 = r#"["launch-spec/v1","lead","","antigravity","","","","",[],"","","native",[],"",[],[],"",{},{"policy":"manual"}]"#;
+    let id65 = format!(
+        r#"{{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{{"action":"native_slash","adapter_id":"{id64}x","verified_release":"1.0.0"}}}}"#
+    );
+    let rel65 = format!(
+        r#"{{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{{"action":"native_slash","adapter_id":"a.v1","verified_release":"{rel64}0"}}}}"#
+    );
+    for bad in [
+        arr19,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":null}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":[]}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":["manual",null,null,null]}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":{"manual":null}}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":{"native_slash":null}}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"manual"},"compaction":{"policy":"after_goal"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"manual","policy":"after_goal"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","ui":{"preset":"light","preset":"mono"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","attachments":[{"slot":"comms","params":{"k":"1","k":"2"}}]}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","Compaction":{"policy":"manual"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"Policy":"manual"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":"after_goal"}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"command":"/compact"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"after_turns"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"AFTER_GOAL"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":null}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"acp_method"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"adapter_id":""}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"unsupported","adapter_id":"a.v1"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"after_goal","verified_release":"1.0.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"native_slash","verified_release":"1.0.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"native_slash","adapter_id":"a.v1"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"native_slash","adapter_id":"/compact","verified_release":"1.0.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"native_slash","adapter_id":"Upper.v1","verified_release":"1.0.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"/compact"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"-1.0.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"1.0..2"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"Schematic"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","backend":"tmux","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","backend":"acp","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","backend":"NATIVE","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","backend":" native ","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","backend":"native","interactive_delivery":" AUTO ","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","backend":"native","interactive_delivery":"wait_only","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","mode":"headless","compaction":{"action":"native_slash","adapter_id":"a.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","mode":"HEADLESS","compaction":{"policy":"after_goal","action":"session_rotate","adapter_id":"m.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","mode":" headless ","compaction":{"policy":"after_goal","action":"session_rotate","adapter_id":"m.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","mode":"Interactive","backend":"native","compaction":{"policy":"manual","action":"native_slash","adapter_id":"a.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","mode":"interactive","backend":"native","compaction":{"action":"session_rotate","adapter_id":"m.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"action":"session_rotate","adapter_id":"m.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","mode":"headless","interactive_delivery":"wait_only","compaction":{"action":"session_rotate","adapter_id":"m.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","mode":"headless","interactive_delivery":"auto","compaction":{"action":"session_rotate","adapter_id":"m.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","mode":"headless","interactive_delivery":"","compaction":{"action":"session_rotate","adapter_id":"m.v1","verified_release":"0.179.0"}}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","interactive_delivery":""}"#,
+        r#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli","compaction":{"policy":"manual"}}{}"#,
+        &id65,
+        &rel65,
+    ] {
+        assert!(
+            parse_launch_spec_json(bad.as_bytes()).is_err(),
+            "expected refusal for {bad}"
+        );
+    }
+
+    // Invalid UTF-8 bytes fail closed.
+    let mut bad_utf8 = br#"{"version":"launch-spec/v1","seat":"s","harness":"codex_cli"}"#.to_vec();
+    bad_utf8.push(0xff);
+    assert!(parse_launch_spec_json(&bad_utf8).is_err());
+    Ok(())
+}
